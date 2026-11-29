@@ -550,8 +550,17 @@ mod tests {
         assert!(format!("{ht:?}").contains("hot: 0"));
     }
 
-    /// 16 threads on one hot key take no more than the exact bucket
-    /// allows: the rate's tokens over the run plus the burst.
+    /// 16 handles on one hot key take no more than the exact bucket
+    /// allows, the rate's tokens over the run plus the burst, and not much
+    /// less.
+    ///
+    /// Each handle decides from its own sub-bucket, so a handle whose
+    /// thread is off the CPU while the shared clock runs on loses what its
+    /// sub-bucket cannot hold. With more threads than cores that is often,
+    /// and the count falls short however correct the table is. So the 16
+    /// handles are driven by as many threads as there are cores (16 at
+    /// most), each taking turns among its handles, and every handle keeps
+    /// pace with the clock on any machine.
     #[test]
     fn sixteen_threads_on_a_hot_key_stay_within_the_rate() {
         let rate = Rate::new(1_000_000, SEC, 1000);
@@ -559,15 +568,19 @@ mod tests {
         let ht = HotTable::new(table, rate, HotConfig::default());
         let clock = AtomicU64::new(SEC);
         let admitted = AtomicU64::new(0);
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(16));
         std::thread::scope(|s| {
-            for t in 0..16 {
+            for first in 0..threads {
                 let (ht, clock, admitted) = (&ht, &clock, &admitted);
                 s.spawn(move || {
-                    let mut h = ht.handle(t);
+                    let mut handles: Vec<Handle> =
+                        (first..16).step_by(threads).map(|t| ht.handle(t)).collect();
                     for _ in 0..200_000 {
-                        let now = clock.fetch_add(25, Ordering::Relaxed);
-                        if h.take(b"hot", now, 1).unwrap().allowed {
-                            admitted.fetch_add(1, Ordering::Relaxed);
+                        for h in &mut handles {
+                            let now = clock.fetch_add(25, Ordering::Relaxed);
+                            if h.take(b"hot", now, 1).unwrap().allowed {
+                                admitted.fetch_add(1, Ordering::Relaxed);
+                            }
                         }
                     }
                 });
@@ -580,7 +593,7 @@ mod tests {
         assert!(got <= most, "{got} > {most}");
         // A thread descheduled between reading the clock and deciding
         // decides on a stale time, which only ever refuses, so on a busy
-        // machine the count falls a little short.
+        // machine the count still falls a little short.
         assert!(got as f64 > most as f64 * 0.9, "{got} of {most}");
         assert_eq!(ht.hot_keys(), [b"hot".to_vec()]);
     }

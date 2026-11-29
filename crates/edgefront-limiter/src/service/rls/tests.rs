@@ -308,7 +308,10 @@ fn an_unlimited_limit_is_never_replaced_but_replaces_others() {
         "domain: d\ndescriptors:\n  - key: a\n    rate_limit: {unlimited: true, name: free, replaces: [{name: paid}]}\n  - key: b\n    rate_limit: {unit: minute, requests_per_unit: 5, name: paid, replaces: [{name: free}]}\n",
     );
     let r = s
-        .decide_at(&request("d", vec![desc(&[("a", "1")]), desc(&[("b", "1")])]), T)
+        .decide_at(
+            &request("d", vec![desc(&[("a", "1")]), desc(&[("b", "1")])]),
+            T,
+        )
         .unwrap();
     // The service sets an unlimited limit aside before it replaces, so
     // free stays unlimited while it still replaces paid.
