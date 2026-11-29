@@ -1055,19 +1055,34 @@ mod tests {
         let report = run(config, get("/obj/10/k1")).await.unwrap();
         let measured = report.measured();
         assert_eq!(measured.completed, 1000);
+        let warmup = &report.phases[0];
+        assert_eq!(warmup.completed, warmup.scheduled);
+        // At most what the run's own response times allow, whatever the
+        // machine: a request still open when another is written was due
+        // less than the slowest response time before that write, and no
+        // more than one request is due a millisecond. A slow machine piles
+        // requests up and its response times grow to match; a count above
+        // this would be the counter's mistake. On an idle machine the
+        // slowest answer takes little over 100 ms, so this is about 102.
+        let slowest = report
+            .phases
+            .iter()
+            .map(|p| p.response_time.max())
+            .max()
+            .unwrap();
+        let most = slowest / 1_000_000 + 2;
         // At least what Little's law says, less a margin for a slow
-        // machine; at most a few times it, as a stall that let requests
-        // pile up would show.
+        // machine.
         assert!(
-            (80..=400).contains(&measured.peak_in_flight),
-            "{}",
+            (80..=most).contains(&measured.peak_in_flight),
+            "{} with the slowest answer at {slowest} ns",
             measured.peak_in_flight
         );
         // Warm-up: 100 a second held 100 ms is about 10.
         assert!(
-            (5..=100).contains(&report.phases[0].peak_in_flight),
-            "{}",
-            report.phases[0].peak_in_flight
+            (5..=most).contains(&warmup.peak_in_flight),
+            "{} with the slowest answer at {slowest} ns",
+            warmup.peak_in_flight
         );
 
         // Over HTTP/1.1 each connection carries one request at a time.

@@ -147,21 +147,30 @@ fn table() -> Table {
 pub fn run_once(w: Workload, threads: usize, ops: u64) -> f64 {
     let g = Arc::new(Gcra::new(&RATE).expect("a valid constant rate"));
     let l = Arc::new(Locked::new());
-    let t = Arc::new(table());
-    let hot = HotTable::new(
-        table(),
-        RATE,
-        HotConfig {
-            parts: threads,
-            ..HotConfig::default()
-        },
+    // Only the table this workload decides on: each holds 200,000 slots,
+    // which take far longer to set up than the decisions measured.
+    let table_workload = matches!(
+        w,
+        Workload::TableSpread | Workload::TableHot | Workload::HotKeyTable
     );
+    let t = table_workload.then(|| Arc::new(table()));
+    let hot = (w == Workload::HotKeySplit).then(|| {
+        HotTable::new(
+            table(),
+            RATE,
+            HotConfig {
+                parts: threads,
+                ..HotConfig::default()
+            },
+        )
+    });
     let go = Arc::new(Barrier::new(threads + 1));
     let hs: Vec<_> = (0..threads)
         .map(|id| {
             let (g, l, t, go) = (g.clone(), l.clone(), t.clone(), go.clone());
-            let mut h = hot.handle(id);
+            let mut h = hot.as_ref().map(|hot| hot.handle(id));
             std::thread::spawn(move || {
+                let t = || t.as_deref().expect("a table workload has its table");
                 go.wait();
                 let mut now = SEC;
                 let mut allowed = 0u64;
@@ -173,9 +182,9 @@ pub fn run_once(w: Workload, threads: usize, ops: u64) -> f64 {
                         Workload::TableSpread => {
                             let k = (i as u32).wrapping_mul(2_654_435_761) % 10_000
                                 + id as u32 * 10_000;
-                            t.take(&k.to_ne_bytes(), now, 1).is_ok_and(|d| d.allowed)
+                            t().take(&k.to_ne_bytes(), now, 1).is_ok_and(|d| d.allowed)
                         }
-                        Workload::TableHot => t.take(b"hot", now, 1).is_ok_and(|d| d.allowed),
+                        Workload::TableHot => t().take(b"hot", now, 1).is_ok_and(|d| d.allowed),
                         Workload::HotKeyTable | Workload::HotKeySplit => {
                             // Nine in ten for the hot key, the rest over
                             // 10,000 cold keys.
@@ -187,10 +196,9 @@ pub fn run_once(w: Workload, threads: usize, ops: u64) -> f64 {
                             } else {
                                 b"hot"
                             };
-                            if w == Workload::HotKeyTable {
-                                t.take(key, now, 1).is_ok_and(|d| d.allowed)
-                            } else {
-                                h.take(key, now, 1).is_ok_and(|d| d.allowed)
+                            match h.as_mut() {
+                                Some(h) => h.take(key, now, 1).is_ok_and(|d| d.allowed),
+                                None => t().take(key, now, 1).is_ok_and(|d| d.allowed),
                             }
                         }
                     });

@@ -31,13 +31,20 @@ pub async fn get_over(
     timeout: Duration,
     tls: Option<&TlsClient>,
 ) -> Result<Bytes, String> {
-    match tokio::time::timeout(timeout, exchange(addr, path, tls)).await {
+    match tokio::time::timeout(timeout, exchange(addr, path, tls, MAX_BODY)).await {
         Ok(result) => result,
         Err(_) => Err(format!("GET {path}: no answer within {timeout:?}")),
     }
 }
 
-async fn exchange(addr: SocketAddr, path: &str, tls: Option<&TlsClient>) -> Result<Bytes, String> {
+/// One request, refusing a body over `max_body` bytes: at once when its
+/// `Content-Length` says so, else as soon as the bytes read pass it.
+async fn exchange(
+    addr: SocketAddr,
+    path: &str,
+    tls: Option<&TlsClient>,
+    max_body: usize,
+) -> Result<Bytes, String> {
     let stream = TcpStream::connect(addr)
         .await
         .map_err(|e| format!("connect to {addr}: {e}"))?;
@@ -70,13 +77,21 @@ async fn exchange(addr: SocketAddr, path: &str, tls: Option<&TlsClient>) -> Resu
         .await
         .map_err(|e| format!("GET {path}: {e}"))?;
     let status = response.status();
+    let over = || format!("GET {path}: body over {max_body} bytes");
+    let declared = response
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
+    if declared.is_some_and(|n| n > max_body as u64) {
+        return Err(over());
+    }
     let mut body = response.into_body();
     let mut bytes = Vec::new();
     while let Some(frame) = body.frame().await {
         let frame = frame.map_err(|e| format!("GET {path}: {e}"))?;
         if let Some(data) = frame.data_ref() {
-            if bytes.len() + data.len() > MAX_BODY {
-                return Err(format!("GET {path}: body over {MAX_BODY} bytes"));
+            if bytes.len() + data.len() > max_body {
+                return Err(over());
             }
             bytes.extend_from_slice(data);
         }
@@ -143,10 +158,39 @@ mod tests {
     #[tokio::test]
     async fn refuses_huge_bodies_and_silent_servers() {
         let origin = Origin::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        // Refused on its Content-Length, before a byte of it is read.
         let err = get(origin.addr(), "/obj/2000000/k1", Duration::from_secs(5))
             .await
             .unwrap_err();
-        assert!(err.contains("body over"), "{err}");
+        assert_eq!(
+            err,
+            format!("GET /obj/2000000/k1: body over {MAX_BODY} bytes")
+        );
+        // At the limit, the whole body.
+        let body = exchange(origin.addr(), "/obj/4096/k1", None, 4096)
+            .await
+            .unwrap();
+        assert_eq!(body.len(), 4096);
+
+        // A chunked body with no length is refused once it passes the
+        // limit: 3,000 bytes against 2,048, in 1,000-byte chunks.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut head = [0u8; 1024];
+            let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut head).await;
+            let mut reply = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+            for _ in 0..3 {
+                reply.extend_from_slice(b"3e8\r\n");
+                reply.extend_from_slice(&[b'x'; 1000]);
+                reply.extend_from_slice(b"\r\n");
+            }
+            reply.extend_from_slice(b"0\r\n\r\n");
+            let _ = stream.write_all(&reply).await;
+        });
+        let err = exchange(addr, "/chunked", None, 2048).await.unwrap_err();
+        assert_eq!(err, "GET /chunked: body over 2048 bytes");
 
         // A server that accepts and never answers.
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
