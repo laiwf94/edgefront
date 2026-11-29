@@ -427,12 +427,16 @@ struct Slot(Arc<AtomicUsize>);
 
 impl Slot {
     fn take(count: &Arc<AtomicUsize>, max: usize) -> Option<Slot> {
-        count
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                (n < max).then_some(n + 1)
-            })
-            .ok()
-            .map(|_| Slot(Arc::clone(count)))
+        // A compare-exchange loop rather than fetch_update, which current
+        // stable deprecates and whose replacement the MSRV lacks (#272).
+        let mut n = count.load(Ordering::Acquire);
+        while n < max {
+            match count.compare_exchange_weak(n, n + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Some(Slot(Arc::clone(count))),
+                Err(now) => n = now,
+            }
+        }
+        None
     }
 }
 
