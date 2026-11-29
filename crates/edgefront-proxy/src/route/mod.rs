@@ -17,10 +17,14 @@
 //! [`matcher`] conditions (path exact, prefix or regex, method, headers and
 //! query): the same host choice, then the first route in config order whose
 //! conditions all hold, found through a path index instead of a scan.
+//! [`split::Split`] then shares a route's traffic between clusters by
+//! weight, with sticky canary cohorts keyed on a header, a cookie or the
+//! client address.
 
 mod host;
 pub mod matcher;
 mod prefix;
+pub mod split;
 pub mod tree;
 
 use std::collections::HashMap;
