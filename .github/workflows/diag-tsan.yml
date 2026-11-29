@@ -17,10 +17,16 @@ jobs:
           RUSTFLAGS=-Zsanitizer=thread cargo test -Zbuild-std --target x86_64-unknown-linux-gnu --target-dir target/tsan -p edgefront-proxy --test discovery_proxy --no-run
       - name: Runs
         run: |
-          which llvm-symbolizer || true; nproc; free -g
+          ls -la /usr/bin/llvm-symbolizer* /usr/lib/llvm-*/bin/llvm-symbolizer 2>&1 || true
+          which addr2line; addr2line --version | head -1
+          ls ~/.rustup/toolchains/*/lib/rustlib/*/bin/ || true
           B=$(ls -t target/tsan/x86_64-unknown-linux-gnu/debug/build/edgefront-proxy/*/out/discovery_proxy-* | grep -v '\.d$' | head -1)
-          for opts in "" ":external_symbolizer_path=/nonexistent" "" ":external_symbolizer_path=/nonexistent"; do
+          A=$(nm $B | grep -m1 set_readiness | awk '{print $1}')
+          time (echo 0x$A | addr2line -f -e $B)
+          SYM=$(ls /usr/lib/llvm-*/bin/llvm-symbolizer 2>/dev/null | sort -V | tail -1)
+          echo "SYM=$SYM"
+          time (echo 0x$A | $SYM --obj=$B)
+          for opts in "" ":external_symbolizer_path=$SYM" "" ":external_symbolizer_path=$SYM"; do
             echo "=== options [$opts]"
-            date +%T.%N
-            TSAN_OPTIONS="print_suppressions=1:suppressions=$PWD/tsan-suppressions.txt$opts" $B --nocapture 2>&1 | grep -E "DIAG .* start|DIAG \[|^test |finished|Matched|ERROR|WARNING" | head -40 || true
+            TSAN_OPTIONS="print_suppressions=1:suppressions=$PWD/tsan-suppressions.txt$opts" $B --nocapture 2>&1 | grep -E "DIAG \[\"a\"\]|^test |finished|Matched|ERROR" | head -40 || true
           done
