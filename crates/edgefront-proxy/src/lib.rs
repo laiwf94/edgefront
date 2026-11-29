@@ -13,6 +13,7 @@ pub mod fakeupstream;
 pub mod forwarded;
 pub mod grpc;
 pub mod health;
+pub mod mirror;
 pub mod outlier;
 pub mod path;
 pub mod protocol;
