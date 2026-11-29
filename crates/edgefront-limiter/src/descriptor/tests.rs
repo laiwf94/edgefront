@@ -412,3 +412,122 @@ fn decide_takes_per_descriptor_hits_and_overrides() {
     );
     assert_eq!(r.statuses[0].limit_remaining, 2);
 }
+
+fn meta_of(c: &DescriptorConfig, domain: &str, entries: &[(&str, &str)]) -> Option<String> {
+    let l = c.get_limit(domain, entries)?;
+    l.metadata.map(|m| format!("{:?}", m[0]))
+}
+
+#[test]
+fn quota_mode_and_metadata_load_with_the_limit() {
+    let cfg = "domain: d\ndescriptors:\n  - key: service\n    value: s1\n    quota_mode: true\n    rate_limit: {unit: minute, requests_per_unit: 1}\n    metadata:\n      service_with_quota:\n        name: \"service_1\"\n        weight: 2\n        tags: [a, yes]\n      Unchecked_Key: {ratelimit: x}\n  - key: plain\n    rate_limit: {unit: minute, requests_per_unit: 1}\n  - key: nolimit\n    metadata: {a: 1}\n";
+    let c = DescriptorConfig::load(&[("q.yaml", cfg)], false).unwrap();
+    let l = c.get_limit("d", &[("service", "s1")]).unwrap();
+    assert!(l.quota_mode);
+    let m = l.metadata.unwrap();
+    assert_eq!(
+        *m,
+        vec![
+            (
+                "service_with_quota".to_owned(),
+                MetaValue::Map(vec![
+                    ("name".to_owned(), MetaValue::String("service_1".into())),
+                    ("weight".to_owned(), MetaValue::Number(2.0)),
+                    (
+                        "tags".to_owned(),
+                        MetaValue::List(vec![MetaValue::String("a".into()), MetaValue::Bool(true)])
+                    ),
+                ])
+            ),
+            // Keys inside metadata are not the config's: not checked.
+            (
+                "Unchecked_Key".to_owned(),
+                MetaValue::Map(vec![(
+                    "ratelimit".to_owned(),
+                    MetaValue::String("x".into())
+                )])
+            ),
+        ]
+    );
+    let p = c.get_limit("d", &[("plain", "x")]).unwrap();
+    assert!(!p.quota_mode && p.metadata.is_none());
+    // Metadata on a descriptor without a limit loads and is never seen.
+    assert_eq!(c.get_limit("d", &[("nolimit", "x")]), None);
+    // An unknown key beside metadata is still refused.
+    let bad = "domain: d\ndescriptors:\n  - key: k\n    metadata: {a: 1}\n    quota: true\n";
+    assert_eq!(
+        DescriptorConfig::load(&[("b.yaml", bad)], false).unwrap_err(),
+        "b.yaml: config error, unknown key 'quota'"
+    );
+}
+
+#[test]
+fn metadata_that_is_not_a_map_is_refused_on_any_descriptor() {
+    let bad = "domain: d\ndescriptors:\n  - key: k\n    metadata: service_1\n";
+    assert_eq!(
+        DescriptorConfig::load(&[("b.yaml", bad)], false).unwrap_err(),
+        "b.yaml: error loading config file: yaml: unmarshal errors:\n  line 4: cannot unmarshal !!str `service_1` into map[string]interface {}"
+    );
+}
+
+#[test]
+fn metadata_is_lost_where_the_service_rebuilds_the_limit() {
+    let cfg = "domain: d\ndescriptors:
+  - key: detailed_leaf
+    detailed_metric: true
+    rate_limit: {unit: minute, requests_per_unit: 1}
+    metadata: {m: 1}
+  - key: detailed_parent
+    detailed_metric: true
+    rate_limit: {unit: minute, requests_per_unit: 1}
+    metadata: {m: 2}
+    descriptors:
+      - key: child
+        rate_limit: {unit: minute, requests_per_unit: 1}
+  - key: by_key
+    value_to_metric: true
+    rate_limit: {unit: minute, requests_per_unit: 1}
+    metadata: {m: 3}
+  - key: by_value
+    value: exact
+    value_to_metric: true
+    rate_limit: {unit: minute, requests_per_unit: 1}
+    metadata: {m: 4}
+  - key: wild
+    value: \"a*\"
+    value_to_metric: true
+    rate_limit: {unit: minute, requests_per_unit: 1}
+    metadata: {m: 5}
+  - key: shared
+    value: \"a*\"
+    value_to_metric: true
+    share_threshold: true
+    rate_limit: {unit: minute, requests_per_unit: 1}
+    metadata: {m: 6}
+  - key: parent
+    value_to_metric: true
+    descriptors:
+      - key: leaf
+        rate_limit: {unit: minute, requests_per_unit: 1}
+        metadata: {m: 7}
+";
+    let c = DescriptorConfig::load(&[("m.yaml", cfg)], false).unwrap();
+    let kept = |e: &[(&str, &str)]| meta_of(&c, "d", e).is_some();
+    // detailed_metric: lost on a leaf, kept on a descriptor with children.
+    assert!(!kept(&[("detailed_leaf", "x")]));
+    assert!(kept(&[("detailed_parent", "x")]));
+    // value_to_metric puts the request's value in the name: lost when it
+    // is not the config's own.
+    assert!(!kept(&[("by_key", "x")]));
+    assert!(kept(&[("by_key", "")]));
+    assert!(kept(&[("by_value", "exact")]));
+    assert!(!kept(&[("wild", "abc")]));
+    assert!(kept(&[("wild", "a*")]));
+    assert!(kept(&[("shared", "abc")]));
+    assert!(!kept(&[("parent", "p"), ("leaf", "x")]));
+    // The decision carries the same metadata as get_limit.
+    let lim = DescriptorLimiter::new(c, 64);
+    let r = lim.should_rate_limit("d", &[&[("by_key", "x")], &[("by_value", "exact")]], 1, 0);
+    assert!(r.statuses[0].limit.as_ref().unwrap().metadata.is_none());
+    assert!(r.statuses[1].limit.as_ref().unwrap().metadata.is_some());
+}

@@ -15,4 +15,5 @@ repository (the version the benchmark's envoyproxy/ratelimit target runs):
 
 `tests/rls_envoy.rs` runs Envoy on `proxy.yaml`, with only its cluster
 addresses pointed at the test's listeners, against the service on
-`example.yaml`, and replays the scripts under `integration-test/scripts/`.
+`example.yaml`, whole, and replays all eight scripts under
+`integration-test/scripts/`.

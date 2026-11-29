@@ -434,3 +434,336 @@ fn global_shadow_mode_answers_ok_but_keeps_the_statuses() {
     let s = s.with_global_shadow_mode(false);
     assert!(over(s.decide_at(&req(), T).unwrap().overall_code));
 }
+
+/// A metadata value as compact JSON with sorted keys, to compare whole.
+fn json(v: &protobuf::Value) -> String {
+    match &v.kind {
+        None => "?".to_owned(),
+        Some(Kind::NullValue(_)) => "null".to_owned(),
+        Some(Kind::BoolValue(b)) => b.to_string(),
+        Some(Kind::NumberValue(n)) => n.to_string(),
+        Some(Kind::StringValue(s)) => format!("{s:?}"),
+        Some(Kind::ListValue(l)) => {
+            let items: Vec<String> = l.values.iter().map(json).collect();
+            format!("[{}]", items.join(","))
+        }
+        Some(Kind::StructValue(s)) => struct_json(s),
+    }
+}
+
+fn struct_json(s: &protobuf::Struct) -> String {
+    let mut keys: Vec<&String> = s.fields.keys().collect();
+    keys.sort();
+    let fields: Vec<String> = keys
+        .into_iter()
+        .map(|k| format!("{k:?}:{}", json(&s.fields[k])))
+        .collect();
+    format!("{{{}}}", fields.join(","))
+}
+
+/// The upstream example's two quota descriptors.
+const QUOTA: &str = "domain: rl
+descriptors:
+  - key: service
+    value: service_1
+    quota_mode: true
+    rate_limit:
+      unit: minute
+      requests_per_unit: 1
+    metadata:
+      service_with_quota:
+        name: \"service_1\"
+  - key: service
+    value: service_2
+    quota_mode: true
+    rate_limit:
+      unit: minute
+      requests_per_unit: 2
+    metadata:
+      service_with_quota:
+        name: \"service_2\"
+  - key: plain
+    rate_limit:
+      unit: minute
+      requests_per_unit: 1
+";
+
+fn services() -> RateLimitRequest {
+    request(
+        "rl",
+        vec![
+            desc(&[("service", "service_1")]),
+            desc(&[("service", "service_2")]),
+        ],
+    )
+}
+
+fn chosen(r: &RateLimitResponse) -> String {
+    let m = r.dynamic_metadata.as_ref().expect("dynamic metadata");
+    m.fields
+        .get("metadata")
+        .map_or_else(|| "-".to_owned(), json)
+}
+
+#[test]
+fn quota_groups_fail_over_until_every_group_is_spent() {
+    // quota.sh: both buckets are debited, and only when both are spent is
+    // the request refused.
+    let s = service(QUOTA).with_response_dynamic_metadata(true);
+    let codes = |r: &RateLimitResponse| {
+        (
+            ok(r.overall_code),
+            r.statuses.iter().map(|st| ok(st.code)).collect::<Vec<_>>(),
+        )
+    };
+    let r = s.decide_at(&services(), T).unwrap();
+    assert_eq!(codes(&r), (true, vec![true, true]));
+    assert_eq!(chosen(&r), r#"{"service_with_quota":{"name":"service_1"}}"#);
+    let r = s.decide_at(&services(), T).unwrap();
+    // service_1 is over and says so; service_2 still serves, and only its
+    // metadata is returned.
+    assert_eq!(codes(&r), (true, vec![false, true]));
+    assert_eq!(chosen(&r), r#"{"service_with_quota":{"name":"service_2"}}"#);
+    let r = s.decide_at(&services(), T).unwrap();
+    assert_eq!(codes(&r), (false, vec![false, false]));
+    assert_eq!(chosen(&r), "-");
+    // The next window refreshes both.
+    let r = s.decide_at(&services(), T + 60).unwrap();
+    assert_eq!(codes(&r), (true, vec![true, true]));
+
+    // A limit outside quota mode still refuses on its own.
+    let s = service(QUOTA);
+    let both = || {
+        let mut r = services();
+        r.descriptors.push(desc(&[("plain", "x")]));
+        r
+    };
+    assert!(ok(s.decide_at(&both(), T).unwrap().overall_code));
+    let r = s.decide_at(&both(), T).unwrap();
+    assert!(over(r.overall_code), "plain is over, service_2 is not");
+    assert!(ok(r.statuses[1].code));
+    assert!(r.dynamic_metadata.is_none(), "off unless asked for");
+}
+
+#[test]
+fn a_quota_group_is_its_backend_and_model_and_spent_when_any_bucket_is() {
+    let cfg = "domain: ai
+descriptors:
+  - key: backend_name
+    value: a
+    quota_mode: true
+    rate_limit: {unit: minute, requests_per_unit: 1}
+    metadata: {pick: {backend: a}}
+    descriptors:
+      - key: model_name_override
+        value: m
+        quota_mode: true
+        rate_limit: {unit: minute, requests_per_unit: 5}
+        metadata: {pick: {backend: a, model: m}, tier: gold}
+  - key: backend_name
+    value: b
+    quota_mode: true
+    rate_limit: {unit: minute, requests_per_unit: 2}
+    metadata: {pick: {backend: b}, tier: silver}
+";
+    let s = service(cfg).with_response_dynamic_metadata(true);
+    let req = || {
+        request(
+            "ai",
+            vec![
+                desc(&[("backend_name", "a")]),
+                desc(&[("backend_name", "a"), ("model_name_override", "m")]),
+                desc(&[("backend_name", "a"), ("tenant", "t")]),
+                desc(&[("backend_name", "b")]),
+            ],
+        )
+    };
+    let backends = |r: &RateLimitResponse| {
+        r.dynamic_metadata
+            .as_ref()
+            .unwrap()
+            .fields
+            .get("passedBackends")
+            .map_or_else(|| "-".to_owned(), json)
+    };
+    let r = s.decide_at(&req(), T).unwrap();
+    assert!(ok(r.overall_code));
+    // Three groups: a|, a|m and b|, each once; the tenant descriptor has
+    // no limit and is no quota descriptor.
+    assert_eq!(
+        backends(&r),
+        r#"[{"backend_name":"a","model_name_override":""},{"backend_name":"a","model_name_override":"m"},{"backend_name":"b","model_name_override":""}]"#
+    );
+    // Merged in order: the first value of a key stays, maps join.
+    assert_eq!(
+        chosen(&r),
+        r#"{"pick":{"backend":"a","model":"m"},"tier":"gold"}"#
+    );
+    // a| is spent, so its descriptor is not offered, but the tenant one,
+    // with no limit, passes and names backend a: as upstream, it is.
+    let r = s.decide_at(&req(), T).unwrap();
+    assert!(ok(r.overall_code));
+    assert_eq!(
+        backends(&r),
+        r#"[{"backend_name":"a","model_name_override":"m"},{"backend_name":"a","model_name_override":""},{"backend_name":"b","model_name_override":""}]"#
+    );
+    assert_eq!(
+        chosen(&r),
+        r#"{"pick":{"backend":"a","model":"m"},"tier":"gold"}"#
+    );
+    // b| is spent too; a|m still has budget, so the request passes.
+    let r = s.decide_at(&req(), T).unwrap();
+    assert!(ok(r.overall_code));
+    assert_eq!(
+        backends(&r),
+        r#"[{"backend_name":"a","model_name_override":"m"},{"backend_name":"a","model_name_override":""}]"#
+    );
+    // Spend a|m: every group is over.
+    for _ in 0..2 {
+        s.decide_at(
+            &request(
+                "ai",
+                vec![desc(&[("backend_name", "a"), ("model_name_override", "m")])],
+            ),
+            T,
+        )
+        .unwrap();
+    }
+    let r = s.decide_at(&req(), T).unwrap();
+    assert!(over(r.overall_code));
+    assert_eq!(
+        backends(&r),
+        r#"[{"backend_name":"a","model_name_override":""}]"#
+    );
+    assert_eq!(chosen(&r), "-");
+    // Without the tenant descriptor nothing is offered.
+    let mut only = req();
+    only.descriptors.remove(2);
+    let r = s.decide_at(&only, T).unwrap();
+    assert_eq!(backends(&r), "-");
+}
+
+#[test]
+fn global_quota_mode_puts_every_descriptor_in_a_quota_group() {
+    let yaml = "domain: d\ndescriptors:\n  - key: a\n    rate_limit: {unit: minute, requests_per_unit: 1}\n  - key: b\n    rate_limit: {unit: minute, requests_per_unit: 1}\n  - key: u\n    rate_limit: {unlimited: true}\n";
+    let s = service(yaml)
+        .with_global_quota_mode(true)
+        .with_response_dynamic_metadata(true);
+    let req = |keys: &[&str]| request("d", keys.iter().map(|k| desc(&[(*k, "1")])).collect());
+    assert!(ok(s
+        .decide_at(&req(&["a", "b", "u"]), T)
+        .unwrap()
+        .overall_code));
+    let r = s.decide_at(&req(&["a", "b", "u"]), T).unwrap();
+    assert!(
+        over(r.overall_code),
+        "both groups over; unlimited is in none"
+    );
+    assert!(
+        !r.dynamic_metadata
+            .unwrap()
+            .fields
+            .contains_key("passedBackends")
+    );
+    // An unmatched descriptor is a group too, and never spent, so the
+    // service never refuses beside one: as the upstream QUOTA_MODE does.
+    let r = s.decide_at(&req(&["a", "b", "zzz"]), T).unwrap();
+    assert!(ok(r.overall_code));
+    assert!(over(r.statuses[0].code) && over(r.statuses[1].code));
+    // Without global quota mode the same counters refuse.
+    let s = service(yaml);
+    s.decide_at(&req(&["a"]), T).unwrap();
+    assert!(over(
+        s.decide_at(&req(&["a", "zzz"]), T).unwrap().overall_code
+    ));
+}
+
+#[test]
+fn a_quota_descriptor_over_its_limit_does_not_take_the_headers() {
+    let yaml = "domain: d\ndescriptors:\n  - key: n\n    rate_limit: {unit: minute, requests_per_unit: 1}\n  - key: q\n    quota_mode: true\n    rate_limit: {unit: hour, requests_per_unit: 1}\n";
+    let s = service(yaml).with_response_headers(ResponseHeaders::default());
+    s.decide_at(&request("d", vec![desc(&[("q", "1")])]), T)
+        .unwrap();
+    // n reaches 0 left without going over; q is over. The headers stay on
+    // n, the first with the least left, where an over descriptor outside
+    // quota mode would have taken them.
+    let r = s
+        .decide_at(
+            &request("d", vec![desc(&[("n", "1")]), desc(&[("q", "1")])]),
+            T + 10,
+        )
+        .unwrap();
+    assert!(over(r.overall_code), "q's is the only quota group, spent");
+    assert!(ok(r.statuses[0].code) && over(r.statuses[1].code));
+    let reset = r
+        .response_headers_to_add
+        .iter()
+        .find(|h| h.key == "RateLimit-Reset")
+        .unwrap();
+    assert_eq!(reset.value, "50", "n's minute, not q's hour");
+}
+
+#[test]
+fn dynamic_metadata_describes_the_request() {
+    let s = service(QUOTA).with_response_dynamic_metadata(true);
+    let mut req = services();
+    req.hits_addend = 0;
+    req.descriptors[0].hits_addend = Some(protobuf::UInt64Value { value: 0 });
+    req.descriptors[1].limit = Some(RateLimitOverride {
+        requests_per_unit: 42,
+        unit: RateLimitUnit::Hour.into(),
+        unit_multiplier: None,
+    });
+    let r = s.decide_at(&req, T).unwrap();
+    let m = r.dynamic_metadata.unwrap();
+    // The override's descriptor has no metadata: an override is a limit
+    // of the request's own, outside quota mode.
+    assert_eq!(
+        struct_json(&m),
+        r#"{"descriptors":[{"entries":["service=service_1"],"hitsAddend":0},{"entries":["service=service_2"],"limit":"requests_per_unit:42 unit:HOUR"}],"domain":"rl","metadata":{"service_with_quota":{"name":"service_1"}}}"#
+    );
+    req.hits_addend = 3;
+    let m = s.decide_at(&req, T).unwrap().dynamic_metadata.unwrap();
+    assert_eq!(json(&m.fields["hitsAddend"]), "3");
+}
+
+#[test]
+fn metadata_values_keep_their_types() {
+    let yaml = "domain: d\ndescriptors:\n  - key: k\n    rate_limit: {unit: minute, requests_per_unit: 9}\n    metadata:\n      s: text\n      n: 1.5\n      b: off\n      z: ~\n      l: [1, two]\n";
+    let s = service(yaml).with_response_dynamic_metadata(true);
+    let r = s
+        .decide_at(&request("d", vec![desc(&[("k", "v")])]), T)
+        .unwrap();
+    assert_eq!(
+        chosen(&r),
+        r#"{"b":false,"l":[1,"two"],"n":1.5,"s":"text","z":null}"#
+    );
+    // A descriptor in shadow mode passes, so its metadata is returned
+    // even over its limit.
+    let yaml = "domain: d\ndescriptors:\n  - key: k\n    shadow_mode: true\n    rate_limit: {unit: minute, requests_per_unit: 0}\n    metadata: {m: 1}\n";
+    let s = service(yaml).with_response_dynamic_metadata(true);
+    let r = s
+        .decide_at(&request("d", vec![desc(&[("k", "v")])]), T)
+        .unwrap();
+    assert_eq!(chosen(&r), r#"{"m":1}"#);
+}
+
+#[test]
+fn overrides_print_as_go_prints_them() {
+    let o = |rpu, unit, mult: Option<u32>| RateLimitOverride {
+        requests_per_unit: rpu,
+        unit,
+        unit_multiplier: mult.map(|value| protobuf::UInt32Value { value }),
+    };
+    assert_eq!(
+        override_text(&o(10, 2, None)),
+        "requests_per_unit:10 unit:MINUTE"
+    );
+    assert_eq!(
+        override_text(&o(10, 1, Some(30))),
+        "requests_per_unit:10 unit:SECOND unit_multiplier:{value:30}"
+    );
+    assert_eq!(override_text(&o(0, 0, Some(0))), "unit_multiplier:{}");
+    assert_eq!(override_text(&o(0, 99, None)), "unit:99");
+    assert_eq!(override_text(&o(0, 0, None)), "");
+}

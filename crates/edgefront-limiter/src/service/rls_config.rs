@@ -16,6 +16,8 @@
 //! runtime_ignore_dotfiles = false              # RUNTIME_IGNOREDOTFILES
 //! merge_domain_config = false                  # MERGE_DOMAIN_CONFIG
 //! shadow_mode = false                          # SHADOW_MODE
+//! quota_mode = false                           # QUOTA_MODE
+//! response_dynamic_metadata = false            # RESPONSE_DYNAMIC_METADATA
 //! ```
 //!
 //! Every key is optional and defaults as the service does. A relative
@@ -34,11 +36,14 @@
 //! subdirectory, `config/api.yaml`, in every message about it.
 //!
 //! **Loading** ([`load`]) builds the descriptor trees with
-//! [`DescriptorConfig::load`], which takes `shadow_mode`, `replaces` and
-//! `unlimited` as the service does and refuses what it refuses with its
-//! messages. Global `shadow_mode` is not part of the trees: the decision
-//! service applies it to whole responses (`RateLimitService::
-//! with_global_shadow_mode`).
+//! [`DescriptorConfig::load`], which takes `shadow_mode`, `quota_mode`,
+//! `metadata`, `replaces` and `unlimited` as the service does and refuses
+//! what it refuses with its messages. The global settings are not part of
+//! the trees: the decision service applies `shadow_mode`, `quota_mode`
+//! and `response_dynamic_metadata` to whole responses
+//! (`RateLimitService::with_global_shadow_mode`, `with_global_quota_mode`
+//! and `with_response_dynamic_metadata`), and [`RlsSettings::service`]
+//! sets all three.
 //!
 //! **Lints** ([`lint`]) find what loads but cannot do what it says, each
 //! with its file and line:
@@ -55,6 +60,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use super::rls::RateLimitService;
 use crate::descriptor::{DescriptorConfig, Node, parse_yaml, wildcard_match};
 use crate::lint::Class;
 
@@ -82,6 +88,10 @@ pub struct RlsSettings {
     pub merge_domain_config: bool,
     /// Every response is `OK`, whatever its descriptors say.
     pub shadow_mode: bool,
+    /// Every limited descriptor is in quota mode.
+    pub quota_mode: bool,
+    /// Responses carry dynamic metadata.
+    pub response_dynamic_metadata: bool,
 }
 
 impl Default for RlsSettings {
@@ -93,6 +103,8 @@ impl Default for RlsSettings {
             runtime_ignore_dotfiles: false,
             merge_domain_config: false,
             shadow_mode: false,
+            quota_mode: false,
+            response_dynamic_metadata: false,
         }
     }
 }
@@ -117,8 +129,9 @@ impl RlsSettings {
     /// The settings from the service's environment variables, looked up
     /// with `var`: `RUNTIME_ROOT`, `RUNTIME_SUBDIRECTORY`,
     /// `RUNTIME_APPDIRECTORY`, `RUNTIME_IGNOREDOTFILES`,
-    /// `MERGE_DOMAIN_CONFIG` and `SHADOW_MODE`. An unset variable keeps its
-    /// default; a boolean that Go would not parse is an error.
+    /// `MERGE_DOMAIN_CONFIG`, `SHADOW_MODE`, `QUOTA_MODE` and
+    /// `RESPONSE_DYNAMIC_METADATA`. An unset variable keeps its default; a
+    /// boolean that Go would not parse is an error.
     pub fn from_env(var: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
         let mut s = RlsSettings::default();
         if let Some(v) = var("RUNTIME_ROOT") {
@@ -139,7 +152,22 @@ impl RlsSettings {
         flag("RUNTIME_IGNOREDOTFILES", &mut s.runtime_ignore_dotfiles)?;
         flag("MERGE_DOMAIN_CONFIG", &mut s.merge_domain_config)?;
         flag("SHADOW_MODE", &mut s.shadow_mode)?;
+        flag("QUOTA_MODE", &mut s.quota_mode)?;
+        flag(
+            "RESPONSE_DYNAMIC_METADATA",
+            &mut s.response_dynamic_metadata,
+        )?;
         Ok(s)
+    }
+
+    /// `service` with the settings that apply to whole responses: global
+    /// shadow mode, global quota mode and dynamic metadata.
+    #[must_use]
+    pub fn service(&self, service: RateLimitService) -> RateLimitService {
+        service
+            .with_global_shadow_mode(self.shadow_mode)
+            .with_global_quota_mode(self.quota_mode)
+            .with_response_dynamic_metadata(self.response_dynamic_metadata)
     }
 
     /// The settings with a relative `runtime_root` taken from `base`, the
@@ -252,22 +280,26 @@ pub struct RlsStats {
     pub unlimited: usize,
     /// Descriptors in shadow mode.
     pub shadow: usize,
+    /// Descriptors in quota mode.
+    pub quota: usize,
 }
 
 impl fmt::Display for RlsStats {
-    /// `3 files, 2 domains, 12 descriptors, 7 limits, 1 unlimited, 2 in shadow mode`.
+    /// `3 files, 2 domains, 12 descriptors, 7 limits, 1 unlimited, 2 in
+    /// shadow mode, 0 in quota mode`.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let n =
             |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
         write!(
             f,
-            "{}, {}, {}, {}, {} unlimited, {} in shadow mode",
+            "{}, {}, {}, {}, {} unlimited, {} in shadow mode, {} in quota mode",
             n(self.files, "file", "files"),
             n(self.domains, "domain", "domains"),
             n(self.descriptors, "descriptor", "descriptors"),
             n(self.limits, "limit", "limits"),
             self.unlimited,
-            self.shadow
+            self.shadow,
+            self.quota
         )
     }
 }
@@ -514,6 +546,9 @@ fn level(
         let shadow = flag(node, "shadow_mode");
         if shadow {
             stats.shadow += 1;
+        }
+        if flag(node, "quota_mode") {
+            stats.quota += 1;
         }
         match rl {
             Some(_) if unlimited => stats.unlimited += 1,

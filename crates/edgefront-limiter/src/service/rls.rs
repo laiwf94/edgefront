@@ -25,20 +25,40 @@
 //!   `duration_until_reset`, the time to the end of its window. It is
 //!   `OVER_LIMIT` once its counter passes the limit, except in shadow
 //!   mode, where it stays `OK`.
-//! - `overall_code` is `OVER_LIMIT` when any status is, unless the service
-//!   is in global shadow mode (the service's `SHADOW_MODE`), where it is
-//!   `OK` while the statuses still say which descriptors are over.
+//! - A descriptor whose limit has `quota_mode`, or every limited one in
+//!   global quota mode (the service's `QUOTA_MODE`), belongs to a quota
+//!   group: the descriptors with the same `backend_name` and
+//!   `model_name_override` entries, or, with neither, the same entries. A
+//!   group is over when any of its descriptors is.
+//! - `overall_code` is `OVER_LIMIT` when any status outside quota groups
+//!   is, or when there are quota groups and every one is over, so a
+//!   caller can fail over between backends until all are spent. In global
+//!   shadow mode (the service's `SHADOW_MODE`) it is `OK` while the
+//!   statuses still say which descriptors are over.
 //! - With [`ResponseHeaders`] set (the service's
 //!   `LIMIT_RESPONSE_HEADERS_ENABLED`), `response_headers_to_add` carries
 //!   `RateLimit-Limit`, `RateLimit-Remaining` and `RateLimit-Reset` for
-//!   the descriptor closest to its limit: the last one over it, else the
-//!   one with the least remaining. Envoy adds them to the response it
-//!   sends downstream.
+//!   the descriptor closest to its limit: the last one outside quota
+//!   groups over it, else the first with the least remaining. Envoy adds
+//!   them to the response it sends downstream.
+//! - With dynamic metadata on (the service's `RESPONSE_DYNAMIC_METADATA`),
+//!   `dynamic_metadata` describes the request and what may still serve
+//!   it: `domain`; `descriptors`, each with its `entries` as `key=value`,
+//!   its `limit` override as Go's text format prints it and its own
+//!   `hitsAddend`; the request's `hitsAddend` when not 0; `metadata`, the
+//!   configured metadata of every descriptor under its limit and not in
+//!   a spent quota group, merged in order (the first value of a key
+//!   stays, maps join); and, when there are quota groups,
+//!   `passedBackends`, the `backend_name` and `model_name_override` of
+//!   each such descriptor that names them, once per group. Envoy puts it
+//!   under the filter's name, so a route can pick its upstream from
+//!   `%DYNAMIC_METADATA(envoy.filters.http.ratelimit:metadata:...)%`.
 //!
 //! [`RateLimitService::call`] serves the method over gRPC on tonic's
 //! framing, with the messages encoded by prost through [`ProstCodec`];
 //! any HTTP/2 server that hands it the request can serve it.
 
+use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -49,13 +69,18 @@ use tonic::server::{Grpc, UnaryService};
 use tonic::{Request, Response, Status};
 
 use super::proto::envoy::config::core::v3::HeaderValue;
+use super::proto::envoy::extensions::common::ratelimit::v3::RateLimitDescriptor;
+use super::proto::envoy::extensions::common::ratelimit::v3::rate_limit_descriptor::RateLimitOverride;
 use super::proto::envoy::service::ratelimit::v3::rate_limit_response::{
     Code, DescriptorStatus, RateLimit, rate_limit,
 };
 use super::proto::envoy::service::ratelimit::v3::{RateLimitRequest, RateLimitResponse};
 use super::proto::envoy::r#type::v3::RateLimitUnit;
 use super::proto::google::protobuf;
-use crate::descriptor::{self, DescriptorLimiter, LimitOverride, Query, Unit};
+use super::proto::google::protobuf::value::Kind;
+use crate::descriptor::{
+    self, DescriptorLimiter, LimitOverride, MetaValue, Query, Unit, merge_metadata,
+};
 
 /// The service's full name.
 pub const SERVICE_NAME: &str = "envoy.service.ratelimit.v3.RateLimitService";
@@ -150,6 +175,8 @@ pub struct RateLimitService {
     headers: Option<Arc<ResponseHeaders>>,
     clock: Arc<Clock>,
     global_shadow: bool,
+    global_quota: bool,
+    dynamic_metadata: bool,
 }
 
 impl std::fmt::Debug for RateLimitService {
@@ -158,6 +185,8 @@ impl std::fmt::Debug for RateLimitService {
             .field("limiter", &self.limiter)
             .field("headers", &self.headers)
             .field("global_shadow", &self.global_shadow)
+            .field("global_quota", &self.global_quota)
+            .field("dynamic_metadata", &self.dynamic_metadata)
             .finish_non_exhaustive()
     }
 }
@@ -200,6 +229,128 @@ fn clamp(n: u64) -> u32 {
     u32::try_from(n).unwrap_or(u32::MAX)
 }
 
+/// The descriptor entries that name a quota group's backend and model.
+const BACKEND_NAME: &str = "backend_name";
+const MODEL_NAME_OVERRIDE: &str = "model_name_override";
+
+/// A quota descriptor's group, as the service keys it: its `backend_name`
+/// and `model_name_override` values when it has either, else all its
+/// entries, so unrelated descriptors never share a group.
+fn quota_group(d: &RateLimitDescriptor) -> (String, Option<(&str, &str)>) {
+    let (mut backend, mut model) = ("", "");
+    let mut all = String::new();
+    for e in &d.entries {
+        match e.key.as_str() {
+            BACKEND_NAME => backend = &e.value,
+            MODEL_NAME_OVERRIDE => model = &e.value,
+            _ => {}
+        }
+        all.push_str(&e.key);
+        all.push('=');
+        all.push_str(&e.value);
+        all.push(';');
+    }
+    if backend.is_empty() && model.is_empty() {
+        (all, None)
+    } else {
+        (format!("{backend}|{model}"), Some((backend, model)))
+    }
+}
+
+fn string(s: impl Into<String>) -> protobuf::Value {
+    protobuf::Value {
+        kind: Some(Kind::StringValue(s.into())),
+    }
+}
+
+fn number(n: f64) -> protobuf::Value {
+    protobuf::Value {
+        kind: Some(Kind::NumberValue(n)),
+    }
+}
+
+fn list(values: Vec<protobuf::Value>) -> protobuf::Value {
+    protobuf::Value {
+        kind: Some(Kind::ListValue(protobuf::ListValue { values })),
+    }
+}
+
+fn object(fields: HashMap<String, protobuf::Value>) -> protobuf::Value {
+    protobuf::Value {
+        kind: Some(Kind::StructValue(protobuf::Struct { fields })),
+    }
+}
+
+/// A metadata value as a `google.protobuf.Value`.
+fn meta_value(v: &MetaValue) -> protobuf::Value {
+    protobuf::Value {
+        kind: Some(match v {
+            MetaValue::Null => Kind::NullValue(protobuf::NullValue::NullValue.into()),
+            MetaValue::Bool(b) => Kind::BoolValue(*b),
+            MetaValue::Number(n) => Kind::NumberValue(*n),
+            MetaValue::String(s) => Kind::StringValue(s.clone()),
+            MetaValue::List(l) => Kind::ListValue(protobuf::ListValue {
+                values: l.iter().map(meta_value).collect(),
+            }),
+            MetaValue::Map(m) => Kind::StructValue(meta_struct(m)),
+        }),
+    }
+}
+
+fn meta_struct(m: &[(String, MetaValue)]) -> protobuf::Struct {
+    protobuf::Struct {
+        fields: m.iter().map(|(k, v)| (k.clone(), meta_value(v))).collect(),
+    }
+}
+
+/// A limit override as Go's `String()` prints it, in protobuf's text
+/// format on one line: `requests_per_unit:42 unit:HOUR
+/// unit_multiplier:{value:2}`, fields at their zero value left out and an
+/// enum number the API does not name printed as the number. Go inserts a
+/// second space between fields at random to keep callers from relying on
+/// the form; this prints one.
+fn override_text(o: &RateLimitOverride) -> String {
+    let mut parts = Vec::with_capacity(3);
+    if o.requests_per_unit != 0 {
+        parts.push(format!("requests_per_unit:{}", o.requests_per_unit));
+    }
+    if o.unit != 0 {
+        parts.push(match RateLimitUnit::try_from(o.unit) {
+            Ok(u) => format!("unit:{}", u.as_str_name()),
+            Err(_) => format!("unit:{}", o.unit),
+        });
+    }
+    if let Some(m) = o.unit_multiplier {
+        parts.push(if m.value == 0 {
+            "unit_multiplier:{}".to_owned()
+        } else {
+            format!("unit_multiplier:{{value:{}}}", m.value)
+        });
+    }
+    parts.join(" ")
+}
+
+/// A request descriptor in the response's dynamic metadata.
+fn descriptor_value(d: &RateLimitDescriptor) -> protobuf::Value {
+    let mut fields = HashMap::with_capacity(3);
+    fields.insert(
+        "entries".to_owned(),
+        list(
+            d.entries
+                .iter()
+                .map(|e| string(format!("{}={}", e.key, e.value)))
+                .collect(),
+        ),
+    );
+    if let Some(o) = &d.limit {
+        fields.insert("limit".to_owned(), string(override_text(o)));
+    }
+    if let Some(h) = d.hits_addend {
+        fields.insert("hitsAddend".to_owned(), number(h.value as f64));
+    }
+    object(fields)
+}
+
 fn header(key: &str, value: u64) -> HeaderValue {
     HeaderValue {
         key: key.to_owned(),
@@ -217,7 +368,25 @@ impl RateLimitService {
             headers: None,
             clock: Arc::new(unix_now),
             global_shadow: false,
+            global_quota: false,
+            dynamic_metadata: false,
         }
+    }
+
+    /// Puts every limited descriptor in quota mode, as the service's
+    /// `QUOTA_MODE` does, whatever its own `quota_mode` says.
+    #[must_use]
+    pub fn with_global_quota_mode(mut self, on: bool) -> Self {
+        self.global_quota = on;
+        self
+    }
+
+    /// Returns `dynamic_metadata` on every response, as the service's
+    /// `RESPONSE_DYNAMIC_METADATA` does. See the module docs.
+    #[must_use]
+    pub fn with_response_dynamic_metadata(mut self, on: bool) -> Self {
+        self.dynamic_metadata = on;
+        self
     }
 
     /// Answers `OK` overall to every request, as the service's
@@ -303,11 +472,15 @@ impl RateLimitService {
             });
         }
         let decision = self.limiter.decide(&req.domain, &queries, now_secs);
-        Ok(self.response(&decision))
+        Ok(self.response(req, &decision))
     }
 
-    /// The v3 response for a decision.
-    fn response(&self, decision: &descriptor::Response) -> RateLimitResponse {
+    /// The v3 response for a decision on `req`.
+    fn response(
+        &self,
+        req: &RateLimitRequest,
+        decision: &descriptor::Response,
+    ) -> RateLimitResponse {
         let statuses: Vec<DescriptorStatus> = decision
             .statuses
             .iter()
@@ -353,35 +526,79 @@ impl RateLimitService {
                 }
             })
             .collect();
-        let mut response_headers_to_add = Vec::new();
-        if let Some(names) = &self.headers {
-            // The descriptor closest to its limit: the last over it, else
-            // the first with the least remaining.
-            let mut closest: Option<(&DescriptorStatus, u64)> = None;
-            for (st, s) in statuses.iter().zip(&decision.statuses) {
-                if st.current_limit.is_none() {
-                    continue;
-                }
-                let closer = closest.is_none_or(|(c, _)| {
-                    s.over_limit
-                        || (c.code != i32::from(Code::OverLimit)
-                            && st.limit_remaining < c.limit_remaining)
-                });
-                if closer {
-                    closest = Some((st, s.reset_secs));
-                }
+        // The descriptor closest to its limit, for the headers: the last
+        // over it outside quota groups, else the first with the least
+        // remaining. A status left at u32::MAX remaining is never closer.
+        let mut closest: Option<(&DescriptorStatus, u64)> = None;
+        let mut min_remaining = u32::MAX;
+        // Descriptors under their limit, in order, and quota groups: key,
+        // whether spent, and each quota descriptor's group.
+        let mut passed = Vec::with_capacity(statuses.len());
+        let mut groups: Vec<(String, bool)> = Vec::new();
+        let mut group_of: Vec<Option<usize>> = Vec::new();
+        let mut failed = false;
+        for (i, (st, s)) in statuses.iter().zip(&decision.statuses).enumerate() {
+            if st.current_limit.is_some() && st.limit_remaining < min_remaining {
+                closest = Some((st, s.reset_secs));
+                min_remaining = st.limit_remaining;
             }
-            if let Some((st, reset)) = closest {
-                let limit = st.current_limit.as_ref().map_or(0, |l| l.requests_per_unit);
-                response_headers_to_add = vec![
-                    header(&names.limit, u64::from(limit)),
-                    header(&names.remaining, u64::from(st.limit_remaining)),
-                    header(&names.reset, reset),
-                ];
+            // No limit, or replaced, passes, in a quota group only when
+            // every descriptor is in quota mode.
+            let (quota, over) = match &s.limit {
+                Some(l) if l.unlimited => continue,
+                Some(l) => (self.global_quota || l.quota_mode, s.over_limit),
+                None => (self.global_quota, false),
+            };
+            if !over {
+                passed.push(i);
+            }
+            if quota {
+                let key = quota_group(&req.descriptors[i]).0;
+                let g = match groups.iter().position(|(k, _)| *k == key) {
+                    Some(g) => g,
+                    None => {
+                        groups.push((key, false));
+                        groups.len() - 1
+                    }
+                };
+                groups[g].1 |= over;
+                group_of.resize(i + 1, None);
+                group_of[i] = Some(g);
+            } else if over {
+                failed = true;
+                closest = Some((st, s.reset_secs));
+                min_remaining = 0;
             }
         }
+        let quota_spent = !groups.is_empty() && groups.iter().all(|(_, spent)| *spent);
+        let over_limit = failed || quota_spent;
+
+        let mut response_headers_to_add = Vec::new();
+        if let (Some(names), Some((st, reset))) = (&self.headers, closest) {
+            let limit = st.current_limit.as_ref().map_or(0, |l| l.requests_per_unit);
+            response_headers_to_add = vec![
+                header(&names.limit, u64::from(limit)),
+                header(&names.remaining, u64::from(st.limit_remaining)),
+                header(&names.reset, reset),
+            ];
+        }
+        let dynamic_metadata = self.dynamic_metadata.then(|| {
+            // Only descriptors that can still serve: a passed one in a
+            // spent quota group cannot.
+            let available: Vec<usize> = passed
+                .into_iter()
+                .filter(|&i| {
+                    group_of
+                        .get(i)
+                        .copied()
+                        .flatten()
+                        .is_none_or(|g| !groups[g].1)
+                })
+                .collect();
+            self.dynamic_metadata(req, decision, &available, !groups.is_empty())
+        });
         RateLimitResponse {
-            overall_code: if decision.over_limit && !self.global_shadow {
+            overall_code: if over_limit && !self.global_shadow {
                 Code::OverLimit
             } else {
                 Code::Ok
@@ -389,8 +606,69 @@ impl RateLimitService {
             .into(),
             statuses,
             response_headers_to_add,
+            dynamic_metadata,
             ..RateLimitResponse::default()
         }
+    }
+
+    /// The response's dynamic metadata, `available` being the descriptors
+    /// that may still serve the request. See the module docs.
+    fn dynamic_metadata(
+        &self,
+        req: &RateLimitRequest,
+        decision: &descriptor::Response,
+        available: &[usize],
+        quota: bool,
+    ) -> protobuf::Struct {
+        let mut fields = HashMap::with_capacity(5);
+        fields.insert("domain".to_owned(), string(req.domain.clone()));
+        fields.insert(
+            "descriptors".to_owned(),
+            list(req.descriptors.iter().map(descriptor_value).collect()),
+        );
+        if req.hits_addend != 0 {
+            fields.insert("hitsAddend".to_owned(), number(f64::from(req.hits_addend)));
+        }
+        let mut merged = Vec::new();
+        for &i in available {
+            if let Some(m) = decision.statuses[i]
+                .limit
+                .as_ref()
+                .and_then(|l| l.metadata.as_ref())
+            {
+                merge_metadata(&mut merged, m);
+            }
+        }
+        if !merged.is_empty() {
+            fields.insert(
+                "metadata".to_owned(),
+                protobuf::Value {
+                    kind: Some(Kind::StructValue(meta_struct(&merged))),
+                },
+            );
+        }
+        if quota {
+            let mut seen = Vec::new();
+            let mut backends = Vec::new();
+            for &i in available {
+                let (key, names) = quota_group(&req.descriptors[i]);
+                let Some((backend, model)) = names else {
+                    continue;
+                };
+                if seen.contains(&key) {
+                    continue;
+                }
+                seen.push(key);
+                backends.push(object(HashMap::from([
+                    (BACKEND_NAME.to_owned(), string(backend)),
+                    (MODEL_NAME_OVERRIDE.to_owned(), string(model)),
+                ])));
+            }
+            if !backends.is_empty() {
+                fields.insert("passedBackends".to_owned(), list(backends));
+            }
+        }
+        protobuf::Struct { fields }
     }
 
     /// Serves one gRPC request: `ShouldRateLimit` at [`SHOULD_RATE_LIMIT`],

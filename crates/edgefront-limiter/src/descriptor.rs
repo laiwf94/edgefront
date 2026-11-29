@@ -40,7 +40,8 @@
 //! limit when the counter passes `requests_per_unit`. The response is
 //! over the limit when any descriptor is, except those in shadow mode.
 //! Before counting, a limit named in another matched limit's `replaces`
-//! is dropped. Times are whole Unix seconds, since windows are aligned to
+//! is dropped. A limit also carries its descriptor's `quota_mode` and
+//! `metadata`, which the decision service acts on (`service::rls`). Times are whole Unix seconds, since windows are aligned to
 //! the calendar.
 //!
 //! **Loading** ([`DescriptorConfig::load`]) gives the service's own
@@ -54,7 +55,9 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Mutex, PoisonError};
 
+mod metadata;
 mod yaml;
+pub use metadata::{MetaValue, Metadata, merge as merge_metadata};
 pub use yaml::{Node, YamlError, parse as parse_yaml};
 
 /// The unit of a limit.
@@ -111,7 +114,7 @@ impl Unit {
 }
 
 /// A descriptor's limit.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct RateLimit {
     /// The tree path, `domain.key1_value1.subkey1`, as the service's
     /// `FullKey` names it.
@@ -128,11 +131,22 @@ pub struct RateLimit {
     pub replaces: Vec<String>,
     pub detailed_metric: bool,
     pub share_threshold: bool,
+    /// `quota_mode`: the decision service ORs the statuses of a quota
+    /// group's descriptors and refuses the request only when every quota
+    /// group is over (`RateLimitService`'s docs).
+    pub quota_mode: bool,
+    /// The descriptor's `metadata`, which the decision service returns for
+    /// descriptors under their limit. As the service's `GetLimit` keeps
+    /// it: see [`DescriptorConfig::get_limit`].
+    pub metadata: Option<Metadata>,
 }
 
 #[derive(Debug, Default)]
 struct Tree {
     limit: Option<RateLimit>,
+    /// `value_to_metric`: the service names the limit's stats by the
+    /// request's value here, which costs it the metadata.
+    value_to_metric: bool,
     /// Children by `key_value` or `key`.
     children: HashMap<String, Tree>,
     /// Children with a wildcard value: key, pattern, child, in config
@@ -162,6 +176,8 @@ const VALID_KEYS: &[&str] = &[
     "detailed_metric",
     "value_to_metric",
     "share_threshold",
+    "quota_mode",
+    "metadata",
 ];
 
 fn check_keys(n: &Node, file: &str) -> Result<(), String> {
@@ -176,7 +192,10 @@ fn check_keys(n: &Node, file: &str) -> Result<(), String> {
                 if !VALID_KEYS.contains(&k.as_str()) {
                     return Err(format!("{file}: config error, unknown key '{k}'"));
                 }
-                check_keys(v, file)?;
+                // Metadata is the caller's own: its keys are not checked.
+                if k != "metadata" {
+                    check_keys(v, file)?;
+                }
             }
         }
         Node::Seq { items, .. } => {
@@ -273,9 +292,19 @@ impl DescriptorConfig {
     /// service's `GetLimit` finds it; `None` when no limit applies. A
     /// limit with `detailed_metric` is named by the request's own values
     /// (`domain.key7_some_value`), as the service names its stats.
+    ///
+    /// The limit carries its descriptor's metadata unless the service
+    /// rebuilds the limit to rename its stats, which drops it: with
+    /// `detailed_metric` when the matched descriptor has no children, and
+    /// otherwise when a `value_to_metric` descriptor on the way matched
+    /// by its key alone or by a wildcard (without `share_threshold`) puts
+    /// the request's value in the name in place of the config's.
     pub fn get_limit(&self, domain: &str, entries: &[(&str, &str)]) -> Option<RateLimit> {
-        let (limit, _) = self.find(domain, entries)?;
+        let (limit, _, keeps_metadata) = self.find(domain, entries)?;
         let mut limit = limit.clone();
+        if !keeps_metadata {
+            limit.metadata = None;
+        }
         if limit.detailed_metric {
             let mut key = domain.to_owned();
             for (k, v) in entries {
@@ -289,36 +318,52 @@ impl DescriptorConfig {
         Some(limit)
     }
 
-    /// The limit, and whether the walk passed a wildcard with
-    /// `share_threshold` (whose pattern then keys the counter).
+    /// The limit; whether the walk passed a wildcard with
+    /// `share_threshold` (whose pattern then keys the counter); and
+    /// whether the service keeps the limit's metadata (see
+    /// [`get_limit`](Self::get_limit)).
     fn find(
         &self,
         domain: &str,
         entries: &[(&str, &str)],
-    ) -> Option<(&RateLimit, Vec<Option<&str>>)> {
+    ) -> Option<(&RateLimit, Vec<Option<&str>>, bool)> {
         let mut node = self.domains.get(domain)?;
         let mut shared = Vec::with_capacity(entries.len());
         let mut limit = None;
+        // The service's value_to_metric stats name differs from the tree
+        // path: a value where the tree has a key alone or a pattern.
+        let mut renamed = false;
         for (i, (k, v)) in entries.iter().enumerate() {
             let exact = node.children.get(&format!("{k}_{v}"));
-            let (next, share) = match exact {
-                Some(n) => (n, None),
+            let (next, share, pattern) = match exact {
+                Some(n) => (n, None, None),
                 None => match node
                     .wildcards
                     .iter()
                     .find(|(wk, p, _)| wk == k && wildcard_match(p, v))
                 {
-                    Some((_, p, n)) => (n, Some(p.as_str())),
-                    None => (node.children.get(*k)?, None),
+                    Some((_, p, n)) => (n, Some(p.as_str()), Some(p.as_str())),
+                    None => (node.children.get(*k)?, None, Some("")),
                 },
             };
-            shared.push(share.filter(|_| next.limit.as_ref().is_some_and(|l| l.share_threshold)));
+            let share = share.filter(|_| next.limit.as_ref().is_some_and(|l| l.share_threshold));
+            if next.value_to_metric && share.is_none() && pattern.is_some_and(|p| p != *v) {
+                renamed = true;
+            }
+            shared.push(share);
             if i + 1 == entries.len() {
                 limit = next.limit.as_ref();
             }
             node = next;
         }
-        limit.map(|l| (l, shared))
+        let limit = limit?;
+        let leaf = node.children.is_empty() && node.wildcards.is_empty();
+        let keeps_metadata = if limit.detailed_metric {
+            !leaf
+        } else {
+            !renamed
+        };
+        Some((limit, shared, keeps_metadata))
     }
 }
 
@@ -354,7 +399,17 @@ fn load_level(tree: &mut Tree, list: &Node, parent: &str, file: &str) -> Result<
                 "{file}: duplicate descriptor composite key '{full_key}'"
             ));
         }
-        let mut child = Tree::default();
+        let mut child = Tree {
+            value_to_metric: flag(entries, "value_to_metric"),
+            ..Tree::default()
+        };
+        // Read on every descriptor, as the service does, though only a
+        // descriptor with a limit ever returns it.
+        let metadata = match entries.iter().find(|(k, _)| k == "metadata") {
+            Some((_, m)) => metadata::from_yaml(m)
+                .map_err(|e| format!("{file}: error loading config file: {e}"))?,
+            None => None,
+        };
         if let Some(Node::Map { entries: rl, .. }) = get(entries, "rate_limit") {
             let unlimited = flag(rl, "unlimited");
             let unit_text = text(rl, "unit");
@@ -409,6 +464,8 @@ fn load_level(tree: &mut Tree, list: &Node, parent: &str, file: &str) -> Result<
                 replaces,
                 detailed_metric: flag(entries, "detailed_metric"),
                 share_threshold: flag(entries, "share_threshold"),
+                quota_mode: flag(entries, "quota_mode"),
+                metadata,
             });
         }
         if let Some(sub) = get(entries, "descriptors") {
@@ -425,7 +482,7 @@ fn load_level(tree: &mut Tree, list: &Node, parent: &str, file: &str) -> Result<
 }
 
 /// One descriptor's answer.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct DescriptorStatus {
     pub over_limit: bool,
     /// The limit that applied, `None` when none did.
@@ -436,7 +493,7 @@ pub struct DescriptorStatus {
 }
 
 /// A decision on every descriptor of a request.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Response {
     pub over_limit: bool,
     pub statuses: Vec<DescriptorStatus>,
@@ -557,7 +614,17 @@ impl DescriptorLimiter {
                 None => self
                     .config
                     .find(domain, q.entries)
-                    .map(|(l, shared)| (Cow::Borrowed(l), shared)),
+                    .map(|(l, shared, keep)| {
+                        let limit = if keep || l.metadata.is_none() {
+                            Cow::Borrowed(l)
+                        } else {
+                            Cow::Owned(RateLimit {
+                                metadata: None,
+                                ..l.clone()
+                            })
+                        };
+                        (limit, shared)
+                    }),
             })
             .collect();
         let replaced: Vec<&str> = found
@@ -672,6 +739,8 @@ impl LimitOverride {
             replaces: Vec::new(),
             detailed_metric: false,
             share_threshold: false,
+            quota_mode: false,
+            metadata: None,
         }
     }
 }

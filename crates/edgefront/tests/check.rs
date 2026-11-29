@@ -485,7 +485,7 @@ fn envoy_ratelimit_files_and_directories_are_loaded_and_linted() {
     assert_eq!(
         stdout,
         format!(
-            "rls: 1 file, 1 domain, 6 descriptors, 5 limits, 0 unlimited, 1 in shadow mode\n\
+            "rls: 1 file, 1 domain, 6 descriptors, 5 limits, 0 unlimited, 1 in shadow mode, 0 in quota mode\n\
              {path}:8: warning[rls-replaces-unknown]: descriptor api.path_/login.user: replaces 'logon', but no limit in domain api has that name, so it replaces nothing\n\
              {path}:10: warning[rls-zero-limit]: descriptor api.client: the limit allows 0 requests per second (requests_per_unit is missing), so every request it matches is over the limit\n\
              {path}:12: warning[rls-shadow-no-limit]: descriptor api.tenant: shadow_mode is set but the descriptor has no rate_limit, so there is nothing to shadow\n\
@@ -521,7 +521,7 @@ fn envoy_ratelimit_files_and_directories_are_loaded_and_linted() {
     assert_eq!(
         String::from_utf8(out.stdout).unwrap(),
         format!(
-            "rls: 1 file, 1 domain, 13 descriptors, 10 limits, 1 unlimited, 0 in shadow mode\n{basic}: ok\n"
+            "rls: 1 file, 1 domain, 13 descriptors, 10 limits, 1 unlimited, 0 in shadow mode, 0 in quota mode\n{basic}: ok\n"
         )
     );
     assert_eq!(out.status.code(), Some(0));
@@ -542,7 +542,7 @@ fn envoy_ratelimit_files_and_directories_are_loaded_and_linted() {
     assert_eq!(
         String::from_utf8(out.stdout).unwrap(),
         format!(
-            "rls: 2 files, 2 domains, 1 descriptor, 1 limit, 0 unlimited, 0 in shadow mode\n\
+            "rls: 2 files, 2 domains, 1 descriptor, 1 limit, 0 unlimited, 0 in shadow mode, 0 in quota mode\n\
              {}:4: warning[rls-zero-limit]: descriptor a.k: the limit allows 0 requests per hour, so every request it matches is over the limit\n\
              {conf_s}: 1 warning\n",
             conf.join("a.yaml").display()
@@ -596,7 +596,7 @@ fn an_rls_section_checks_the_deployment_it_points_at() {
     assert_eq!(
         stdout,
         format!(
-            "rls: 2 files, 1 domain, 7 descriptors, 6 limits, 0 unlimited, 1 in shadow mode\n\
+            "rls: 2 files, 1 domain, 7 descriptors, 6 limits, 0 unlimited, 1 in shadow mode, 0 in quota mode\n\
              {api}:10: warning[rls-zero-limit]: descriptor api.client: the limit allows 0 requests per second (requests_per_unit is missing), so every request it matches is over the limit\n\
              {api}:12: warning[rls-shadow-no-limit]: descriptor api.tenant: shadow_mode is set but the descriptor has no rate_limit, so there is nothing to shadow\n\
              {api}:16: warning[rls-wildcard-shadowed]: descriptor api.ua_curl*: never reached: the wildcard value '*' on line 13 matches every value this descriptor would, and is tried first\n\

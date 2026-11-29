@@ -1,6 +1,9 @@
 use std::path::{Path, PathBuf};
 
+use std::sync::Arc;
+
 use super::*;
+use crate::descriptor::{DescriptorLimiter, MetaValue};
 
 const BASIC: &str = include_str!("../../../tests/data/envoy_ratelimit/basic_config.yaml");
 const WILDCARD: &str = include_str!("../../../tests/data/envoy_ratelimit/wildcard.yaml");
@@ -76,6 +79,8 @@ fn settings_come_from_the_services_environment_variables() {
         ("RUNTIME_IGNOREDOTFILES", "true"),
         ("MERGE_DOMAIN_CONFIG", "1"),
         ("SHADOW_MODE", "T"),
+        ("QUOTA_MODE", "true"),
+        ("RESPONSE_DYNAMIC_METADATA", "1"),
     ];
     let get = |k: &str| {
         env.iter()
@@ -92,6 +97,8 @@ fn settings_come_from_the_services_environment_variables() {
             runtime_ignore_dotfiles: true,
             merge_domain_config: true,
             shadow_mode: true,
+            quota_mode: true,
+            response_dynamic_metadata: true,
         }
     );
     assert_eq!(s.config_dir(), Path::new("/data/ratelimit/limits"));
@@ -112,6 +119,10 @@ fn settings_come_from_the_services_environment_variables() {
         let e = RlsSettings::from_env(|k| (k == "MERGE_DOMAIN_CONFIG").then(|| bad.to_owned()))
             .unwrap_err();
         assert_eq!(e, format!("MERGE_DOMAIN_CONFIG: invalid boolean '{bad}'"));
+    }
+    for name in ["QUOTA_MODE", "RESPONSE_DYNAMIC_METADATA"] {
+        let e = RlsSettings::from_env(|k| (k == name).then(|| "yes".to_owned())).unwrap_err();
+        assert_eq!(e, format!("{name}: invalid boolean 'yes'"));
     }
 }
 
@@ -278,11 +289,12 @@ fn the_services_own_configs_load_unchanged_and_are_clean() {
             limits: 10,
             unlimited: 1,
             shadow: 0,
+            quota: 0,
         }
     );
     assert_eq!(
         loaded.stats.to_string(),
-        "1 file, 1 domain, 13 descriptors, 10 limits, 1 unlimited, 0 in shadow mode"
+        "1 file, 1 domain, 13 descriptors, 10 limits, 1 unlimited, 0 in shadow mode, 0 in quota mode"
     );
     assert!(loaded.lints.is_empty(), "{:?}", loaded.lints);
     let l = loaded
@@ -549,4 +561,66 @@ fn every_rls_class_has_a_name_that_parses_back() {
         assert!(c.as_str().starts_with("rls-"));
         assert_eq!(Class::from_name(c.as_str()), Some(c));
     }
+}
+
+#[test]
+fn the_upstream_example_loads_whole_with_its_quota_descriptors() {
+    let example = include_str!("../../../tests/data/envoy_ratelimit/integration/example.yaml");
+    let loaded = load(&[file("config/example.yaml", example)], false).unwrap();
+    assert_eq!(loaded.stats.quota, 2);
+    assert_eq!(loaded.stats.shadow, 1);
+    assert!(
+        loaded
+            .stats
+            .to_string()
+            .ends_with(", 1 in shadow mode, 2 in quota mode"),
+        "{}",
+        loaded.stats
+    );
+    for (value, rpu) in [("service_1", 1), ("service_2", 2)] {
+        let l = loaded
+            .config
+            .get_limit("rl", &[("service", value)])
+            .unwrap();
+        assert!(l.quota_mode && l.requests_per_unit == rpu, "{l:?}");
+        let m = l.metadata.unwrap();
+        assert_eq!(
+            *m,
+            vec![(
+                "service_with_quota".to_owned(),
+                MetaValue::Map(vec![(
+                    "name".to_owned(),
+                    MetaValue::String(value.to_owned())
+                )])
+            )]
+        );
+    }
+}
+
+#[test]
+fn the_settings_that_apply_to_whole_responses_reach_the_service() {
+    let svc = || {
+        let cfg = DescriptorConfig::load(&[("c.yaml", "domain: d\n")], false).unwrap();
+        RateLimitService::new(Arc::new(DescriptorLimiter::new(cfg, 64)))
+    };
+    let s = RlsSettings {
+        shadow_mode: true,
+        quota_mode: true,
+        response_dynamic_metadata: true,
+        ..RlsSettings::default()
+    };
+    let dbg = format!("{:?}", s.service(svc()));
+    assert!(
+        dbg.contains("global_shadow: true")
+            && dbg.contains("global_quota: true")
+            && dbg.contains("dynamic_metadata: true"),
+        "{dbg}"
+    );
+    let dbg = format!("{:?}", RlsSettings::default().service(svc()));
+    assert!(
+        dbg.contains("global_shadow: false")
+            && dbg.contains("global_quota: false")
+            && dbg.contains("dynamic_metadata: false"),
+        "{dbg}"
+    );
 }

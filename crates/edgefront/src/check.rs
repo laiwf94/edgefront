@@ -52,7 +52,7 @@
 //! `rls-*` findings, each on its file's line:
 //!
 //! ```text
-//! rls: 2 files, 1 domain, 9 descriptors, 6 limits, 1 unlimited, 1 in shadow mode
+//! rls: 2 files, 1 domain, 9 descriptors, 6 limits, 1 unlimited, 1 in shadow mode, 0 in quota mode
 //! /srv/runtime_data/current/ratelimit/config/api.yaml:14: warning[rls-zero-limit]: descriptor api.path_/login: ...
 //! ```
 //!

@@ -9,13 +9,21 @@
 //! cluster addresses changed, so the `ratelimit` cluster is edgefront's
 //! listener on this host and `mock` and `multiservice` are two small
 //! origins here answering as the upstream mock's two listeners do. The
-//! service loads the upstream `examples/ratelimit/config/example.yaml`.
+//! service loads the upstream `examples/ratelimit/config/example.yaml`
+//! whole, quota descriptors and metadata included, and returns dynamic
+//! metadata as the upstream compose file's `RESPONSE_DYNAMIC_METADATA`
+//! asks, which is how `multiservice-tokenquota.sh` picks its backend.
 //!
 //! The service's clock is the test's: it starts five seconds into a
-//! minute and moves only when a scenario moves it, so a window never
-//! turns over in the middle of a scenario and the reset Envoy reports is
-//! exact. Each scenario's counters are its own, as in the upstream run,
-//! where the scripts share one service in file order.
+//! minute and moves only when a scenario moves it, a whole minute at a
+//! time where a script sleeps for its buckets, so a window never turns
+//! over in the middle of a scenario and the reset Envoy reports is exact.
+//! The scripts share one service in file order, as in the upstream run,
+//! so what one leaves in a counter the next one sees.
+//!
+//! The handler records every call, so the quota scenarios also check the
+//! second call Envoy makes when a stream ends, for the descriptors with
+//! `apply_on_stream_done`, which debits what the first call only checked.
 
 use std::net::SocketAddr;
 use std::process::Command;
@@ -23,14 +31,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use edgefront_core::config::Http2;
 use edgefront_core::h2::Settings;
 use edgefront_core::listener::{Handler, ServerLimits, serve};
 use edgefront_limiter::descriptor::{DescriptorConfig, DescriptorLimiter};
+use edgefront_limiter::service::proto::envoy::service::ratelimit::v3::RateLimitRequest;
 use edgefront_limiter::service::rls::RateLimitService;
-use http_body_util::Full;
+use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
+use prost::Message;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -75,10 +85,22 @@ fn host_ip() -> String {
     .to_owned()
 }
 
-/// edgefront's rate limit service, counting the calls it answers.
+/// One call's descriptors: each one's entries as `key=value` and its own
+/// `hits_addend`, if it sets one.
+type Call = Vec<(Vec<String>, Option<u64>)>;
+
+/// edgefront's rate limit service, recording the calls it answers.
 struct Rls {
     svc: RateLimitService,
     calls: AtomicUsize,
+    log: std::sync::Mutex<Vec<Call>>,
+}
+
+impl Rls {
+    /// The calls answered since the first `from`.
+    fn since(&self, from: usize) -> Vec<Call> {
+        self.log.lock().unwrap()[from..].to_vec()
+    }
 }
 
 impl Handler for Rls {
@@ -89,8 +111,36 @@ impl Handler for Rls {
         req: http::Request<Incoming>,
         _: SocketAddr,
     ) -> http::Response<tonic::body::Body> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        self.svc.call(req.map(tonic::body::Body::new)).await
+        let (parts, body) = req.into_parts();
+        let bytes = body.collect().await.unwrap().to_bytes();
+        // One uncompressed gRPC message: a flag byte, a length, the bytes.
+        let mut frame = bytes.clone();
+        assert_eq!(frame.get_u8(), 0, "uncompressed");
+        let len = frame.get_u32() as usize;
+        assert_eq!(frame.len(), len, "one message");
+        let call: Call = RateLimitRequest::decode(frame)
+            .unwrap()
+            .descriptors
+            .iter()
+            .map(|d| {
+                (
+                    d.entries
+                        .iter()
+                        .map(|e| format!("{}={}", e.key, e.value))
+                        .collect(),
+                    d.hits_addend.map(|h| h.value),
+                )
+            })
+            .collect();
+        {
+            // Counted once logged, under the log's lock, so a count read
+            // always has its calls in the log.
+            let mut log = self.log.lock().unwrap();
+            log.push(call);
+            self.calls.fetch_add(1, Ordering::SeqCst);
+        }
+        let body = tonic::body::Body::new(Full::new(bytes));
+        self.svc.call(http::Request::from_parts(parts, body)).await
     }
 }
 
@@ -126,21 +176,9 @@ async fn listen<H: Handler>(handler: Arc<H>, h2: bool) -> u16 {
     port
 }
 
-/// The upstream `example.yaml` without its last two descriptors, the
-/// `service` ones with `quota_mode` and `metadata`, which the quota
-/// scenarios use and the service does not load yet.
+/// The upstream `example.yaml`, whole.
 fn example_config() -> String {
-    let full = std::fs::read_to_string(format!("{DATA}/example.yaml")).unwrap();
-    let cut = full
-        .find("  - key: service\n    value: service_1\n    quota_mode: true\n")
-        .expect("example.yaml ends with the quota descriptors");
-    assert!(
-        full[cut..]
-            .lines()
-            .all(|l| !l.starts_with("  - key: ") || l == "  - key: service"),
-        "only the service descriptors follow"
-    );
-    full[..cut].to_owned()
+    std::fs::read_to_string(format!("{DATA}/example.yaml")).unwrap()
 }
 
 /// The upstream `proxy.yaml` with its three clusters' addresses pointed at
@@ -390,15 +428,32 @@ impl Run {
         headers: &[(&str, &str)],
         status: u16,
     ) -> Reply {
+        let from = (status == 200).then_some(1);
+        self.expect_from(step, path, headers, from).await
+    }
+
+    /// Sends one request and asserts who answered: the mock's listener for
+    /// service `n` with 200, or, for `None`, Envoy's filter with 429.
+    async fn expect_from(
+        &mut self,
+        step: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        service: Option<u8>,
+    ) -> Reply {
         self.sent += 1;
         let r = get(self.envoy.proxy, path, headers)
             .await
             .unwrap_or_else(|e| panic!("{step}: {e}\n{}", self.envoy.logs()));
-        assert_eq!(r.status, status, "{step}: GET {path} {headers:?} got {r:?}");
-        match status {
-            200 => assert_eq!(r.body, "Hello World from Service 1", "{step}"),
-            429 => assert_eq!(r.reason, "Too Many Requests", "{step}"),
-            _ => {}
+        match service {
+            Some(n) => {
+                assert_eq!(r.status, 200, "{step}: GET {path} {headers:?} got {r:?}");
+                assert_eq!(r.body, format!("Hello World from Service {n}"), "{step}");
+            }
+            None => {
+                assert_eq!(r.status, 429, "{step}: GET {path} {headers:?} got {r:?}");
+                assert_eq!(r.reason, "Too Many Requests", "{step}");
+            }
         }
         r
     }
@@ -427,6 +482,123 @@ impl Run {
     fn advance(&self, secs: u64) {
         self.clock.fetch_add(secs, Ordering::SeqCst);
     }
+}
+
+/// One descriptor of a call, as [`Rls`] records it.
+fn d(entry: &str, hits: Option<u64>) -> (Vec<String>, Option<u64>) {
+    (vec![entry.to_owned()], hits)
+}
+
+/// Waits for the calls Envoy makes when each stream ends, which it sends
+/// after the response, so the next request sees what they counted.
+async fn settle(rls: &Rls, want: usize) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while rls.calls.load(Ordering::SeqCst) < want {
+        assert!(
+            Instant::now() < deadline,
+            "{} calls, waiting for {want}",
+            rls.calls.load(Ordering::SeqCst)
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+const S1: &str = "service=service_1";
+const S2: &str = "service=service_2";
+
+/// `multiservice-tokenquota.sh`: (service: service_1) at 1 a minute and
+/// (service: service_2) at 2, both in quota mode, checked with 0 hits on
+/// the way in, and the service that answered debited with 1 when the
+/// stream ends. The answer's metadata names the first service with quota
+/// left, Envoy routes to it, and only when both are spent is the request
+/// refused: two requests for service_1 and three for service_2.
+async fn multiservice_tokenquota(run: &mut Run, rls: &Rls) {
+    let check = vec![d(S1, Some(0)), d(S2, Some(0))];
+    let from = rls.calls.load(Ordering::SeqCst);
+    let mut want = Vec::new();
+    for (n, service) in [(1, 1), (2, 1), (3, 2), (4, 2), (5, 2)] {
+        let no = n.to_string();
+        run.expect_from(
+            &format!("multiservice {n}"),
+            "/multiservice-tokenquota",
+            &[("request-no", &no)],
+            Some(service),
+        )
+        .await;
+        want.push(check.clone());
+        want.push(vec![d(&format!("service=service_{service}"), Some(1))]);
+        settle(rls, from + want.len()).await;
+    }
+    run.expect_from(
+        "multiservice 6",
+        "/multiservice-tokenquota",
+        &[("request-no", "6")],
+        None,
+    )
+    .await;
+    // Refused before any upstream was picked, so there is no locality to
+    // debit and no second call.
+    want.push(check.clone());
+    run.advance(60);
+    run.expect_from(
+        "multiservice 7",
+        "/multiservice-tokenquota",
+        &[("request-no", "7")],
+        Some(1),
+    )
+    .await;
+    want.push(check.clone());
+    want.push(vec![d(S1, Some(1))]);
+    settle(rls, from + want.len()).await;
+    assert_eq!(rls.since(from), want);
+}
+
+/// `quota.sh`: /quota debits both buckets, and is refused only when both
+/// are spent. service_1 starts this minute at 1, from the last request of
+/// `multiservice-tokenquota.sh`, so it is over from the first request on
+/// while service_2 still serves; the third request spends service_2 too.
+async fn quota(run: &mut Run, rls: &Rls) {
+    let from = rls.calls.load(Ordering::SeqCst);
+    for (i, status) in [200, 200, 429].into_iter().enumerate() {
+        run.expect(&format!("quota {i}"), "/quota", &[], status)
+            .await;
+    }
+    run.advance(60);
+    run.expect("quota refreshed", "/quota", &[], 200).await;
+    let both = vec![d(S1, None), d(S2, None)];
+    assert_eq!(rls.since(from), vec![both; 4]);
+}
+
+/// `token-quota.sh`: /tokenquota checks (service: service_2) with 0 hits
+/// and debits it by 1 when the stream ends, so three requests pass and
+/// the fourth is refused. The script needs a fresh bucket, which the last
+/// request of `quota.sh` debited; upstream it passes once that minute has
+/// turned, so the clock moves a minute first.
+async fn token_quota(run: &mut Run, rls: &Rls) {
+    run.advance(60);
+    let from = rls.calls.load(Ordering::SeqCst);
+    let mut want = Vec::new();
+    for (n, status) in [(1, 200), (2, 200), (3, 200), (4, 429)] {
+        let no = n.to_string();
+        run.expect(
+            &format!("token quota {n}"),
+            "/tokenquota",
+            &[("request-no", &no)],
+            status,
+        )
+        .await;
+        want.push(vec![d(S2, Some(0))]);
+        // The debit needs no upstream, so a refused stream is debited too.
+        want.push(vec![d(S2, Some(1))]);
+        settle(rls, from + want.len()).await;
+    }
+    run.advance(60);
+    run.expect("token quota 5", "/tokenquota", &[("request-no", "5")], 200)
+        .await;
+    want.push(vec![d(S2, Some(0))]);
+    want.push(vec![d(S2, Some(1))]);
+    settle(rls, from + want.len()).await;
+    assert_eq!(rls.since(from), want);
 }
 
 /// `replaces.sh`, every request of it.
@@ -595,11 +767,14 @@ async fn envoy_runs_the_upstream_integration_scenarios() {
         .as_secs();
     let clock = Arc::new(AtomicU64::new(now / 60 * 60 + 5));
     let rls = Arc::new(Rls {
-        svc: RateLimitService::new(Arc::new(limiter)).with_clock({
-            let clock = clock.clone();
-            move || clock.load(Ordering::SeqCst)
-        }),
+        svc: RateLimitService::new(Arc::new(limiter))
+            .with_response_dynamic_metadata(true)
+            .with_clock({
+                let clock = clock.clone();
+                move || clock.load(Ordering::SeqCst)
+            }),
         calls: AtomicUsize::new(0),
+        log: std::sync::Mutex::new(Vec::new()),
     });
     let rls_port = listen(rls.clone(), true).await;
     let mock1 = listen(Arc::new(Mock("Hello World from Service 1")), false).await;
@@ -617,24 +792,52 @@ async fn envoy_runs_the_upstream_integration_scenarios() {
     };
 
     // The scripts in the order run-all.sh runs them, on one service.
+    multiservice_tokenquota(&mut run, &rls).await;
+    let multiservice = (run.sent, rls.calls.load(Ordering::SeqCst));
+    quota(&mut run, &rls).await;
     replaces(&mut run).await;
     simple_get(&mut run).await;
+    let before_token = (run.sent, rls.calls.load(Ordering::SeqCst));
+    token_quota(&mut run, &rls).await;
+    let token = (
+        run.sent - before_token.0,
+        rls.calls.load(Ordering::SeqCst) - before_token.1,
+    );
     trigger_ratelimit(&mut run).await;
     trigger_shadow_mode_key(&mut run).await;
     value_included_when_unspecified(&mut run).await;
 
-    // Every answer was the service's: one call per request, and Envoy saw
-    // no errors or failures to allow past (the filter fails open here, as
-    // upstream configures it, so a missed call would otherwise pass). The
-    // filter counts its answers on the route's cluster.
-    assert_eq!(rls.calls.load(Ordering::SeqCst), run.sent);
-    for stat in [
-        "cluster.mock.ratelimit.error",
-        "cluster.mock.ratelimit.failure_mode_allowed",
-    ] {
-        assert_eq!(run.envoy.stat(stat).await, 0, "{stat}");
+    // Every answer was the service's: one call per request, and one more
+    // for each stream with a debit when it ends (6 of 7 multiservice
+    // requests, all 5 token-quota ones), and Envoy saw no errors or
+    // failures to allow past (the filter fails open here, as upstream
+    // configures it, so a missed call would otherwise pass). The filter
+    // counts its answers on the route's cluster.
+    assert_eq!(run.sent, 54);
+    assert_eq!(multiservice, (7, 13));
+    assert_eq!(token, (5, 10));
+    assert_eq!(rls.calls.load(Ordering::SeqCst), run.sent + 6 + 5);
+    for cluster in ["mock", "multiservice"] {
+        for stat in ["error", "failure_mode_allowed"] {
+            let stat = format!("cluster.{cluster}.ratelimit.{stat}");
+            assert_eq!(run.envoy.stat(&stat).await, 0, "{stat}");
+        }
     }
-    let over = run.envoy.stat("cluster.mock.ratelimit.over_limit").await;
-    let ok = run.envoy.stat("cluster.mock.ratelimit.ok").await;
-    assert_eq!((ok, over), (run.sent as u64 - 13, 13));
+    let stats = |cluster: &'static str| {
+        let envoy = &run.envoy;
+        async move {
+            (
+                envoy.stat(&format!("cluster.{cluster}.ratelimit.ok")).await,
+                envoy
+                    .stat(&format!("cluster.{cluster}.ratelimit.over_limit"))
+                    .await,
+            )
+        }
+    };
+    // The 7 multiservice requests: 6 answered OK, 1 refused.
+    assert_eq!(stats("multiservice").await, (6, 1));
+    // Every other request is on mock: 13 refused by the scripts before
+    // this task's, 1 by quota.sh and 1 by token-quota.sh.
+    let mock = run.sent as u64 - 7;
+    assert_eq!(stats("mock").await, (mock - 15, 15));
 }
