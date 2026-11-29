@@ -1,0 +1,26 @@
+name: diag-tsan
+on:
+  push:
+    branches: [diag-tsan-flakes]
+permissions:
+  contents: read
+jobs:
+  proxy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+      - name: Build
+        run: |
+          RUSTFLAGS=-Zsanitizer=thread cargo test -Zbuild-std --target x86_64-unknown-linux-gnu --target-dir target/tsan -p edgefront-proxy --test discovery_proxy --no-run
+      - name: Runs
+        run: |
+          which llvm-symbolizer || true; nproc; free -g
+          B=$(ls -t target/tsan/x86_64-unknown-linux-gnu/debug/build/edgefront-proxy/*/out/discovery_proxy-* | grep -v '\.d$' | head -1)
+          for opts in "" ":external_symbolizer_path=/nonexistent" "" ":external_symbolizer_path=/nonexistent"; do
+            echo "=== options [$opts]"
+            date +%T.%N
+            TSAN_OPTIONS="print_suppressions=1:suppressions=$PWD/tsan-suppressions.txt$opts" $B --nocapture 2>&1 | grep -E "DIAG .* start|DIAG \[|^test |finished|Matched|ERROR|WARNING" | head -40 || true
+          done

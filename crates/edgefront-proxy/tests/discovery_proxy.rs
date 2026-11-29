@@ -29,6 +29,7 @@ struct Running {
 }
 
 async fn start(config: &str) -> Running {
+    eprintln!("DIAG {:?} start", std::time::SystemTime::now());
     let cfg = Config::from_json(config.as_bytes()).expect("a valid config");
     let proxy = Arc::new(Proxy::new(&cfg));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -142,6 +143,7 @@ async fn answers(proxy: SocketAddr, n: usize) -> Vec<String> {
         seen.push(if status == 200 {
             body
         } else {
+            eprintln!("DIAG {status} {body}");
             status.to_string()
         });
     }
@@ -153,9 +155,15 @@ async fn answers(proxy: SocketAddr, n: usize) -> Vec<String> {
 /// Waits until `n` requests are answered by exactly `want`.
 async fn until_answers(proxy: SocketAddr, want: &[&str]) {
     let deadline = Instant::now() + Duration::from_secs(5);
+    let t0 = Instant::now();
+    let mut batches = 0;
     loop {
+        let b0 = Instant::now();
         let got = answers(proxy, 6).await;
+        batches += 1;
+        eprintln!("DIAG {:?} batch {batches} took {:?} got {got:?}", std::time::SystemTime::now(), b0.elapsed());
         if got == want {
+            eprintln!("DIAG {want:?} after {:?} in {batches} batches", t0.elapsed());
             return;
         }
         assert!(
