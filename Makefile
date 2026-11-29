@@ -64,6 +64,14 @@ fuzz:
 # TSAN_TARGET is the host triple.
 TSAN_TARGET ?= $(shell rustc -vV | sed -n 's/^host: //p')
 TSAN_CARGO ?= cargo +nightly
+# The symbolizer TSan names the frames of each report with, which it also
+# needs to match the suppressions. Without llvm-symbolizer it falls back to
+# GNU addr2line, which took 3.7 to 5.8 s to load a 100 MB test binary's
+# debug info on GitHub's runner. That happened on the first suppressed
+# report while TSan held its report lock, so every thread in the process
+# stood still and tests with second-scale deadlines failed together (#268,
+# #265, #266). GitHub's image ships it under /usr/lib/llvm-*/bin, off PATH.
+TSAN_SYMBOLIZER ?= $(firstword $(shell command -v llvm-symbolizer) $(lastword $(wildcard /usr/lib/llvm-*/bin/llvm-symbolizer)))
 TSAN_CRATES := cachet edgefront-cache edgefront-core edgefront-limiter edgefront-proxy edgefront-difftest edgefront-bench
 TSAN_TESTS_cachet := proxy revalidation failure cluster
 TSAN_TESTS_edgefront-core := listener admin client l4 tls ocsp client_auth h2 h2_pool
@@ -74,7 +82,8 @@ TSAN_TESTS_edgefront-proxy := server health fakeupstream outlier filters retry r
 define tsan_crate
 .PHONY: tsan-$(1)
 tsan-$(1):
-	RUSTFLAGS=-Zsanitizer=thread TSAN_OPTIONS=halt_on_error=1:suppressions=$(CURDIR)/tsan-suppressions.txt \
+	@test -x "$(TSAN_SYMBOLIZER)" || { echo "no llvm-symbolizer found: install LLVM or set TSAN_SYMBOLIZER" >&2; exit 1; }
+	RUSTFLAGS=-Zsanitizer=thread TSAN_OPTIONS=halt_on_error=1:suppressions=$(CURDIR)/tsan-suppressions.txt:external_symbolizer_path=$(TSAN_SYMBOLIZER) \
 		$(TSAN_CARGO) test -Zbuild-std --target $(TSAN_TARGET) --target-dir target/tsan \
 		-p $(1) --lib $(addprefix --test ,$(TSAN_TESTS_$(1)))
 endef
