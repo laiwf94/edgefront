@@ -637,7 +637,11 @@ impl DescriptorLimiter {
         for (q, f) in queries.iter().zip(&found) {
             let Some((limit, shared)) = f
                 .as_ref()
-                .filter(|(l, _)| l.name.as_deref().is_none_or(|n| !replaced.contains(&n)))
+                // An unlimited limit is set aside before replacement, as
+                // the service does, so it is never replaced.
+                .filter(|(l, _)| {
+                    l.unlimited || l.name.as_deref().is_none_or(|n| !replaced.contains(&n))
+                })
             else {
                 statuses.push(DescriptorStatus {
                     over_limit: false,

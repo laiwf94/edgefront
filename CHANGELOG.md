@@ -151,6 +151,7 @@ Changes to edgefront, newest first. Each week's entries name the roadmap issue t
 
 ### Limiter
 
+- An unlimited limit is no longer replaced. A request that matched one beside a limit naming it in `replaces` got that descriptor back with no limit and 0 remaining. envoyproxy/ratelimit sets unlimited limits aside before replacing, so the status is `OK` with `u32::MAX` remaining, and the unlimited limit's own `replaces` still applies. (#273)
 - `quota_mode` and descriptor `metadata` in the decision service, as envoyproxy/ratelimit 9b8d6515 answers them, so the upstream `example.yaml` loads whole.
   - **Quota groups:** quota-mode descriptors are grouped by their `backend_name` and `model_name_override` entries, or by all their entries without them, and a group is spent when any of its descriptors is over. A request is refused when an ordinary descriptor is over or every group is spent, so callers fail over between backends. The service's `QUOTA_MODE` puts every limited descriptor in quota mode (`RateLimitService::with_global_quota_mode`).
   - **Dynamic metadata:** with `RESPONSE_DYNAMIC_METADATA` (`with_response_dynamic_metadata`), responses carry `domain`, the request's descriptors with their overrides and `hitsAddend`, the merged `metadata` of the descriptors still under their limit and outside spent groups, and `passedBackends`.

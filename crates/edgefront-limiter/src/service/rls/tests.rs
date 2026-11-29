@@ -303,6 +303,24 @@ fn shadow_mode_stays_ok_and_replaced_limits_are_dropped() {
 }
 
 #[test]
+fn an_unlimited_limit_is_never_replaced_but_replaces_others() {
+    let s = service(
+        "domain: d\ndescriptors:\n  - key: a\n    rate_limit: {unlimited: true, name: free, replaces: [{name: paid}]}\n  - key: b\n    rate_limit: {unit: minute, requests_per_unit: 5, name: paid, replaces: [{name: free}]}\n",
+    );
+    let r = s
+        .decide_at(&request("d", vec![desc(&[("a", "1")]), desc(&[("b", "1")])]), T)
+        .unwrap();
+    // The service sets an unlimited limit aside before it replaces, so
+    // free stays unlimited while it still replaces paid.
+    assert!(ok(r.statuses[0].code));
+    assert_eq!(r.statuses[0].limit_remaining, u32::MAX);
+    assert!(r.statuses[0].current_limit.is_none());
+    assert!(ok(r.statuses[1].code));
+    assert!(r.statuses[1].current_limit.is_none(), "paid is replaced");
+    assert_eq!(r.statuses[1].limit_remaining, 0);
+}
+
+#[test]
 fn response_headers_describe_the_descriptor_closest_to_its_limit() {
     let cfg = "domain: d\ndescriptors:\n  - key: a\n    rate_limit: {unit: minute, requests_per_unit: 10}\n  - key: b\n    rate_limit: {unit: hour, requests_per_unit: 3}\n  - key: c\n    rate_limit: {unit: second, requests_per_unit: 1}\n  - key: u\n    rate_limit: {unlimited: true}\n";
     let s = service(cfg).with_response_headers(ResponseHeaders::default());
