@@ -522,12 +522,17 @@ async fn a_client_sending_into_a_stalled_upstream_blocks() {
     let mut sent = 0u64;
     let t0 = Instant::now();
     // Send until a write has waited 100 ms, which is the client blocked.
-    // It stops there, well inside the 1 s idle timeout: a write after the
-    // proxy has closed would get a reset, which a slow run (under
-    // ThreadSanitizer) used to reach.
+    // It stops there, well inside the 1 s idle timeout. A runtime stalled
+    // for over a second (a loaded machine under ThreadSanitizer) can wake
+    // with the relay's idle close and the 100 ms timer both due, and the
+    // write, polled first, then fails on the closed connection instead of
+    // timing out: a write that had waited 100 ms is the client blocked all
+    // the same. One that fails sooner is a reset the test is here to catch.
     loop {
+        let began = Instant::now();
         match tokio::time::timeout(Duration::from_millis(100), c.write(&chunk)).await {
             Ok(Ok(n)) => sent += n as u64,
+            Ok(Err(_)) if began.elapsed() >= Duration::from_millis(100) => break,
             Ok(Err(e)) => {
                 let at = t0.elapsed();
                 let out = tokio::time::timeout(Duration::from_secs(5), p.next()).await;
