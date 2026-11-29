@@ -18,6 +18,7 @@ memory_bytes = 268435456      # 256 MiB
 max_object_bytes = 8388608    # 8 MiB; larger responses are cached as slices
 slice_bytes = 1048576         # 1 MiB slices (at most half of max_object_bytes); 0 streams larger responses through uncached
 shards = 16
+eviction = "s3fifo"           # memory tier policy: s3fifo, sieve or wtinylfu; PUT /eviction switches it live
 max_variants = 8              # stored variants per URL when the origin sends Vary
 heuristic_max_secs = 86400    # cap on freshness guessed from Last-Modified
 

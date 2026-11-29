@@ -36,9 +36,14 @@ tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+criterion.workspace = true
 edgefront-proxy.workspace = true
 proptest.workspace = true
 toml.workspace = true
+
+[[bench]]
+name = "eviction"
+harness = false
 
 [lints]
 workspace = true

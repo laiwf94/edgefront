@@ -186,6 +186,10 @@ pub struct PeerConfig {
 #[serde(deny_unknown_fields, default)]
 pub struct CacheConfig {
     pub memory_bytes: u64,
+    /// The memory tier's eviction policy: `s3fifo` (the default), `sieve`
+    /// or `wtinylfu` ([`crate::store::evict`]). The admin API can switch
+    /// it while the node serves.
+    pub eviction: crate::store::evict::PolicyKind,
     pub max_object_bytes: u64,
     pub shards: usize,
     pub max_variants: usize,
@@ -271,6 +275,7 @@ impl Default for CacheConfig {
     fn default() -> Self {
         CacheConfig {
             memory_bytes: 256 << 20,
+            eviction: crate::store::evict::PolicyKind::default(),
             max_object_bytes: 8 << 20,
             shards: 16,
             max_variants: 8,
@@ -833,6 +838,7 @@ mod tests {
         assert_eq!(c.admin_listen, default_admin_listen());
         assert_eq!(c.cache.memory_bytes, 256 << 20);
         assert_eq!(c.cache.shards, 16);
+        assert_eq!(c.cache.eviction, crate::store::evict::PolicyKind::S3Fifo);
         assert!(c.cache.disk.is_none());
         assert_eq!(c.health.fall, 3);
         assert_eq!(c.health.path, "/healthz");
@@ -862,6 +868,7 @@ mod tests {
             memory_bytes = 67108864
             max_object_bytes = 1048576
             shards = 8
+            eviction = "wtinylfu"
             [cache.disk]
             path = "/var/cache/cachet"
             max_bytes = 1073741824
@@ -879,6 +886,7 @@ mod tests {
         let c = Config::parse(text).unwrap();
         assert_eq!(c.origins.len(), 2);
         assert_eq!(c.cache.disk.as_ref().unwrap().queue, 1024);
+        assert_eq!(c.cache.eviction, crate::store::evict::PolicyKind::WTinyLfu);
         assert_eq!(c.health.path, "/up");
         assert_eq!(c.timeouts.response_ms, 10_000);
         assert_eq!(c.limits.max_uri_bytes, 2048);
@@ -926,6 +934,7 @@ mod tests {
                 "max_object_bytes",
             ),
             ("[cache]\nmax_variants = 0", "max_variants"),
+            ("[cache]\neviction = \"lru\"", "unknown variant"),
             ("[cache.disk]\npath = \"/tmp/x\"\nmax_bytes = 1", "disk"),
             ("[health]\npath = \"nope\"", "health.path"),
             ("[health]\nrise = 0", "rise"),

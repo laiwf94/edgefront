@@ -1,7 +1,9 @@
-//! The admin listener: health, metrics and purges.
+//! The admin listener: health, metrics, purges and the memory tier's
+//! eviction policy.
 //!
-//! It binds to localhost by default. `POST /purge` needs the admin token as
-//! a bearer token; without a configured token the purge API is off. The
+//! It binds to localhost by default. `POST /purge` and `PUT /eviction`
+//! need the admin token as a bearer token; without a configured token
+//! they are off. The
 //! routing, token check and JSON errors come from `edgefront_core::admin`;
 //! this module holds cachet's routes.
 
@@ -9,6 +11,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use edgefront_cache::store::evict::PolicyKind;
 use edgefront_core::admin::{BearerToken, Router, json, problem};
 use edgefront_core::metrics;
 use http::header::{self, HeaderValue};
@@ -16,6 +19,9 @@ use http::{Method, Request, Response, StatusCode};
 use hyper::body::Incoming;
 
 pub use edgefront_core::admin::{Refusal, read_body};
+
+/// The largest `PUT /eviction` body read.
+const MAX_EVICTION_BODY: usize = 1024;
 
 use crate::cluster::{Cluster, PEER_PATH};
 use crate::proxy::Proxy;
@@ -38,8 +44,8 @@ impl Admin {
         }
     }
 
-    /// The admin API: `GET /healthz`, `GET /metrics`, `POST /purge` and the
-    /// peer purge endpoint.
+    /// The admin API: `GET /healthz`, `GET /metrics`, `POST /purge`, `GET`
+    /// and `PUT /eviction`, and the peer purge endpoint.
     pub fn router(self) -> Router<Admin> {
         Router::new(Arc::new(self))
             .health()
@@ -52,6 +58,16 @@ impl Admin {
                 Method::POST,
                 "/purge",
                 |admin: Arc<Admin>, req, peer| async move { admin.purge(req, peer).await },
+            )
+            .route(
+                Method::GET,
+                "/eviction",
+                |admin: Arc<Admin>, _, _| async move { admin.eviction() },
+            )
+            .route(
+                Method::PUT,
+                "/eviction",
+                |admin: Arc<Admin>, req, peer| async move { admin.set_eviction(req, peer).await },
             )
             .any(PEER_PATH, |admin: Arc<Admin>, req, peer| async move {
                 match &admin.cluster {
@@ -80,10 +96,55 @@ impl Admin {
         let Some(expected) = &self.token else {
             return Err(Refusal {
                 status: StatusCode::FORBIDDEN,
-                message: "purge API is disabled: set CACHET_ADMIN_TOKEN",
+                message: "this admin API is disabled: set CACHET_ADMIN_TOKEN",
             });
         };
         expected.check(req.headers())
+    }
+
+    /// The memory tier's eviction policy.
+    fn eviction(&self) -> Response<Body> {
+        let policy = self.proxy.cache.memory().policy();
+        json(StatusCode::OK, &serde_json::json!({ "policy": policy }))
+    }
+
+    /// Switches the memory tier to the policy named in `{"policy": ...}`
+    /// while it serves, keeping every stored object.
+    async fn set_eviction(&self, req: Request<Incoming>, peer: SocketAddr) -> Response<Body> {
+        if let Err(refusal) = self.authorized(&req) {
+            tracing::warn!(peer = %peer, status = refusal.status.as_u16(), "eviction change refused");
+            return refusal.into_response();
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Change {
+            policy: PolicyKind,
+        }
+        let body = match read_body(req.into_body(), MAX_EVICTION_BODY).await {
+            Ok(b) => b,
+            Err(refusal) => return refusal.into_response(),
+        };
+        let change: Change = match serde_json::from_slice(&body) {
+            Ok(c) => c,
+            Err(e) => {
+                return problem(
+                    StatusCode::BAD_REQUEST,
+                    &format!("invalid eviction request: {e}"),
+                );
+            }
+        };
+        let cache = self.proxy.cache.clone();
+        // Each shard is rebuilt under its own lock; off the runtime, so a
+        // large store does not hold up the listener's other connections.
+        let previous = tokio::task::spawn_blocking(move || cache.set_eviction(change.policy)).await;
+        let Ok(previous) = previous else {
+            return problem(StatusCode::INTERNAL_SERVER_ERROR, "eviction change failed");
+        };
+        tracing::info!(peer = %peer, from = %previous, to = %change.policy, "eviction policy changed");
+        json(
+            StatusCode::OK,
+            &serde_json::json!({ "policy": change.policy, "previous": previous }),
+        )
     }
 
     async fn purge(&self, req: Request<Incoming>, peer: SocketAddr) -> Response<Body> {

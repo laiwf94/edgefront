@@ -29,6 +29,7 @@ impl Settings for Config {
         let c = &self.cache;
         CacheSettings {
             memory_bytes: usize::try_from(c.memory_bytes).unwrap_or(usize::MAX),
+            eviction: c.eviction,
             shards: c.shards,
             max_object_bytes: usize::try_from(c.max_object_bytes).unwrap_or(usize::MAX),
             max_variants: c.max_variants,

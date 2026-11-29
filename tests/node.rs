@@ -133,6 +133,96 @@ async fn admin_endpoints_and_their_errors() {
 }
 
 #[tokio::test]
+async fn the_eviction_policy_switches_while_the_node_serves() {
+    let o = TestOrigin::start(handler(|_, _| {
+        reply(200, &[("cache-control", "max-age=60")], "page")
+    }))
+    .await;
+    let n = node::start(
+        &node_config("edge-a", &[o.addr], "[cache]\neviction = \"sieve\"\n"),
+        &secrets(),
+    )
+    .await
+    .unwrap();
+    let (a, p) = (n.admin_addr, n.proxy_addr);
+    let policy = |got: common::Got| -> serde_json::Value {
+        assert_eq!(got.status, 200, "{:?}", String::from_utf8_lossy(&got.body));
+        serde_json::from_slice(&got.body).unwrap()
+    };
+    assert_eq!(
+        policy(http("GET", a, "/eviction", &[], "").await)["policy"],
+        "sieve"
+    );
+    for i in 0..20 {
+        http("GET", p, &format!("/p/{i}"), &[], "").await;
+    }
+    let auth = bearer();
+    for (to, from) in [
+        ("wtinylfu", "sieve"),
+        ("s3fifo", "wtinylfu"),
+        ("sieve", "s3fifo"),
+    ] {
+        let body = format!(r#"{{"policy": "{to}"}}"#);
+        let body: &'static str = Box::leak(body.into_boxed_str());
+        let changed = policy(http("PUT", a, "/eviction", &[("authorization", &auth)], body).await);
+        assert_eq!(
+            (changed["policy"].as_str(), changed["previous"].as_str()),
+            (Some(to), Some(from))
+        );
+        assert_eq!(
+            policy(http("GET", a, "/eviction", &[], "").await)["policy"],
+            to
+        );
+        // Every stored object survived the switch and is still a hit.
+        for i in 0..20 {
+            let got = http("GET", p, &format!("/p/{i}"), &[], "").await;
+            assert!(
+                got.cache_status().starts_with("edge-a; hit"),
+                "{to}: {}",
+                got.cache_status()
+            );
+        }
+    }
+    assert_eq!(o.hits(), 20);
+    assert_eq!(n.proxy.cache.memory().len(), 20);
+
+    let put = async |headers: &[(&str, &str)], body: &'static str| {
+        http("PUT", a, "/eviction", headers, body).await.status
+    };
+    let authorized = [("authorization", auth.as_str())];
+    assert_eq!(put(&[], r#"{"policy": "sieve"}"#).await, 401);
+    let bad = http("PUT", a, "/eviction", &authorized, r#"{"policy": "lru"}"#).await;
+    assert_eq!(bad.status, 400);
+    assert!(String::from_utf8_lossy(&bad.body).contains("invalid eviction request"));
+    assert_eq!(
+        put(&authorized, r#"{"policy": "sieve", "x": 1}"#).await,
+        400
+    );
+    let huge: &'static str = Box::leak("x".repeat(4_096).into_boxed_str());
+    assert_eq!(put(&authorized, huge).await, 413);
+    assert_eq!(http("POST", a, "/eviction", &[], "").await.status, 405);
+    n.shutdown().await;
+
+    let n = node::start(&node_config("edge-a", &[o.addr], ""), &Secrets::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        policy(http("GET", n.admin_addr, "/eviction", &[], "").await)["policy"],
+        "s3fifo"
+    );
+    let off = http(
+        "PUT",
+        n.admin_addr,
+        "/eviction",
+        &[("authorization", "Bearer anything")],
+        r#"{"policy": "sieve"}"#,
+    )
+    .await;
+    assert_eq!(off.status, 403);
+    n.shutdown().await;
+}
+
+#[tokio::test]
 async fn purge_is_off_without_a_token() {
     let o = TestOrigin::start(handler(|_, _| reply(200, &[], "x"))).await;
     let n = node::start(&node_config("edge-a", &[o.addr], ""), &Secrets::default())

@@ -78,11 +78,11 @@ pub fn policy(name: &str, capacity: u64) -> Option<Box<dyn Policy>> {
     match name {
         s3fifo::NAME => Some(Box::new(s3fifo::S3Fifo::new(capacity))),
         lru::NAME => Some(Box::new(lru::Lru::new(capacity))),
-        SIEVE => Some(Box::new(Sieve::<u64, IdHasher>::with_hasher(
+        SIEVE => Some(Box::new(Sieve::<u64, (), IdHasher>::with_hasher(
             capacity,
             IdHasher::default(),
         ))),
-        W_TINYLFU => Some(Box::new(TinyLfu::<u64, IdHasher>::with_hasher(
+        W_TINYLFU => Some(Box::new(TinyLfu::<u64, (), IdHasher>::with_hasher(
             capacity,
             IdHasher::default(),
         ))),
@@ -90,7 +90,7 @@ pub fn policy(name: &str, capacity: u64) -> Option<Box<dyn Policy>> {
     }
 }
 
-impl Policy for Sieve<u64, IdHasher> {
+impl Policy for Sieve<u64, (), IdHasher> {
     fn name(&self) -> &'static str {
         SIEVE
     }
@@ -113,7 +113,7 @@ impl Policy for Sieve<u64, IdHasher> {
     }
 }
 
-impl Policy for TinyLfu<u64, IdHasher> {
+impl Policy for TinyLfu<u64, (), IdHasher> {
     fn name(&self) -> &'static str {
         W_TINYLFU
     }

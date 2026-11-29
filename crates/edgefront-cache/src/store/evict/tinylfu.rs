@@ -61,8 +61,9 @@ pub enum Region {
     Protected = 2,
 }
 
-struct Node<K> {
+struct Node<K, V> {
     key: K,
+    value: V,
     /// The key's hash, for the sketch.
     hash: u64,
     size: u64,
@@ -86,30 +87,17 @@ const EMPTY: List = List {
     bytes: 0,
 };
 
-/// What [`TinyLfu::insert`] did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Inserted {
-    /// The key was new and is now held, in the window.
-    Stored,
-    /// The key was held: its size is updated in place and the write counts
-    /// as a read.
-    Replaced,
-    /// The object went in but lost its admission duel at once (it was
-    /// larger than the window and less popular than the victim), and was
-    /// handed back to the eviction callback with the others.
-    Rejected,
-    /// The object is larger than the whole capacity and was not stored. A
-    /// replaced key whose new size is too large is removed.
-    TooLarge,
-}
+pub use super::Inserted;
 
-/// A W-TinyLFU cache of keys holding up to `capacity` bytes.
-pub struct TinyLfu<K, S = RandomState> {
+/// A W-TinyLFU cache holding up to `capacity` bytes of objects: each a
+/// key, a value of the caller's (`()` when it keeps its values elsewhere)
+/// and a size.
+pub struct TinyLfu<K, V = (), S = RandomState> {
     capacity: u64,
     window_cap: u64,
     protected_cap: u64,
     map: HashMap<K, u32, S>,
-    nodes: Vec<Node<K>>,
+    nodes: Vec<Node<K, V>>,
     lists: [List; 3],
     sketch: FrequencySketch,
     /// SplitMix64 state for the hash-flooding jitter, seeded from the
@@ -127,7 +115,21 @@ impl<K: Hash + Eq + Clone> TinyLfu<K> {
     }
 }
 
-impl<K: Hash + Eq + Clone, S: BuildHasher> TinyLfu<K, S> {
+impl<K: Hash + Eq + Clone, V> TinyLfu<K, V> {
+    /// An empty cache holding values of type `V`.
+    pub fn with_values(capacity: u64) -> Self {
+        Self::with_hasher(capacity, RandomState::new())
+    }
+}
+
+impl<K: Hash + Eq + Clone, V: Default, S: BuildHasher> TinyLfu<K, V, S> {
+    /// [`TinyLfu::put`] with the default value.
+    pub fn insert(&mut self, key: K, size: u64, mut evicted: impl FnMut(K, u64)) -> Inserted {
+        self.put(key, V::default(), size, |k, _, s| evicted(k, s))
+    }
+}
+
+impl<K: Hash + Eq + Clone, V, S: BuildHasher> TinyLfu<K, V, S> {
     pub fn with_hasher(capacity: u64, hasher: S) -> Self {
         let rng = hasher.hash_one(0x7419_1fe5_u64);
         let (window_cap, protected_cap) = shares(capacity);
@@ -196,6 +198,25 @@ impl<K: Hash + Eq + Clone, S: BuildHasher> TinyLfu<K, S> {
         }
     }
 
+    /// The value held for `key`, without counting a read.
+    pub fn peek<Q>(&self, key: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        self.map.get(key).map(|&i| &self.nodes[i as usize].value)
+    }
+
+    /// The key and value held for `key`, without counting a read.
+    pub fn peek_entry<Q>(&self, key: &Q) -> Option<(&K, &V)>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        let n = &self.nodes[*self.map.get(key)? as usize];
+        Some((&n.key, &n.value))
+    }
+
     /// Whether `key` is held, without counting a read.
     pub fn contains<Q>(&self, key: &Q) -> bool
     where
@@ -223,18 +244,25 @@ impl<K: Hash + Eq + Clone, S: BuildHasher> TinyLfu<K, S> {
         self.map.get(key).map(|&i| self.nodes[i as usize].size)
     }
 
-    /// Stores `key` at `size` bytes, evicting until the cache is within
-    /// budget and handing each evicted key and its size to `evicted`, in
-    /// the order decided. The new object itself may be among them
-    /// ([`Inserted::Rejected`]).
-    pub fn insert(&mut self, key: K, size: u64, mut evicted: impl FnMut(K, u64)) -> Inserted {
+    /// Stores `value` under `key` at `size` bytes, evicting until the
+    /// cache is within budget and handing each evicted object to
+    /// `evicted`, in the order decided. The new object itself may be among
+    /// them ([`Inserted::Rejected`]). A replaced value is dropped.
+    pub fn put(
+        &mut self,
+        key: K,
+        value: V,
+        size: u64,
+        mut evicted: impl FnMut(K, V, u64),
+    ) -> Inserted {
         if let Some(&i) = self.map.get(&key) {
             if size > self.capacity {
-                let (key, old) = self.remove_at(i);
-                evicted(key, old);
+                let (key, value, old) = self.remove_at(i);
+                evicted(key, value, old);
                 return Inserted::TooLarge;
             }
             let node = &mut self.nodes[i as usize];
+            node.value = value;
             let list = &mut self.lists[node.region as usize];
             list.bytes = list.bytes - node.size + size;
             node.size = size;
@@ -255,6 +283,7 @@ impl<K: Hash + Eq + Clone, S: BuildHasher> TinyLfu<K, S> {
             .expect("fewer than 2^32 - 1 objects held");
         self.nodes.push(Node {
             key: key.clone(),
+            value,
             hash,
             size,
             region: Region::Window,
@@ -270,7 +299,7 @@ impl<K: Hash + Eq + Clone, S: BuildHasher> TinyLfu<K, S> {
 
     /// Evicts to the budget after `i` was written, reporting `did` if `i`
     /// survived it and [`Inserted::Rejected`] if not.
-    fn settle(&mut self, i: u32, did: Inserted, evicted: &mut impl FnMut(K, u64)) -> Inserted {
+    fn settle(&mut self, i: u32, did: Inserted, evicted: &mut impl FnMut(K, V, u64)) -> Inserted {
         self.watch = i;
         self.evict_to(self.capacity, evicted);
         let survived = self.watch != NIL;
@@ -284,13 +313,61 @@ impl<K: Hash + Eq + Clone, S: BuildHasher> TinyLfu<K, S> {
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
+        self.take(key).map(|(_, _, size)| size)
+    }
+
+    /// Removes `key`, returning it with its value and size.
+    pub fn take<Q>(&mut self, key: &Q) -> Option<(K, V, u64)>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
         let &i = self.map.get(key)?;
-        Some(self.remove_at(i).1)
+        Some(self.remove_at(i))
+    }
+
+    /// Every key and its size, least valuable first: probation, then the
+    /// window, then protected, each least recently used first.
+    pub fn order(&self) -> Vec<(K, u64)> {
+        let mut out = Vec::with_capacity(self.nodes.len());
+        for region in [Region::Probation, Region::Window, Region::Protected] {
+            let mut i = self.lists[region as usize].oldest;
+            while i != NIL {
+                let n = &self.nodes[i as usize];
+                out.push((n.key.clone(), n.size));
+                i = n.newer;
+            }
+        }
+        out
+    }
+
+    /// [`TinyLfu::order`], taking every object out.
+    pub fn into_order(self) -> Vec<(K, V, u64)> {
+        let mut at = Vec::with_capacity(self.nodes.len());
+        for region in [Region::Probation, Region::Window, Region::Protected] {
+            let mut i = self.lists[region as usize].oldest;
+            while i != NIL {
+                at.push(i);
+                i = self.nodes[i as usize].newer;
+            }
+        }
+        let mut nodes: Vec<Option<Node<K, V>>> = self.nodes.into_iter().map(Some).collect();
+        at.into_iter()
+            .map(|i| {
+                let n = nodes[i as usize].take().expect("each node once");
+                (n.key, n.value, n.size)
+            })
+            .collect()
     }
 
     /// Changes the byte budget and the regions' shares of it, evicting
     /// down to a smaller one.
     pub fn set_capacity(&mut self, capacity: u64, mut evicted: impl FnMut(K, u64)) {
+        self.set_capacity_with(capacity, |k, _, s| evicted(k, s));
+    }
+
+    /// [`TinyLfu::set_capacity`], handing over each evicted value too.
+    pub fn set_capacity_with(&mut self, capacity: u64, mut evicted: impl FnMut(K, V, u64)) {
         self.capacity = capacity;
         (self.window_cap, self.protected_cap) = shares(capacity);
         self.demote_protected();
@@ -322,7 +399,7 @@ impl<K: Hash + Eq + Clone, S: BuildHasher> TinyLfu<K, S> {
 
     /// Moves the window's overflow to probation as candidates, then evicts
     /// until at most `limit` bytes are held.
-    fn evict_to(&mut self, limit: u64, evicted: &mut impl FnMut(K, u64)) {
+    fn evict_to(&mut self, limit: u64, evicted: &mut impl FnMut(K, V, u64)) {
         self.candidate = NIL;
         while self.lists[Region::Window as usize].bytes > self.window_cap {
             let j = self.lists[Region::Window as usize].oldest;
@@ -356,8 +433,8 @@ impl<K: Hash + Eq + Clone, S: BuildHasher> TinyLfu<K, S> {
                     .find(|&j| j != NIL)
                     .expect("over budget, so something is held")
             };
-            let (key, size) = self.remove_at(out);
-            evicted(key, size);
+            let (key, value, size) = self.remove_at(out);
+            evicted(key, value, size);
         }
         self.candidate = NIL;
     }
@@ -409,7 +486,7 @@ impl<K: Hash + Eq + Clone, S: BuildHasher> TinyLfu<K, S> {
     }
 
     /// Unlinks slot `i` and fills it with the last node.
-    fn remove_at(&mut self, i: u32) -> (K, u64) {
+    fn remove_at(&mut self, i: u32) -> (K, V, u64) {
         if self.candidate == i {
             self.candidate = self.nodes[i as usize].newer;
         }
@@ -446,7 +523,7 @@ impl<K: Hash + Eq + Clone, S: BuildHasher> TinyLfu<K, S> {
                 .get_mut(&self.nodes[i as usize].key)
                 .expect("every node is mapped") = i;
         }
-        (node.key, node.size)
+        (node.key, node.value, node.size)
     }
 
     /// Each region's keys and sizes, least recently used first, checking
@@ -801,7 +878,7 @@ mod tests {
         ]
     }
 
-    fn check(t: &TinyLfu<u64, Fixed>, r: &Reference) -> Result<(), TestCaseError> {
+    fn check(t: &TinyLfu<u64, (), Fixed>, r: &Reference) -> Result<(), TestCaseError> {
         let regions = t.regions();
         prop_assert_eq!(&regions, &r.regions);
         prop_assert_eq!(t.bytes(), r.bytes());
@@ -946,7 +1023,7 @@ mod tests {
         assert!(p > u64::MAX / 2 && p < u64::MAX - w);
     }
 
-    fn keys(t: &TinyLfu<u64, Fixed>) -> [Vec<u64>; 3] {
+    fn keys(t: &TinyLfu<u64, (), Fixed>) -> [Vec<u64>; 3] {
         t.regions().map(|r| r.into_iter().map(|o| o.0).collect())
     }
 
@@ -1038,7 +1115,7 @@ mod tests {
         // stream of one-hit objects keeps the sketch counting (a saturated
         // counter does not count toward aging).
         let mut t = TinyLfu::with_hasher(100, fixed());
-        let access = |t: &mut TinyLfu<u64, Fixed>, k: u64| {
+        let access = |t: &mut TinyLfu<u64, (), Fixed>, k: u64| {
             if !t.get(&k) {
                 t.insert(k, 10, |_, _| ());
             }
@@ -1067,7 +1144,7 @@ mod tests {
     fn a_flooded_victim_is_still_displaced_at_random() {
         // The victim is saturated; a candidate at 6 or more still gets in
         // one time in 128 or so.
-        let mut t: TinyLfu<u64, Fixed> = TinyLfu::with_hasher(100, fixed());
+        let mut t: TinyLfu<u64, (), Fixed> = TinyLfu::with_hasher(100, fixed());
         let mut admitted = 0;
         for _ in 0..12_800 {
             if t.admit(HASH_FLOOD_THRESHOLD, 15) {

@@ -28,6 +28,7 @@ use tokio::sync::oneshot;
 
 use crate::object::{CachedObject, Entry, Key};
 use crate::purge::{PurgeLog, PurgeTarget};
+use evict::PolicyKind;
 use memory::MemoryStore;
 use segment::SegmentStore;
 
@@ -35,6 +36,8 @@ use segment::SegmentStore;
 #[derive(Debug, Clone)]
 pub struct CacheSettings {
     pub memory_bytes: usize,
+    /// The memory tier's eviction policy.
+    pub eviction: PolicyKind,
     pub shards: usize,
     pub max_object_bytes: usize,
     pub max_variants: usize,
@@ -53,6 +56,7 @@ impl Default for CacheSettings {
     fn default() -> Self {
         CacheSettings {
             memory_bytes: 256 << 20,
+            eviction: PolicyKind::default(),
             shards: 16,
             max_object_bytes: 8 << 20,
             max_variants: 8,
@@ -108,10 +112,11 @@ impl Cache {
             }
         };
         Ok(Cache {
-            memory: MemoryStore::new(
+            memory: MemoryStore::with_policy(
                 settings.memory_bytes,
                 settings.shards,
                 settings.max_object_bytes,
+                settings.eviction,
             ),
             disk,
             writer,
@@ -123,6 +128,16 @@ impl Cache {
 
     pub fn memory(&self) -> &MemoryStore {
         &self.memory
+    }
+
+    /// Switches the memory tier to another eviction policy while it serves
+    /// ([`MemoryStore::set_policy`]), keeping every object. Returns the
+    /// policy it replaced.
+    pub fn set_eviction(&self, policy: PolicyKind) -> PolicyKind {
+        let previous = self.memory.policy();
+        let dropped = self.memory.set_policy(policy);
+        self.count_evictions(dropped.len());
+        previous
     }
 
     pub fn disk(&self) -> Option<&SegmentStore> {

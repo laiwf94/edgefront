@@ -26,8 +26,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 const NIL: u32 = u32::MAX;
 
-struct Node<K> {
+struct Node<K, V> {
     key: K,
+    value: V,
     size: u64,
     /// Toward the head: the next newer object, the way the hand moves.
     newer: u32,
@@ -36,25 +37,16 @@ struct Node<K> {
     visited: AtomicBool,
 }
 
-/// What [`Sieve::insert`] did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Inserted {
-    /// The key was new and is now held, at the head.
-    Stored,
-    /// The key was held: its size is updated in place and the write counts
-    /// as a read, so it keeps its place and its bit is set.
-    Replaced,
-    /// The object is larger than the whole capacity and was not stored. A
-    /// replaced key whose new size is too large is removed.
-    TooLarge,
-}
+pub use super::Inserted;
 
-/// A SIEVE queue holding up to `capacity` bytes.
-pub struct Sieve<K, S = RandomState> {
+/// A SIEVE queue holding up to `capacity` bytes of objects: each a key, a
+/// value of the caller's (`()` when it keeps its values elsewhere) and a
+/// size.
+pub struct Sieve<K, V = (), S = RandomState> {
     capacity: u64,
     bytes: u64,
     map: HashMap<K, u32, S>,
-    nodes: Vec<Node<K>>,
+    nodes: Vec<Node<K, V>>,
     /// Newest object.
     head: u32,
     /// Oldest object.
@@ -69,7 +61,21 @@ impl<K: Hash + Eq + Clone> Sieve<K> {
     }
 }
 
-impl<K: Hash + Eq + Clone, S: BuildHasher> Sieve<K, S> {
+impl<K: Hash + Eq + Clone, V> Sieve<K, V> {
+    /// An empty queue holding values of type `V`.
+    pub fn with_values(capacity: u64) -> Self {
+        Self::with_hasher(capacity, RandomState::new())
+    }
+}
+
+impl<K: Hash + Eq + Clone, V: Default, S: BuildHasher> Sieve<K, V, S> {
+    /// [`Sieve::put`] with the default value.
+    pub fn insert(&mut self, key: K, size: u64, mut evicted: impl FnMut(K, u64)) -> Inserted {
+        self.put(key, V::default(), size, |k, _, s| evicted(k, s))
+    }
+}
+
+impl<K: Hash + Eq + Clone, V, S: BuildHasher> Sieve<K, V, S> {
     pub fn with_hasher(capacity: u64, hasher: S) -> Self {
         Sieve {
             capacity,
@@ -108,18 +114,31 @@ impl<K: Hash + Eq + Clone, S: BuildHasher> Sieve<K, S> {
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        match self.map.get(key) {
-            Some(&i) => {
-                let visited = &self.nodes[i as usize].visited;
-                // Skipping the store when the bit is already set keeps the
-                // cache line shared between readers of a hot object.
-                if !visited.load(Ordering::Relaxed) {
-                    visited.store(true, Ordering::Relaxed);
-                }
-                true
-            }
-            None => false,
+        self.get_value(key).is_some()
+    }
+
+    /// [`Sieve::get`], returning the value held.
+    pub fn get_value<Q>(&self, key: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        let node = &self.nodes[*self.map.get(key)? as usize];
+        // Skipping the store when the bit is already set keeps the cache
+        // line shared between readers of a hot object.
+        if !node.visited.load(Ordering::Relaxed) {
+            node.visited.store(true, Ordering::Relaxed);
         }
+        Some(&node.value)
+    }
+
+    /// The value held for `key`, without counting a read.
+    pub fn peek<Q>(&self, key: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        self.map.get(key).map(|&i| &self.nodes[i as usize].value)
     }
 
     /// Whether `key` is held, without counting a read.
@@ -140,18 +159,26 @@ impl<K: Hash + Eq + Clone, S: BuildHasher> Sieve<K, S> {
         self.map.get(key).map(|&i| self.nodes[i as usize].size)
     }
 
-    /// Stores `key` at `size` bytes, evicting until it fits and handing
-    /// each evicted key and its size to `evicted`, oldest decision first.
-    pub fn insert(&mut self, key: K, size: u64, mut evicted: impl FnMut(K, u64)) -> Inserted {
+    /// Stores `value` under `key` at `size` bytes, evicting until it fits
+    /// and handing each evicted object to `evicted`, oldest decision
+    /// first. A replaced value is dropped.
+    pub fn put(
+        &mut self,
+        key: K,
+        value: V,
+        size: u64,
+        mut evicted: impl FnMut(K, V, u64),
+    ) -> Inserted {
         if let Some(&i) = self.map.get(&key) {
             if size > self.capacity {
-                let (key, old) = self.remove_at(i);
-                evicted(key, old);
+                let (key, value, old) = self.remove_at(i);
+                evicted(key, value, old);
                 return Inserted::TooLarge;
             }
             let node = &mut self.nodes[i as usize];
             self.bytes = self.bytes - node.size + size;
             node.size = size;
+            node.value = value;
             *node.visited.get_mut() = true;
             self.evict_to(self.capacity, &mut evicted);
             return Inserted::Replaced;
@@ -167,6 +194,7 @@ impl<K: Hash + Eq + Clone, S: BuildHasher> Sieve<K, S> {
         let old_head = self.head;
         self.nodes.push(Node {
             key: key.clone(),
+            value,
             size,
             newer: NIL,
             older: old_head,
@@ -189,24 +217,67 @@ impl<K: Hash + Eq + Clone, S: BuildHasher> Sieve<K, S> {
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
+        self.take(key).map(|(_, _, size)| size)
+    }
+
+    /// Removes `key`, returning it with its value and size.
+    pub fn take<Q>(&mut self, key: &Q) -> Option<(K, V, u64)>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
         let &i = self.map.get(key)?;
-        Some(self.remove_at(i).1)
+        Some(self.remove_at(i))
+    }
+
+    /// Every key and its size from the tail (oldest) to the head.
+    pub fn order(&self) -> Vec<(K, u64)> {
+        let mut out = Vec::with_capacity(self.nodes.len());
+        let mut i = self.tail;
+        while i != NIL {
+            let n = &self.nodes[i as usize];
+            out.push((n.key.clone(), n.size));
+            i = n.newer;
+        }
+        out
+    }
+
+    /// Every object from the tail (oldest) to the head, taken out.
+    pub fn into_order(self) -> Vec<(K, V, u64)> {
+        let mut at = Vec::with_capacity(self.nodes.len());
+        let mut i = self.tail;
+        while i != NIL {
+            at.push(i);
+            i = self.nodes[i as usize].newer;
+        }
+        let mut nodes: Vec<Option<Node<K, V>>> = self.nodes.into_iter().map(Some).collect();
+        at.into_iter()
+            .map(|i| {
+                let n = nodes[i as usize].take().expect("each node once");
+                (n.key, n.value, n.size)
+            })
+            .collect()
     }
 
     /// Changes the byte budget, evicting down to a smaller one.
     pub fn set_capacity(&mut self, capacity: u64, mut evicted: impl FnMut(K, u64)) {
+        self.set_capacity_with(capacity, |k, _, s| evicted(k, s));
+    }
+
+    /// [`Sieve::set_capacity`], handing over each evicted value too.
+    pub fn set_capacity_with(&mut self, capacity: u64, mut evicted: impl FnMut(K, V, u64)) {
         self.capacity = capacity;
         self.evict_to(capacity, &mut evicted);
     }
 
     /// Runs the hand until at most `limit` bytes are held.
-    fn evict_to(&mut self, limit: u64, evicted: &mut impl FnMut(K, u64)) {
+    fn evict_to(&mut self, limit: u64, evicted: &mut impl FnMut(K, V, u64)) {
         while self.bytes > limit {
             let victim = self.find_victim();
             // Removing the node the hand is on leaves it on the next newer.
             self.hand = victim;
-            let (key, size) = self.remove_at(victim);
-            evicted(key, size);
+            let (key, value, size) = self.remove_at(victim);
+            evicted(key, value, size);
         }
     }
 
@@ -234,7 +305,7 @@ impl<K: Hash + Eq + Clone, S: BuildHasher> Sieve<K, S> {
     }
 
     /// Unlinks slot `i` and fills it with the last node.
-    fn remove_at(&mut self, i: u32) -> (K, u64) {
+    fn remove_at(&mut self, i: u32) -> (K, V, u64) {
         let (newer, older) = {
             let n = &self.nodes[i as usize];
             (n.newer, n.older)
@@ -277,7 +348,7 @@ impl<K: Hash + Eq + Clone, S: BuildHasher> Sieve<K, S> {
                 .expect("every node is mapped") = i;
         }
         self.bytes -= node.size;
-        (node.key, node.size)
+        (node.key, node.value, node.size)
     }
 
     /// The keys from the tail (oldest) to the head, each with its size and

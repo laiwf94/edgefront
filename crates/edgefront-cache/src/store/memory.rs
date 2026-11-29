@@ -1,63 +1,68 @@
-//! The memory tier: a sharded S3-FIFO cache with a byte budget.
+//! The memory tier: a sharded cache with a byte budget, evicting by the
+//! policy config names ([`PolicyKind`], S3-FIFO by default).
 //!
-//! S3-FIFO (Yang et al., SOSP 2023) keeps a small FIFO queue for new
-//! objects, a main FIFO queue for objects that were read again, and a ghost
-//! queue of recently evicted key hashes. One-hit objects leave through the
-//! small queue without disturbing the main queue, which is what makes the
-//! policy resistant to scans. Reads only bump a two-bit counter, so a hit
-//! takes a shared lock and never reorders anything.
+//! Each shard holds one [`Eviction`] policy, which holds the shard's
+//! entries with their keys, and its surrogate key index, behind a
+//! read-write lock, so a lookup is one hash lookup. A hit takes
+//! the shared lock: S3-FIFO and SIEVE count it there through atomics and
+//! never reorder anything. W-TinyLFU moves the object and counts it in its
+//! sketch, which needs the exclusive lock, so its hits are queued in a
+//! small per-shard buffer instead and replayed in a batch: when the buffer
+//! fills, and before every insert or removal on the shard, so the policy
+//! sees reads before the writes that follow them. The buffer is lossy: a
+//! reader that finds it busy drops its read rather than wait, as a busy
+//! cache may, and the counts it feeds are estimates anyway.
+//!
+//! [`MemoryStore::set_policy`] switches every shard to another policy
+//! while the store serves: one shard at a time, under that shard's
+//! exclusive lock, its objects handed to the new policy least valuable
+//! first, so nothing is dropped and no request waits for more than one
+//! shard's rebuild.
 
 use std::collections::hash_map::RandomState;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasher;
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{
+    Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError,
+};
 
+use super::evict::{self, Eviction, Inserted, PolicyKind, Read};
 use crate::object::{Entry, Key};
 
-/// The small queue's share of a shard's bytes, in percent (the paper's 10%).
-const SMALL_PERCENT: usize = 10;
-const MAX_FREQ: u8 = 3;
-const MIN_GHOSTS: usize = 64;
+/// Hits a shard queues for a policy that counts them exclusively, before
+/// they are replayed.
+const READ_BUFFER: usize = 64;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Queue {
-    Small,
-    Main,
-}
-
-struct Slot {
-    entry: Arc<Entry>,
-    size: usize,
-    freq: AtomicU8,
-    queue: Queue,
-    generation: u64,
-}
+/// A shard's policy, holding its entries: one hash lookup per hit.
+type Policy = Box<dyn Eviction<Key, Arc<Entry>, str>>;
 
 struct Shard {
-    map: HashMap<Key, Slot>,
-    small: VecDeque<(Key, u64)>,
-    main: VecDeque<(Key, u64)>,
-    ghost: VecDeque<u64>,
-    ghost_set: HashSet<u64>,
+    policy: Policy,
     tags: HashMap<Arc<str>, HashSet<Key>>,
-    small_bytes: usize,
-    main_bytes: usize,
-    main_count: usize,
-    capacity: usize,
-    next_generation: u64,
+    /// Objects an insert evicted, kept between inserts to save allocating.
+    gone: Vec<(Key, Arc<Entry>)>,
+}
+
+struct Cell {
+    shard: RwLock<Shard>,
+    /// Hits waiting for [`Eviction::read_exclusive`].
+    reads: Mutex<Vec<Key>>,
 }
 
 /// What an insert did.
 #[derive(Debug, Default)]
 pub struct InsertOutcome {
+    /// False when the object was too large to hold at all. A W-TinyLFU
+    /// store can refuse an object that is not (it lost its admission duel
+    /// at once): it is then `stored`, and among the `evicted`, as it would
+    /// be if it had been pushed out by the next insert.
     pub stored: bool,
     /// Entries pushed out to make room, for the caller to demote or drop.
     pub evicted: Vec<(Key, Arc<Entry>)>,
 }
 
 pub struct MemoryStore {
-    shards: Box<[RwLock<Shard>]>,
+    cells: Box<[Cell]>,
     hasher: RandomState,
     max_object: usize,
 }
@@ -72,59 +77,92 @@ fn write(lock: &RwLock<Shard>) -> RwLockWriteGuard<'_, Shard> {
     lock.write().unwrap_or_else(PoisonError::into_inner)
 }
 
+fn lock(reads: &Mutex<Vec<Key>>) -> MutexGuard<'_, Vec<Key>> {
+    reads.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 impl MemoryStore {
-    /// `capacity` bytes spread over `shards` shards. Objects larger than
-    /// `max_object` or a shard's capacity are refused.
+    /// `capacity` bytes spread over `shards` shards, evicting by S3-FIFO.
+    /// Objects larger than `max_object` or a shard's capacity are refused.
     pub fn new(capacity: usize, shards: usize, max_object: usize) -> Self {
+        Self::with_policy(capacity, shards, max_object, PolicyKind::default())
+    }
+
+    /// [`MemoryStore::new`] evicting by `policy`.
+    pub fn with_policy(
+        capacity: usize,
+        shards: usize,
+        max_object: usize,
+        policy: PolicyKind,
+    ) -> Self {
         let shards = shards.max(1);
         let per_shard = capacity / shards;
-        let shards = (0..shards)
-            .map(|_| {
-                RwLock::new(Shard {
-                    map: HashMap::new(),
-                    small: VecDeque::new(),
-                    main: VecDeque::new(),
-                    ghost: VecDeque::new(),
-                    ghost_set: HashSet::new(),
+        let cells = (0..shards)
+            .map(|_| Cell {
+                shard: RwLock::new(Shard {
+                    policy: policy.build(per_shard as u64),
                     tags: HashMap::new(),
-                    small_bytes: 0,
-                    main_bytes: 0,
-                    main_count: 0,
-                    capacity: per_shard,
-                    next_generation: 0,
-                })
+                    gone: Vec::new(),
+                }),
+                reads: Mutex::new(Vec::new()),
             })
             .collect();
         MemoryStore {
-            shards,
+            cells,
             hasher: RandomState::new(),
             max_object: max_object.min(per_shard),
         }
     }
 
-    fn locate(&self, key: &str) -> (u64, &RwLock<Shard>) {
+    fn locate(&self, key: &str) -> &Cell {
         let hash = self.hasher.hash_one(key);
-        let index = (hash % self.shards.len() as u64) as usize;
-        (hash, &self.shards[index])
+        &self.cells[(hash % self.cells.len() as u64) as usize]
+    }
+
+    /// The policy the store evicts by.
+    pub fn policy(&self) -> PolicyKind {
+        read(&self.cells[0].shard).policy.kind()
+    }
+
+    /// Switches every shard to `policy` while the store serves, one shard
+    /// at a time. Every object is kept; read counts start again. Returns
+    /// any entries the new policy would not hold (none, while every shard
+    /// is within its budget).
+    pub fn set_policy(&self, policy: PolicyKind) -> Vec<(Key, Arc<Entry>)> {
+        let mut out = Vec::new();
+        for cell in &self.cells {
+            let mut shard = write(&cell.shard);
+            if shard.policy.kind() == policy {
+                continue;
+            }
+            // Reads queued for the old policy mean nothing to the new one.
+            lock(&cell.reads).clear();
+            let mut gone = Vec::new();
+            evict::rebuild(&mut shard.policy, policy, &mut |k, e, _| gone.push((k, e)));
+            shard.drop_evicted(&mut gone, &mut out);
+        }
+        out
     }
 
     /// Looks up an entry and counts the read.
     pub fn get(&self, key: &str) -> Option<Arc<Entry>> {
-        let (_, shard) = self.locate(key);
-        let shard = read(shard);
-        let slot = shard.map.get(key)?;
-        // A lost increment under contention only makes the count approximate.
-        let freq = slot.freq.load(Ordering::Relaxed);
-        if freq < MAX_FREQ {
-            slot.freq.store(freq + 1, Ordering::Relaxed);
+        let cell = self.locate(key);
+        let shard = read(&cell.shard);
+        match shard.policy.read(key) {
+            Read::Miss => None,
+            Read::Counted(entry) => Some(entry.clone()),
+            Read::Deferred(key, entry) => {
+                let (key, entry) = (key.clone(), entry.clone());
+                drop(shard);
+                cell.queue_read(key);
+                Some(entry)
+            }
         }
-        Some(slot.entry.clone())
     }
 
     /// Looks up an entry without counting the read.
     pub(crate) fn peek(&self, key: &str) -> Option<Arc<Entry>> {
-        let (_, shard) = self.locate(key);
-        read(shard).map.get(key).map(|s| s.entry.clone())
+        read(&self.locate(key).shard).policy.peek(key).cloned()
     }
 
     /// Inserts or replaces an entry, evicting as needed.
@@ -133,39 +171,36 @@ impl MemoryStore {
         if size > self.max_object {
             return InsertOutcome::default();
         }
-        let (hash, shard) = self.locate(&key);
-        let mut shard = write(shard);
-        shard.put(key, entry, size, hash);
-        let mut evicted = Vec::new();
-        shard.evict_to_capacity(&self.hasher, &mut evicted);
-        shard.compact();
-        InsertOutcome {
-            stored: true,
-            evicted,
-        }
+        let cell = self.locate(&key);
+        let mut shard = write(&cell.shard);
+        shard.replay(&cell.reads);
+        shard.put(key, entry, size)
     }
 
-    /// Removes an entry. Removed entries do not enter the ghost queue.
+    /// Removes an entry. Removed entries do not count as evicted (S3-FIFO
+    /// does not remember them in its ghost queue).
     pub fn remove(&self, key: &str) -> Option<Arc<Entry>> {
-        let (_, shard) = self.locate(key);
-        let mut shard = write(shard);
-        let (key, slot) = shard.map.remove_entry(key)?;
-        shard.account_removed(&key, &slot);
-        Some(slot.entry)
+        let cell = self.locate(key);
+        let mut shard = write(&cell.shard);
+        shard.replay(&cell.reads);
+        let (key, entry, _) = shard.policy.remove(key)?;
+        shard.unindex(&key, &entry);
+        Some(entry)
     }
 
     /// Removes every entry carrying surrogate key `tag`.
     pub(crate) fn purge_tag(&self, tag: &str) -> Vec<(Key, Arc<Entry>)> {
         let mut out = Vec::new();
-        for shard in &self.shards {
-            let mut shard = write(shard);
+        for cell in &self.cells {
+            let mut shard = write(&cell.shard);
             let Some(keys) = shard.tags.remove(tag) else {
                 continue;
             };
+            shard.replay(&cell.reads);
             for key in keys {
-                if let Some((key, slot)) = shard.map.remove_entry(&key) {
-                    shard.account_removed(&key, &slot);
-                    out.push((key, slot.entry));
+                if let Some((key, entry, _)) = shard.policy.remove(&key) {
+                    shard.unindex(&key, &entry);
+                    out.push((key, entry));
                 }
             }
         }
@@ -175,25 +210,22 @@ impl MemoryStore {
     /// Number of distinct surrogate keys indexed.
     pub fn tag_count(&self) -> usize {
         let mut tags = HashSet::new();
-        for shard in &self.shards {
-            tags.extend(read(shard).tags.keys().cloned());
+        for cell in &self.cells {
+            tags.extend(read(&cell.shard).tags.keys().cloned());
         }
         tags.len()
     }
 
     /// Bytes currently charged across all shards.
     pub fn bytes(&self) -> usize {
-        self.shards
+        self.cells
             .iter()
-            .map(|s| {
-                let s = read(s);
-                s.small_bytes + s.main_bytes
-            })
+            .map(|c| read(&c.shard).policy.bytes() as usize)
             .sum()
     }
 
     pub fn len(&self) -> usize {
-        self.shards.iter().map(|s| read(s).map.len()).sum()
+        self.cells.iter().map(|c| read(&c.shard).policy.len()).sum()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -206,54 +238,98 @@ impl MemoryStore {
     }
 
     pub fn capacity(&self) -> usize {
-        self.shards.iter().map(|s| read(s).capacity).sum()
+        self.cells
+            .iter()
+            .map(|c| read(&c.shard).policy.capacity() as usize)
+            .sum()
     }
 
     /// Every key, for tests and diagnostics.
     pub fn keys(&self) -> Vec<Key> {
-        self.shards
+        self.cells
             .iter()
-            .flat_map(|s| read(s).map.keys().cloned().collect::<Vec<_>>())
+            .flat_map(|c| {
+                let shard = read(&c.shard);
+                shard
+                    .policy
+                    .order()
+                    .into_iter()
+                    .map(|(k, _)| k)
+                    .collect::<Vec<_>>()
+            })
             .collect()
     }
 }
 
-impl Shard {
-    fn put(&mut self, key: Key, entry: Arc<Entry>, size: usize, hash: u64) {
-        if let Some(slot) = self.map.get_mut(&key) {
-            let old = slot.size;
-            let old_entry = std::mem::replace(&mut slot.entry, entry.clone());
-            slot.size = size;
-            let queue = slot.queue;
-            match queue {
-                Queue::Small => self.small_bytes = self.small_bytes - old + size,
-                Queue::Main => self.main_bytes = self.main_bytes - old + size,
-            }
-            self.unindex(&key, &old_entry);
-            self.index(&key, &entry);
+impl Cell {
+    /// Queues a hit for the policy, replaying the batch once it is full.
+    fn queue_read(&self, key: Key) {
+        let mut reads = match self.reads.try_lock() {
+            Ok(reads) => reads,
+            Err(TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(TryLockError::WouldBlock) => return,
+        };
+        reads.push(key);
+        if reads.len() < READ_BUFFER {
             return;
         }
-        let generation = self.next_generation;
-        self.next_generation += 1;
-        let queue = if self.ghost_set.contains(&hash) {
-            self.main.push_back((key.clone(), generation));
-            self.main_bytes += size;
-            self.main_count += 1;
-            Queue::Main
-        } else {
-            self.small.push_back((key.clone(), generation));
-            self.small_bytes += size;
-            Queue::Small
-        };
-        let slot = Slot {
-            entry,
-            size,
-            freq: AtomicU8::new(0),
-            queue,
-            generation,
-        };
-        self.index(&key, &slot.entry);
-        self.map.insert(key, slot);
+        let batch = std::mem::replace(&mut *reads, Vec::with_capacity(READ_BUFFER));
+        // An insert holds the shard and then takes the buffer, so the
+        // buffer is let go before the shard is taken.
+        drop(reads);
+        let mut shard = write(&self.shard);
+        for key in &batch {
+            shard.policy.read_exclusive(key);
+        }
+    }
+}
+
+impl Shard {
+    /// Hands the policy the hits queued for it.
+    fn replay(&mut self, reads: &Mutex<Vec<Key>>) {
+        let mut reads = lock(reads);
+        for key in reads.drain(..) {
+            self.policy.read_exclusive(&key);
+        }
+    }
+
+    fn put(&mut self, key: Key, entry: Arc<Entry>, size: usize) -> InsertOutcome {
+        if let Some(old) = self.policy.peek(&key).cloned() {
+            self.unindex(&key, &old);
+        }
+        self.index(&key, &entry);
+        let mut gone = std::mem::take(&mut self.gone);
+        let did = self
+            .policy
+            .insert(key.clone(), entry.clone(), size as u64, &mut |k, e, _| {
+                gone.push((k, e))
+            });
+        if did == Inserted::TooLarge {
+            // The store's max_object fits a shard, so only a shard whose
+            // budget shrank below it gets here. The policy holds the key no
+            // longer, and dropping it is not an eviction.
+            gone.retain(|(k, _)| *k != key);
+            self.unindex(&key, &entry);
+        }
+        let mut evicted = Vec::with_capacity(gone.len());
+        self.drop_evicted(&mut gone, &mut evicted);
+        self.gone = gone;
+        InsertOutcome {
+            stored: did != Inserted::TooLarge,
+            evicted,
+        }
+    }
+
+    /// Unindexes the entries the policy evicted.
+    fn drop_evicted(
+        &mut self,
+        gone: &mut Vec<(Key, Arc<Entry>)>,
+        out: &mut Vec<(Key, Arc<Entry>)>,
+    ) {
+        for (key, entry) in gone.drain(..) {
+            self.unindex(&key, &entry);
+            out.push((key, entry));
+        }
     }
 
     fn index(&mut self, key: &Key, entry: &Entry) {
@@ -272,120 +348,6 @@ impl Shard {
             }
         }
     }
-
-    fn account_removed(&mut self, key: &Key, slot: &Slot) {
-        self.unindex(key, &slot.entry);
-        match slot.queue {
-            Queue::Small => self.small_bytes -= slot.size,
-            Queue::Main => {
-                self.main_bytes -= slot.size;
-                self.main_count -= 1;
-            }
-        }
-    }
-
-    fn evict_to_capacity(&mut self, hasher: &RandomState, out: &mut Vec<(Key, Arc<Entry>)>) {
-        while self.small_bytes + self.main_bytes > self.capacity {
-            let small_share = self.capacity * SMALL_PERCENT / 100;
-            // When every object in the small queue was read, they all move
-            // to the main queue and the small queue yields nothing; the
-            // main queue must then give up a victim instead.
-            let evicted = if (self.small_bytes >= small_share && !self.small.is_empty())
-                || self.main.is_empty()
-            {
-                self.evict_small(hasher).or_else(|| self.evict_main())
-            } else {
-                self.evict_main().or_else(|| self.evict_small(hasher))
-            };
-            match evicted {
-                Some(e) => out.push(e),
-                None => break,
-            }
-        }
-    }
-
-    /// Takes the oldest live item of `queue`, skipping removed and replaced ones.
-    fn pop_live(&mut self, queue: Queue) -> Option<Key> {
-        loop {
-            let (key, generation) = match queue {
-                Queue::Small => self.small.pop_front()?,
-                Queue::Main => self.main.pop_front()?,
-            };
-            if self
-                .map
-                .get(&key)
-                .is_some_and(|s| s.generation == generation && s.queue == queue)
-            {
-                return Some(key);
-            }
-        }
-    }
-
-    /// Objects read while in the small queue move to the main queue; the
-    /// rest are evicted and remembered in the ghost queue.
-    fn evict_small(&mut self, hasher: &RandomState) -> Option<(Key, Arc<Entry>)> {
-        while let Some(key) = self.pop_live(Queue::Small) {
-            let slot = self.map.get_mut(&key).expect("pop_live returns live keys");
-            if *slot.freq.get_mut() > 0 {
-                *slot.freq.get_mut() = 0;
-                slot.queue = Queue::Main;
-                let (size, generation) = (slot.size, slot.generation);
-                self.small_bytes -= size;
-                self.main_bytes += size;
-                self.main_count += 1;
-                self.main.push_back((key, generation));
-                continue;
-            }
-            let slot = self.map.remove(&key).expect("pop_live returns live keys");
-            self.account_removed(&key, &slot);
-            self.remember(hasher.hash_one(&*key));
-            return Some((key, slot.entry));
-        }
-        None
-    }
-
-    /// Objects in the main queue get one more round per recorded read.
-    fn evict_main(&mut self) -> Option<(Key, Arc<Entry>)> {
-        while let Some(key) = self.pop_live(Queue::Main) {
-            let slot = self.map.get_mut(&key).expect("pop_live returns live keys");
-            let freq = slot.freq.get_mut();
-            if *freq > 0 {
-                *freq -= 1;
-                let generation = slot.generation;
-                self.main.push_back((key, generation));
-                continue;
-            }
-            let slot = self.map.remove(&key).expect("pop_live returns live keys");
-            self.account_removed(&key, &slot);
-            return Some((key, slot.entry));
-        }
-        None
-    }
-
-    fn remember(&mut self, hash: u64) {
-        if self.ghost_set.insert(hash) {
-            self.ghost.push_back(hash);
-        }
-        let limit = self.main_count.max(MIN_GHOSTS);
-        while self.ghost.len() > limit {
-            if let Some(old) = self.ghost.pop_front() {
-                self.ghost_set.remove(&old);
-            }
-        }
-    }
-
-    /// Drops queue items left behind by removals once they outnumber live keys.
-    fn compact(&mut self) {
-        if self.small.len() + self.main.len() <= 2 * self.map.len() + 64 {
-            return;
-        }
-        let map = &self.map;
-        let live = |(k, g): &(Key, u64)| map.get(k).is_some_and(|s| s.generation == *g);
-        self.small
-            .retain(|item| live(item) && map[&item.0].queue == Queue::Small);
-        self.main
-            .retain(|item| live(item) && map[&item.0].queue == Queue::Main);
-    }
 }
 
 #[cfg(test)]
@@ -393,21 +355,25 @@ mod tests {
     use std::time::{Duration, SystemTime};
 
     use bytes::Bytes;
-    use http::{HeaderMap, StatusCode};
+    use http::{HeaderMap, HeaderValue, StatusCode};
 
     use super::*;
     use crate::object::CachedObject;
     use crate::policy::Freshness;
 
-    fn entry(body_len: usize) -> Arc<Entry> {
+    fn tagged(body_len: usize, tags: &str) -> Arc<Entry> {
         let f = Freshness {
             lifetime: Duration::from_secs(60),
             corrected_initial_age: Duration::ZERO,
             response_time: SystemTime::UNIX_EPOCH,
         };
+        let mut headers = HeaderMap::new();
+        if !tags.is_empty() {
+            headers.insert("surrogate-key", HeaderValue::from_str(tags).unwrap());
+        }
         let obj = CachedObject::new(
             StatusCode::OK,
-            HeaderMap::new(),
+            headers,
             Bytes::from(vec![b'x'; body_len]),
             f,
             &HeaderMap::new(),
@@ -415,61 +381,134 @@ mod tests {
         Arc::new(Entry::single(Arc::new(obj)))
     }
 
+    fn entry(body_len: usize) -> Arc<Entry> {
+        tagged(body_len, "")
+    }
+
     fn key(s: &str) -> Key {
         Key::from(s)
     }
 
+    /// The store's own account of itself: what each policy holds is what
+    /// the entries are, at their sizes, and the tag index names only them.
+    fn check(store: &MemoryStore) {
+        let mut bytes = 0;
+        for cell in &store.cells {
+            let shard = read(&cell.shard);
+            let order = shard.policy.order();
+            assert_eq!(order.len(), shard.policy.len());
+            for (k, size) in order {
+                assert_eq!(shard.policy.peek(&k).unwrap().size() as u64, size, "{k}");
+                bytes += size as usize;
+            }
+            assert!(shard.policy.bytes() <= shard.policy.capacity());
+            for (tag, keys) in &shard.tags {
+                for k in keys {
+                    assert!(shard.policy.peek(k).unwrap().tags().contains(tag));
+                }
+            }
+        }
+        assert_eq!(bytes, store.bytes());
+    }
+
     #[test]
     fn insert_get_remove() {
-        let store = MemoryStore::new(1 << 20, 4, 1 << 16);
-        assert!(store.is_empty());
-        let e = entry(100);
-        let size = e.size();
-        assert!(store.insert(key("a"), e).stored);
-        assert_eq!(store.len(), 1);
-        assert_eq!(store.bytes(), size);
-        assert!(store.get("a").is_some());
-        assert!(store.peek("a").is_some());
-        assert!(store.get("b").is_none());
-        assert!(store.remove("a").is_some());
-        assert!(store.remove("a").is_none());
-        assert_eq!(store.bytes(), 0);
-        assert_eq!(store.capacity(), 1 << 20);
+        for policy in PolicyKind::ALL {
+            let store = MemoryStore::with_policy(1 << 20, 4, 1 << 16, policy);
+            assert_eq!(store.policy(), policy);
+            assert!(store.is_empty());
+            let e = entry(100);
+            let size = e.size();
+            assert!(store.insert(key("a"), e).stored);
+            assert_eq!(store.len(), 1);
+            assert_eq!(store.bytes(), size);
+            assert!(store.get("a").is_some());
+            assert!(store.peek("a").is_some());
+            assert!(store.get("b").is_none());
+            assert!(store.remove("a").is_some());
+            assert!(store.remove("a").is_none());
+            assert_eq!(store.bytes(), 0);
+            assert_eq!(store.capacity(), 1 << 20);
+            check(&store);
+        }
+    }
+
+    #[test]
+    fn the_default_is_s3fifo() {
+        assert_eq!(
+            MemoryStore::new(1 << 20, 2, 1 << 10).policy(),
+            PolicyKind::S3Fifo
+        );
     }
 
     #[test]
     fn oversized_objects_are_refused() {
-        let store = MemoryStore::new(10_000, 1, 1_000);
-        let out = store.insert(key("big"), entry(2_000));
-        assert!(!out.stored);
-        assert!(store.is_empty());
-        // max_object is clamped to a shard's capacity.
-        let store = MemoryStore::new(4_000, 4, 1 << 20);
-        assert!(!store.insert(key("big"), entry(2_000)).stored);
+        for policy in PolicyKind::ALL {
+            let store = MemoryStore::with_policy(10_000, 1, 1_000, policy);
+            let out = store.insert(key("big"), entry(2_000));
+            assert!(!out.stored);
+            assert!(store.is_empty());
+            // max_object is clamped to a shard's capacity.
+            let store = MemoryStore::with_policy(4_000, 4, 1 << 20, policy);
+            assert!(!store.insert(key("big"), entry(2_000)).stored);
+        }
     }
 
     #[test]
-    fn replacing_updates_bytes() {
-        let store = MemoryStore::new(1 << 20, 1, 1 << 16);
-        store.insert(key("a"), entry(100));
-        store.get("a");
-        let bigger = entry(500);
-        let size = bigger.size();
-        store.insert(key("a"), bigger);
-        assert_eq!(store.bytes(), size);
-        assert_eq!(store.len(), 1);
+    fn replacing_updates_bytes_and_tags() {
+        for policy in PolicyKind::ALL {
+            let store = MemoryStore::with_policy(1 << 20, 1, 1 << 16, policy);
+            store.insert(key("a"), tagged(100, "old both"));
+            store.get("a");
+            let bigger = tagged(500, "new both");
+            let size = bigger.size();
+            store.insert(key("a"), bigger);
+            assert_eq!(store.bytes(), size);
+            assert_eq!(store.len(), 1);
+            assert_eq!(store.tag_count(), 2);
+            assert!(store.purge_tag("old").is_empty());
+            assert_eq!(store.purge_tag("new").len(), 1);
+            assert!(store.is_empty());
+            assert_eq!(store.tag_count(), 0);
+            check(&store);
+        }
+    }
+
+    #[test]
+    fn purge_by_tag_across_shards() {
+        for policy in PolicyKind::ALL {
+            let store = MemoryStore::with_policy(1 << 20, 8, 1 << 16, policy);
+            for i in 0..40 {
+                let tags = if i % 2 == 0 { "even all" } else { "odd all" };
+                store.insert(key(&format!("k{i}")), tagged(10, tags));
+            }
+            assert_eq!(store.tag_count(), 3);
+            assert_eq!(store.purge_tag("even").len(), 20);
+            assert_eq!(store.len(), 20);
+            assert!(store.get("k1").is_some() && store.get("k2").is_none());
+            check(&store);
+            assert_eq!(store.purge_tag("all").len(), 20);
+            assert!(store.is_empty());
+            assert_eq!(store.bytes(), 0);
+        }
     }
 
     #[test]
     fn byte_budget_is_never_exceeded() {
-        let store = MemoryStore::new(20_000, 1, 5_000);
-        for i in 0..500 {
-            let out = store.insert(key(&format!("k{i}")), entry(100 + (i * 37) % 1_500));
-            assert!(out.stored);
-            assert!(store.bytes() <= 20_000, "over budget after insert {i}");
-            if i % 3 == 0 {
-                store.get(&format!("k{}", i / 2));
+        for policy in PolicyKind::ALL {
+            let store = MemoryStore::with_policy(20_000, 1, 5_000, policy);
+            for i in 0..500 {
+                let out = store.insert(key(&format!("k{i}")), entry(100 + (i * 37) % 1_500));
+                assert!(out.stored);
+                assert!(
+                    store.bytes() <= 20_000,
+                    "{policy}: over budget after insert {i}"
+                );
+                if i % 3 == 0 {
+                    store.get(&format!("k{}", i / 2));
+                }
             }
+            check(&store);
         }
     }
 
@@ -491,40 +530,45 @@ mod tests {
 
     #[test]
     fn scan_does_not_evict_a_hot_key() {
-        // Room for about ten objects.
-        let store = MemoryStore::new(10 * (entry(1_000).size()) + 10, 1, 1 << 16);
-        store.insert(key("hot"), entry(1_000));
-        for i in 0..1_000 {
-            store.get("hot");
-            store.insert(key(&format!("scan{i}")), entry(1_000));
+        for policy in PolicyKind::ALL {
+            // Room for about ten objects.
+            let store =
+                MemoryStore::with_policy(10 * (entry(1_000).size()) + 10, 1, 1 << 16, policy);
+            store.insert(key("hot"), entry(1_000));
+            for i in 0..1_000 {
+                store.get("hot");
+                store.insert(key(&format!("scan{i}")), entry(1_000));
+            }
+            assert!(
+                store.get("hot").is_some(),
+                "{policy}: hot key was evicted by a scan"
+            );
         }
-        assert!(store.get("hot").is_some(), "hot key was evicted by a scan");
     }
 
     #[test]
     fn evicted_entries_are_returned() {
-        let one = entry(1_000).size();
-        let store = MemoryStore::new(3 * one, 1, one);
-        let mut evicted = Vec::new();
-        for i in 0..10 {
-            evicted.extend(store.insert(key(&format!("k{i}")), entry(1_000)).evicted);
+        for policy in PolicyKind::ALL {
+            let one = entry(1_000).size();
+            let store = MemoryStore::with_policy(3 * one, 1, one, policy);
+            let mut evicted = Vec::new();
+            for i in 0..10 {
+                let out = store.insert(key(&format!("k{i}")), entry(1_000));
+                assert!(out.stored);
+                evicted.extend(out.evicted);
+            }
+            assert_eq!(evicted.len() + store.len(), 10, "{policy}");
+            if policy != PolicyKind::WTinyLfu {
+                // W-TinyLFU's first victims are candidates losing duels.
+                assert_eq!(&*evicted[0].0, "k0", "{policy}");
+            }
+            let mut names: Vec<_> = evicted.iter().map(|(k, _)| k.to_string()).collect();
+            names.extend(store.keys().iter().map(|k| k.to_string()));
+            names.sort();
+            names.dedup();
+            assert_eq!(names.len(), 10);
+            check(&store);
         }
-        assert_eq!(evicted.len() + store.len(), 10);
-        assert_eq!(&*evicted[0].0, "k0");
-    }
-
-    #[test]
-    fn ghost_hit_goes_straight_to_main() {
-        let one = entry(1_000).size();
-        let store = MemoryStore::new(4 * one, 1, one);
-        store.insert(key("a"), entry(1_000));
-        for i in 0..4 {
-            store.insert(key(&format!("f{i}")), entry(1_000));
-        }
-        assert!(store.peek("a").is_none(), "a should have been evicted");
-        store.insert(key("a"), entry(1_000));
-        let shard = read(&store.shards[0]);
-        assert_eq!(shard.map["a"].queue, Queue::Main);
     }
 
     #[test]
@@ -550,27 +594,85 @@ mod tests {
     }
 
     #[test]
-    fn removals_leave_no_unbounded_queue() {
-        let store = MemoryStore::new(1 << 22, 1, 1 << 16);
-        for i in 0..10_000 {
-            let k = format!("k{}", i % 10);
-            store.insert(key(&k), entry(10));
-            store.remove(&k);
+    fn tinylfu_hits_are_buffered_then_counted() {
+        let one = entry(1_000).size();
+        // One shard of 200 objects: a 2-object window, the rest main.
+        let store = MemoryStore::with_policy(200 * one, 1, one, PolicyKind::WTinyLfu);
+        for i in 0..200 {
+            store.insert(key(&format!("k{i}")), entry(1_000));
         }
-        let shard = read(&store.shards[0]);
-        assert!(shard.small.len() + shard.main.len() <= 2 * shard.map.len() + 65);
+        let frequency = |k: &str| {
+            let cell = &store.cells[0];
+            let n = lock(&cell.reads).iter().filter(|q| &***q == k).count();
+            (n, read(&cell.shard).policy.len())
+        };
+        for _ in 0..READ_BUFFER - 1 {
+            assert!(store.get("k0").is_some());
+        }
+        // Not yet replayed: the policy has not seen the reads.
+        assert_eq!(frequency("k0"), (READ_BUFFER - 1, 200));
+        store.get("k0");
+        assert_eq!(frequency("k0").0, 0, "a full buffer is replayed");
+        store.get("k1");
+        assert_eq!(frequency("k1").0, 1);
+        // An insert replays what is queued before it decides anything.
+        store.insert(key("new"), entry(1_000));
+        assert_eq!(frequency("k1").0, 0);
+        // k0 and k1 were read since they went in, so a scan of objects
+        // seen once never displaces them.
+        for i in 0..2_000 {
+            store.insert(key(&format!("scan{i}")), entry(1_000));
+        }
+        assert!(store.peek("k0").is_some());
+        assert!(store.peek("k1").is_some());
+        check(&store);
     }
 
     #[test]
-    fn ghost_queue_is_bounded() {
-        let one = entry(10).size();
-        let store = MemoryStore::new(2 * one, 1, one);
-        for i in 0..5_000 {
-            store.insert(key(&format!("k{i}")), entry(10));
+    fn switching_policy_keeps_every_object() {
+        let one = entry(1_000).size();
+        let store = MemoryStore::with_policy(100 * one, 4, one, PolicyKind::S3Fifo);
+        for i in 0..300 {
+            store.insert(key(&format!("k{i}")), tagged(1_000, "t"));
+            store.get(&format!("k{}", i / 3));
         }
-        let shard = read(&store.shards[0]);
-        assert!(shard.ghost.len() <= MIN_GHOSTS.max(shard.main_count));
-        assert_eq!(shard.ghost.len(), shard.ghost_set.len());
+        let mut before = store.keys();
+        before.sort();
+        let bytes = store.bytes();
+        let order = [
+            PolicyKind::Sieve,
+            PolicyKind::WTinyLfu,
+            PolicyKind::S3Fifo,
+            PolicyKind::WTinyLfu,
+            PolicyKind::Sieve,
+            PolicyKind::S3Fifo,
+        ];
+        for policy in order {
+            store.get("k1");
+            assert!(
+                store.set_policy(policy).is_empty(),
+                "{policy} dropped objects"
+            );
+            assert_eq!(store.policy(), policy);
+            let mut after = store.keys();
+            after.sort();
+            assert_eq!(after, before);
+            assert_eq!(store.bytes(), bytes);
+            assert_eq!(store.capacity(), 100 * one / 4 * 4);
+            check(&store);
+            // The new policy evicts from here on.
+            for i in 0..50 {
+                store.insert(key(&format!("{policy}{i}")), tagged(1_000, "t"));
+                assert!(store.bytes() <= store.capacity());
+            }
+            check(&store);
+            before = store.keys();
+            before.sort();
+        }
+        // Switching to the policy in use changes nothing.
+        assert!(store.set_policy(PolicyKind::S3Fifo).is_empty());
+        assert_eq!(store.purge_tag("t").len(), before.len());
+        assert!(store.is_empty());
     }
 
     #[test]
@@ -585,39 +687,46 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_reads_writes_and_removals() {
-        let store = Arc::new(MemoryStore::new(200_000, 8, 10_000));
-        let threads: Vec<_> = (0..8)
-            .map(|t| {
-                let store = store.clone();
-                std::thread::spawn(move || {
-                    for i in 0..5_000 {
-                        let k = format!("k{}", (i * 7 + t * 13) % 300);
-                        match i % 4 {
-                            0 => {
-                                store.insert(key(&k), entry(100 + (i % 900)));
+    fn concurrent_reads_writes_removals_and_switches() {
+        for policy in PolicyKind::ALL {
+            let store = Arc::new(MemoryStore::with_policy(200_000, 8, 10_000, policy));
+            let threads: Vec<_> = (0..8)
+                .map(|t| {
+                    let store = store.clone();
+                    std::thread::spawn(move || {
+                        for i in 0..5_000 {
+                            let k = format!("k{}", (i * 7 + t * 13) % 300);
+                            match i % 4 {
+                                0 => {
+                                    store.insert(key(&k), entry(100 + (i % 900)));
+                                }
+                                1 => {
+                                    store.remove(&k);
+                                }
+                                _ => {
+                                    store.get(&k);
+                                }
                             }
-                            1 => {
-                                store.remove(&k);
-                            }
-                            _ => {
-                                store.get(&k);
+                            if t == 0 && i % 1_000 == 999 {
+                                let next = PolicyKind::ALL[(i / 1_000) % 3];
+                                store.set_policy(next);
                             }
                         }
-                    }
+                    })
                 })
-            })
-            .collect();
-        for t in threads {
-            t.join().unwrap();
+                .collect();
+            for t in threads {
+                t.join().unwrap();
+            }
+            assert!(store.bytes() <= store.capacity());
+            let counted: usize = store
+                .keys()
+                .iter()
+                .filter_map(|k| store.peek(k))
+                .map(|e| e.size())
+                .sum();
+            assert_eq!(counted, store.bytes());
+            check(&store);
         }
-        assert!(store.bytes() <= store.capacity());
-        let counted: usize = store
-            .keys()
-            .iter()
-            .filter_map(|k| store.peek(k))
-            .map(|e| e.size())
-            .sum();
-        assert_eq!(counted, store.bytes());
     }
 }
