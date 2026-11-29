@@ -134,33 +134,42 @@ async fn get(proxy: SocketAddr) -> (u16, String) {
     (status, body)
 }
 
-/// The bodies of `n` requests, sorted and deduplicated.
+/// The bodies of `n` requests, sorted and deduplicated: an upstream's
+/// name, or the status the proxy answered with.
 async fn answers(proxy: SocketAddr, n: usize) -> Vec<String> {
+    answers_and_errors(proxy, n).await.0
+}
+
+/// [`answers`], and the bodies of the proxy's own answers, which name why
+/// it answered.
+async fn answers_and_errors(proxy: SocketAddr, n: usize) -> (Vec<String>, Vec<String>) {
     let mut seen = Vec::new();
+    let mut errors = Vec::new();
     for _ in 0..n {
         let (status, body) = get(proxy).await;
-        seen.push(if status == 200 {
-            body
+        if status == 200 {
+            seen.push(body);
         } else {
-            status.to_string()
-        });
+            seen.push(status.to_string());
+            errors.push(body.trim_end().to_owned());
+        }
     }
     seen.sort();
     seen.dedup();
-    seen
+    (seen, errors)
 }
 
 /// Waits until `n` requests are answered by exactly `want`.
 async fn until_answers(proxy: SocketAddr, want: &[&str]) {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        let got = answers(proxy, 6).await;
+        let (got, errors) = answers_and_errors(proxy, 6).await;
         if got == want {
             return;
         }
         assert!(
             Instant::now() < deadline,
-            "answers stayed {got:?}, not {want:?}"
+            "answers stayed {got:?}, not {want:?}; the proxy's own answers: {errors:?}"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -303,8 +312,16 @@ async fn health_checks_follow_discovered_endpoints_without_restarting() {
         probes as f64 <= took + 2.0,
         "a was probed {probes} times in {took:.1} s"
     );
-    // b was probed when it arrived.
-    assert!(b.served("/healthz") >= 1);
+    // b, back to stay, is probed once its arrival reaches the checker.
+    // (While it came and went every 60 ms, the checker may have read an
+    // arrival and the removal after it together, and rightly started no
+    // probe for it.)
+    write(&file, &[(&a.addr, true), (&b.addr, true)]);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while b.served("/healthz") == 0 {
+        assert!(Instant::now() < deadline, "b was never probed");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 #[tokio::test]
