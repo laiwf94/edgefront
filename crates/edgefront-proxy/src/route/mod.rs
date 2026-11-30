@@ -19,10 +19,12 @@
 //! conditions all hold, found through a path index instead of a scan.
 //! [`split::Split`] then shares a route's traffic between clusters by
 //! weight, with sticky canary cohorts keyed on a header, a cookie or the
-//! client address.
+//! client address. [`policy::RoutePolicy`] lays a route's own timeout,
+//! retry, header and host settings over its cluster's defaults.
 
 mod host;
 pub mod matcher;
+pub mod policy;
 mod prefix;
 pub mod split;
 pub mod tree;
