@@ -17,6 +17,7 @@ use edgefront_core::config::Http2;
 use edgefront_core::h2::Settings;
 use edgefront_core::listener::{Handler, ServerLimits, serve};
 use edgefront_limiter::descriptor::{DescriptorConfig, DescriptorLimiter};
+use edgefront_limiter::service::proto::envoy::service::ratelimit::v3::rate_limit_response::Code;
 use edgefront_limiter::service::rls::RateLimitService;
 use hyper::body::Incoming;
 
@@ -188,7 +189,10 @@ async fn every_call_is_decided_at_the_scenarios_concurrency() {
         counting.calls.load(Ordering::Relaxed),
         1 + warmup + m.completed
     );
-    // Every call was decided OK and counted against its client.
+    // The targets' limit applies to every client, and a call is decided
+    // OK under it. (Its windows are a second long, so how much of one is
+    // left depends on when this runs; the calls answered are counted
+    // above.)
     let decided = counting
         .service
         .decide(&edgefront_bench::rls::message(
@@ -197,10 +201,10 @@ async fn every_call_is_decided_at_the_scenarios_concurrency() {
             "k1",
         ))
         .unwrap();
+    assert_eq!(decided.overall_code, Code::Ok as i32);
     let status = &decided.statuses[0];
     let limit = status.current_limit.as_ref().unwrap();
     assert_eq!(limit.requests_per_unit, 1_000_000_000);
-    assert!(status.limit_remaining < 1_000_000_000 - 1);
 }
 
 #[test]

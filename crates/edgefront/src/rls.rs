@@ -189,7 +189,7 @@ pub fn run(args: &[String]) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
-        let bound = socket.local_addr().map_or(options.listen, |a| a);
+        let bound = socket.local_addr().unwrap_or(options.listen);
         let mut service =
             options
                 .settings
