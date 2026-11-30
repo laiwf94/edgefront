@@ -1,0 +1,38 @@
+# Limiter week 10: the decision service against envoyproxy/ratelimit with
+# Redis, each loaded directly with Envoy's ShouldRateLimit calls as a
+# proxy's global rate limit filter makes them:
+#
+#   edgefront-bench run --scenario crates/edgefront-bench/scenarios/rls.toml \
+#     --targets edgefront-rls,ratelimit-redis --target-cpus 2
+#
+# 64 calls are on the wire for the whole run (closed loop): each stream
+# sends its next call when the last is answered, over 4 HTTP/2
+# connections, so throughput is the decisions per second each service
+# answers at 64 concurrent streams and the latency is each call's own.
+# Every call names one client, remote_address=k<rank>, of 100,000 under a
+# Zipf 1.0 law, so the services keep a counter per client; the limit
+# (ratelimit.yaml in bench/targets/edgefront-rls and ratelimit-redis, the
+# same file for both) is out of reach, so every answer is OK and the cost
+# measured is the decision.
+name = "rls"
+description = "ShouldRateLimit calls straight to the rate limit service at 64 concurrent streams over 4 HTTP/2 connections, one descriptor per call for 100,000 clients under a Zipf 1.0 law."
+protocol = "http2"
+requests = "rls"
+connections = 4
+timeout = "5s"
+seed = 1
+
+[rls]
+domain = "bench"
+key = "remote_address"
+
+[warmup]
+duration = "5s"
+
+[load]
+streams = 64
+duration = "30s"
+
+[keys]
+count = 100000
+zipf = 1.0

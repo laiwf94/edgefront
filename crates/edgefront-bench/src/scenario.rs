@@ -59,6 +59,33 @@
 //! object's size and `grpc-status: 0` in the trailers. A call that ends
 //! with any other status counts as a gRPC error.
 //!
+//! **Decision service calls.** With `requests = "rls"` (HTTP/2 only) each
+//! request is a call to a rate limit service instead
+//! ([`crate::rls`]): `ShouldRateLimit` in the `[rls]` table's `domain`
+//! with one descriptor, `<key>=k<rank>`, the rank drawn by the Zipf law
+//! over `keys.count` clients. Such a scenario asks for no objects, so it
+//! has no `[[objects]]`, no `keys.hit_ratio` and no `origin_delay`:
+//!
+//! ```toml
+//! requests = "rls"
+//! protocol = "http2"
+//! [rls]
+//! domain = "bench"
+//! key = "remote_address"
+//! [keys]
+//! count = 100000
+//! zipf = 1.0
+//! ```
+//!
+//! **Closed-loop streams.** `[load] streams = 64` with a `duration` (and a
+//! warm-up with a `duration` only) keeps that many calls on the wire for
+//! the whole phase instead of sending on a schedule: each stream sends its
+//! next call as soon as the last is answered, over the scenario's
+//! connections ([`crate::load`]'s closed-loop mode). That measures the
+//! most a target answers at that concurrency, and the latency is then
+//! each call's own. Only decision service scenarios run this way: a cache
+//! scenario's hit ratio depends on a request count known in advance.
+//!
 //! **Streams.** `origin_delay = "200ms"` has the origin hold every object
 //! request that long before answering, so the streams a run keeps open at
 //! once are about its rate times the delay (Little's law): 5,000 a second
@@ -93,6 +120,8 @@ pub enum RequestKind {
     Get,
     /// A unary gRPC call for the object, over HTTP/2.
     Grpc,
+    /// A `ShouldRateLimit` call to a rate limit service, over HTTP/2.
+    Rls,
 }
 
 impl RequestKind {
@@ -101,6 +130,7 @@ impl RequestKind {
         match self {
             RequestKind::Get => "get",
             RequestKind::Grpc => "grpc",
+            RequestKind::Rls => "rls",
         }
     }
 }
@@ -143,9 +173,15 @@ fn invalid(field: &'static str, reason: impl Into<String>) -> ScenarioError {
     }
 }
 
+/// The most closed-loop streams a scenario may keep open.
+pub const MAX_STREAMS: usize = 100_000;
+
 /// The arrival rate after warm-up.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Load {
+    /// `streams` calls on the wire for `duration`, each stream sending its
+    /// next as soon as the last is answered.
+    Closed { streams: usize, duration: Duration },
     /// One rate held for a duration.
     Constant { rate: f64, duration: Duration },
     /// `steps` phases of `step_duration`, from `start` requests per second,
@@ -168,6 +204,15 @@ pub struct Keys {
     pub zipf: f64,
     /// The fraction of measured requests that should hit.
     pub hit_ratio: f64,
+}
+
+/// What a decision service call asks about.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RlsCall {
+    /// The rate limit domain.
+    pub domain: String,
+    /// The descriptor entry's key; its value names the client.
+    pub key: String,
 }
 
 /// One class of the size mix.
@@ -194,7 +239,8 @@ pub struct Scenario {
     pub timeout: Duration,
     /// Seeds every draw; another seed asks for other objects.
     pub seed: u64,
-    /// The warm-up rate and duration, if any.
+    /// The warm-up rate and duration, if any. A closed-loop load's
+    /// warm-up runs its streams for the duration, with rate 0.
     pub warmup: Option<(f64, Duration)>,
     /// The measured load.
     pub load: Load,
@@ -208,6 +254,8 @@ pub struct Scenario {
     pub kind: RequestKind,
     /// How long the origin holds each object request before answering.
     pub origin_delay: Duration,
+    /// What a decision service scenario's calls ask about.
+    pub rls: Option<RlsCall>,
     /// The probability a measured request asks for a once-only object.
     once_only: f64,
     /// The expected hit ratio of the measured requests.
@@ -227,10 +275,19 @@ struct RawScenario {
     warmup: Option<RawWarmup>,
     load: RawLoad,
     keys: RawKeys,
+    #[serde(default)]
     objects: Vec<RawObject>,
     tls: Option<RawTls>,
     requests: Option<String>,
     origin_delay: Option<String>,
+    rls: Option<RawRls>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRls {
+    domain: String,
+    key: String,
 }
 
 #[derive(Deserialize)]
@@ -242,13 +299,14 @@ struct RawTls {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawWarmup {
-    rate: f64,
+    rate: Option<f64>,
     duration: String,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawLoad {
+    streams: Option<i64>,
     rate: Option<f64>,
     duration: Option<String>,
     start: Option<f64>,
@@ -263,7 +321,7 @@ struct RawKeys {
     count: i64,
     #[serde(default)]
     zipf: f64,
-    hit_ratio: f64,
+    hit_ratio: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -433,14 +491,25 @@ impl Scenario {
             None => 1,
             Some(s) => s as u64,
         };
+        let load = Scenario::load_from_raw(raw.load)?;
+        let closed = matches!(load, Load::Closed { .. });
         let warmup = match raw.warmup {
             None => None,
-            Some(w) => Some((
-                positive_rate("warmup.rate", w.rate)?,
-                positive_duration("warmup.duration", &w.duration)?,
-            )),
+            Some(w) => {
+                let duration = positive_duration("warmup.duration", &w.duration)?;
+                match (w.rate, closed) {
+                    (Some(rate), false) => Some((positive_rate("warmup.rate", rate)?, duration)),
+                    (None, true) => Some((0.0, duration)),
+                    (None, false) => return Err(invalid("warmup.rate", "is missing")),
+                    (Some(_), true) => {
+                        return Err(invalid(
+                            "warmup.rate",
+                            "a closed-loop load's warm-up runs its streams; give a duration only",
+                        ));
+                    }
+                }
+            }
         };
-        let load = Scenario::load_from_raw(raw.load)?;
 
         let count = raw.keys.count;
         if !(1..=MAX_KEYS as i64).contains(&count) {
@@ -453,7 +522,29 @@ impl Scenario {
         if !(0.0..=10.0).contains(&zipf) {
             return Err(invalid("keys.zipf", format!("{zipf} is not 0 to 10")));
         }
-        let hit_ratio = raw.keys.hit_ratio;
+        let kind = match raw.requests.as_deref() {
+            None | Some("get") => RequestKind::Get,
+            Some("grpc") => RequestKind::Grpc,
+            Some("rls") => RequestKind::Rls,
+            Some(other) => {
+                return Err(invalid(
+                    "requests",
+                    format!("{other:?} is not \"get\", \"grpc\" or \"rls\""),
+                ));
+            }
+        };
+        let objects_wanted = kind != RequestKind::Rls;
+        let hit_ratio = match (raw.keys.hit_ratio, objects_wanted) {
+            (Some(h), true) => h,
+            (None, true) => return Err(invalid("keys.hit_ratio", "is missing")),
+            (None, false) => 0.0,
+            (Some(_), false) => {
+                return Err(invalid(
+                    "keys.hit_ratio",
+                    "decision service calls ask for no objects, so there is no hit ratio",
+                ));
+            }
+        };
         if !(0.0..=1.0).contains(&hit_ratio) {
             return Err(invalid(
                 "keys.hit_ratio",
@@ -466,8 +557,14 @@ impl Scenario {
             hit_ratio,
         };
 
-        if raw.objects.is_empty() {
+        if objects_wanted && raw.objects.is_empty() {
             return Err(invalid("objects", "needs at least one size class"));
+        }
+        if !objects_wanted && !raw.objects.is_empty() {
+            return Err(invalid(
+                "objects",
+                "decision service calls ask for no objects",
+            ));
         }
         let mut objects = Vec::with_capacity(raw.objects.len());
         for object in raw.objects {
@@ -509,18 +606,45 @@ impl Scenario {
                 Some(t.server_name)
             }
         };
-        let kind = match raw.requests.as_deref() {
-            None | Some("get") => RequestKind::Get,
-            Some("grpc") => RequestKind::Grpc,
-            Some(other) => {
+        if kind != RequestKind::Get && protocol != Protocol::Http2 {
+            return Err(invalid("requests", "gRPC needs protocol = \"http2\""));
+        }
+        if closed && kind != RequestKind::Rls {
+            return Err(invalid(
+                "load.streams",
+                "a closed-loop load is for requests = \"rls\": a hit ratio needs the request count in advance",
+            ));
+        }
+        let rls = match (raw.rls, kind == RequestKind::Rls) {
+            (Some(r), true) => {
+                if r.domain.is_empty() || r.key.is_empty() {
+                    return Err(invalid("rls", "domain and key must not be empty"));
+                }
+                if tls.is_some() {
+                    return Err(invalid(
+                        "tls",
+                        "decision service calls go over cleartext HTTP/2",
+                    ));
+                }
+                Some(RlsCall {
+                    domain: r.domain,
+                    key: r.key,
+                })
+            }
+            (None, true) => {
                 return Err(invalid(
-                    "requests",
-                    format!("{other:?} is not \"get\" or \"grpc\""),
+                    "rls",
+                    "requests = \"rls\" needs [rls] domain and key",
                 ));
             }
+            (Some(_), false) => return Err(invalid("rls", "is only for requests = \"rls\"")),
+            (None, false) => None,
         };
-        if kind == RequestKind::Grpc && protocol != Protocol::Http2 {
-            return Err(invalid("requests", "gRPC needs protocol = \"http2\""));
+        if rls.is_some() && raw.origin_delay.is_some() {
+            return Err(invalid(
+                "origin_delay",
+                "decision service calls never reach the origin",
+            ));
         }
         let origin_delay = match raw.origin_delay {
             None => Duration::ZERO,
@@ -539,6 +663,7 @@ impl Scenario {
             tls,
             kind,
             origin_delay,
+            rls,
             name: raw.name,
             description: raw.description,
             protocol,
@@ -552,11 +677,42 @@ impl Scenario {
             once_only: 0.0,
             expected_hit_ratio: 0.0,
         };
-        scenario.solve_hit_ratio()?;
+        if scenario.rls.is_none() {
+            scenario.solve_hit_ratio()?;
+        }
         Ok(scenario)
     }
 
     fn load_from_raw(raw: RawLoad) -> Result<Load, ScenarioError> {
+        if let Some(streams) = raw.streams {
+            if raw.rate.is_some()
+                || raw.start.is_some()
+                || raw.step.is_some()
+                || raw.steps.is_some()
+                || raw.step_duration.is_some()
+            {
+                return Err(invalid(
+                    "load",
+                    "has both streams and a rate; a closed-loop load needs streams and duration only",
+                ));
+            }
+            if !(1..=MAX_STREAMS as i64).contains(&streams) {
+                return Err(invalid(
+                    "load.streams",
+                    format!("{streams} is not 1 to {MAX_STREAMS}"),
+                ));
+            }
+            let Some(duration) = raw.duration else {
+                return Err(invalid(
+                    "load",
+                    "a closed-loop load needs streams and duration",
+                ));
+            };
+            return Ok(Load::Closed {
+                streams: streams as usize,
+                duration: positive_duration("load.duration", &duration)?,
+            });
+        }
         let constant = raw.rate.is_some() || raw.duration.is_some();
         let stepped = raw.start.is_some()
             || raw.step.is_some()
@@ -612,6 +768,7 @@ impl Scenario {
     /// The arrival schedule: warm-up first, if any, then the load.
     pub fn schedule(&self) -> Schedule {
         let schedule = match self.load {
+            Load::Closed { duration, .. } => Schedule::new(vec![Phase::new("load", 0.0, duration)]),
             Load::Constant { rate, duration } => {
                 Schedule::new(vec![Phase::new("load", rate, duration)])
             }
@@ -628,7 +785,17 @@ impl Scenario {
         }
     }
 
-    /// How many warm-up requests the run sends.
+    /// The closed-loop streams a run keeps on the wire, or `None` for a
+    /// scheduled load.
+    pub fn streams(&self) -> Option<usize> {
+        match self.load {
+            Load::Closed { streams, .. } => Some(streams),
+            _ => None,
+        }
+    }
+
+    /// How many warm-up requests the run sends; 0 for a closed-loop load,
+    /// which sends as many as its streams are answered.
     pub fn warmup_requests(&self) -> u64 {
         self.schedule()
             .phases()
@@ -638,7 +805,7 @@ impl Scenario {
             .sum()
     }
 
-    /// How many measured requests the run sends.
+    /// How many measured requests the run sends; 0 for a closed-loop load.
     pub fn measured_requests(&self) -> u64 {
         self.schedule()
             .phases()
@@ -665,6 +832,9 @@ impl Scenario {
     /// them all.
     pub fn working_set(&self) -> u64 {
         let total: u64 = self.objects.iter().map(|o| o.weight).sum();
+        if total == 0 {
+            return 0;
+        }
         // For many objects, the expected size times the count is exact to
         // well under a percent and costs nothing.
         if self.keys.count > 100_000 {
@@ -782,6 +952,9 @@ fn uniform(seed: u64, stream: u64, n: u64) -> f64 {
 }
 
 fn pick_size(objects: &[ObjectClass], u: f64) -> u64 {
+    if objects.is_empty() {
+        return 0;
+    }
     let total: u64 = objects.iter().map(|o| o.weight).sum();
     let mut target = (u * total as f64) as u64;
     for object in objects {
@@ -803,6 +976,7 @@ pub struct ScenarioRequests {
     warmup: u64,
     once_only: f64,
     kind: RequestKind,
+    rls: Option<RlsCall>,
 }
 
 /// What one request asks for.
@@ -849,6 +1023,7 @@ impl ScenarioRequests {
             warmup: scenario.warmup_requests(),
             once_only: scenario.once_only,
             kind: scenario.kind,
+            rls: scenario.rls.clone(),
         }
     }
 
@@ -871,15 +1046,24 @@ impl ScenarioRequests {
 
 impl RequestSource for ScenarioRequests {
     fn request(&self, seq: u64) -> Request<Full<Bytes>> {
-        let path = self.object(seq).path();
         match self.kind {
             RequestKind::Get => {
+                let path = self.object(seq).path();
                 let mut request = Request::new(Full::new(Bytes::new()));
                 // The path is ASCII digits and letters, so it always parses.
                 *request.uri_mut() = path.parse().expect("a valid path");
                 request
             }
-            RequestKind::Grpc => origin::grpc_request(&path),
+            RequestKind::Grpc => origin::grpc_request(&self.object(seq).path()),
+            RequestKind::Rls => {
+                let call = self.rls.as_ref().expect("an rls scenario has [rls]");
+                let rank = match self.object(seq) {
+                    Object::Popular { rank, .. } => rank,
+                    // An rls scenario has no once-only objects.
+                    Object::OnceOnly { seq, .. } => seq,
+                };
+                crate::rls::request(&call.domain, &call.key, &format!("k{rank}"))
+            }
         }
     }
 }
@@ -1151,6 +1335,157 @@ mod tests {
         for (from, to, expected) in cases {
             assert_eq!(field(&with(BASIC, from, to)), *expected, "{to}");
         }
+    }
+
+    const RLS: &str = r#"
+        name = "decisions"
+        protocol = "http2"
+        requests = "rls"
+        connections = 4
+        [rls]
+        domain = "bench"
+        key = "remote_address"
+        [warmup]
+        duration = "1s"
+        [load]
+        streams = 64
+        duration = "10s"
+        [keys]
+        count = 1000
+        zipf = 1.0
+    "#;
+
+    #[test]
+    fn reads_a_closed_loop_decision_scenario() {
+        let s = Scenario::from_toml(RLS).unwrap();
+        assert_eq!(s.kind, RequestKind::Rls);
+        assert_eq!(s.streams(), Some(64));
+        assert_eq!(
+            s.load,
+            Load::Closed {
+                streams: 64,
+                duration: Duration::from_secs(10)
+            }
+        );
+        assert_eq!(s.warmup, Some((0.0, Duration::from_secs(1))));
+        assert_eq!(
+            s.rls,
+            Some(RlsCall {
+                domain: "bench".into(),
+                key: "remote_address".into()
+            })
+        );
+        assert!(s.objects.is_empty());
+        assert_eq!((s.working_set(), s.once_only()), (0, 0.0));
+        // The phases run for their durations; the streams set the pace.
+        let phases = s.schedule();
+        let phases = phases.phases();
+        assert_eq!(phases.len(), 2);
+        assert!(phases[0].warmup && phases.iter().all(|p| p.rate == 0.0));
+        assert_eq!((s.warmup_requests(), s.measured_requests()), (0, 0));
+        // A scheduled decision scenario is fine too.
+        let scheduled = with(
+            &with(RLS, "streams = 64", "rate = 5000"),
+            "duration = \"1s\"",
+            "rate = 100\n        duration = \"1s\"",
+        );
+        let s = Scenario::from_toml(&scheduled).unwrap();
+        assert_eq!(s.streams(), None);
+        assert_eq!(s.measured_requests(), 50_000);
+    }
+
+    #[test]
+    fn decision_calls_name_one_client_each_by_rank() {
+        let s = Scenario::from_toml(RLS).unwrap();
+        let requests = s.requests();
+        let mut seen = std::collections::HashSet::new();
+        for seq in 0..2000 {
+            let request = requests.request(seq);
+            assert_eq!(request.uri().path(), crate::rls::SHOULD_RATE_LIMIT);
+            let body = futures_body(request.into_body());
+            let message = <edgefront_limiter::service::proto::envoy::service::ratelimit::v3::RateLimitRequest as prost::Message>::decode(&body[5..]).unwrap();
+            assert_eq!(message.domain, "bench");
+            let entry = &message.descriptors[0].entries[0];
+            assert_eq!(entry.key, "remote_address");
+            let Object::Popular { rank, .. } = requests.object(seq) else {
+                panic!("a decision scenario has no once-only objects");
+            };
+            assert_eq!(entry.value, format!("k{rank}"));
+            seen.insert(rank);
+        }
+        // Zipf 1.0 over 1,000: the head again and again, and a long tail.
+        assert!((300..1000).contains(&seen.len()), "{}", seen.len());
+        assert!(seen.contains(&1));
+    }
+
+    #[test]
+    fn rejects_decision_scenarios_that_do_not_fit() {
+        let cases: &[(&str, &str, &str)] = &[
+            ("protocol = \"http2\"", "protocol = \"http1\"", "requests"),
+            ("requests = \"rls\"", "requests = \"rsl\"", "requests"),
+            ("domain = \"bench\"", "domain = \"\"", "rls"),
+            ("key = \"remote_address\"", "key = \"\"", "rls"),
+            (
+                "[rls]\n        domain = \"bench\"\n        key = \"remote_address\"",
+                "",
+                "rls",
+            ),
+            (
+                "zipf = 1.0",
+                "zipf = 1.0\n        hit_ratio = 0.5",
+                "keys.hit_ratio",
+            ),
+            (
+                "zipf = 1.0",
+                "zipf = 1.0\n        [[objects]]\n        size = 1",
+                "objects",
+            ),
+            (
+                "connections = 4",
+                "connections = 4\n        origin_delay = \"1ms\"",
+                "origin_delay",
+            ),
+            (
+                "connections = 4",
+                "connections = 4\n        [tls]\n        server_name = \"a.example\"",
+                "tls",
+            ),
+            ("streams = 64", "streams = 0", "load.streams"),
+            ("streams = 64", "streams = 1000000", "load.streams"),
+            ("streams = 64", "streams = 64\n        rate = 10", "load"),
+            (
+                "streams = 64\n        duration = \"10s\"",
+                "streams = 64",
+                "load",
+            ),
+            (
+                "duration = \"1s\"",
+                "duration = \"1s\"\n        rate = 10",
+                "warmup.rate",
+            ),
+            (
+                "duration = \"1s\"",
+                "duration = \"never\"",
+                "warmup.duration",
+            ),
+        ];
+        for (from, to, expected) in cases {
+            let text = with(RLS, from, to);
+            assert_eq!(field(&text), *expected, "{from} -> {to}");
+        }
+        // Closed-loop streams are for decision calls only, and a GET
+        // scenario still needs its hit ratio and objects.
+        let get = with(
+            &with(BASIC, "rate = 2000", "streams = 8"),
+            "rate = 1000\n",
+            "",
+        );
+        assert_eq!(field(&get), "load.streams");
+        assert_eq!(field(&with(BASIC, "hit_ratio = 0.8", "")), "keys.hit_ratio");
+        assert_eq!(field(&with(BASIC, "rate = 1000\n", "")), "warmup.rate");
+        let rls_elsewhere =
+            format!("{BASIC}\n        [rls]\n        domain = \"a\"\n        key = \"b\"\n");
+        assert_eq!(field(&rls_elsewhere), "rls");
     }
 
     #[test]

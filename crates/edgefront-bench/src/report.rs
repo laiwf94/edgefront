@@ -99,9 +99,15 @@ pub struct ScenarioInfo {
     /// The SNI the load went over TLS with; absent for cleartext.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_server_name: Option<String>,
-    /// `grpc` when every request was a unary gRPC call; absent for `GET`s.
+    /// `grpc` when every request was a unary gRPC call, `rls` when each
+    /// was a `ShouldRateLimit` call to a rate limit service; absent for
+    /// `GET`s.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requests: Option<String>,
+    /// The closed-loop streams kept on the wire; absent for a scheduled
+    /// load, whose `rate` is then the mean scheduled rate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub streams: Option<u64>,
     /// How long the origin held each object request; absent for none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_delay_ms: Option<f64>,
@@ -136,6 +142,7 @@ impl ScenarioInfo {
             requests: (scenario.kind != RequestKind::Get).then(|| scenario.kind.name().to_owned()),
             origin_delay_ms: (!scenario.origin_delay.is_zero())
                 .then_some(scenario.origin_delay.as_secs_f64() * 1e3),
+            streams: scenario.streams().map(|n| n as u64),
         }
     }
 }
@@ -598,22 +605,37 @@ pub fn render_with(title: &str, intro: &str, results: &[BenchResult], sections: 
                 .collect();
             let info = &rows[0].scenario;
             let _ = writeln!(out, "### {scenario}\n");
-            let _ = writeln!(
+            let version = if info.protocol == "http2" {
+                "HTTP/2"
+            } else {
+                "HTTP/1.1"
+            };
+            let load = match info.streams {
+                Some(streams) => format!(
+                    "{} concurrent streams (closed loop)",
+                    grouped(streams as f64)
+                ),
+                None => format!("{} req/s", grouped(info.rate)),
+            };
+            let decisions = info.requests.as_deref() == Some("rls");
+            let _ = write!(
                 out,
-                "{}\n\nLoad: {} req/s over {} {} connections, {:.0} s measured after {:.0} s of warm-up. Hit ratio target {:.0}%, working set {}.\n",
-                info.description,
-                grouped(info.rate),
-                info.connections,
-                if info.protocol == "http2" {
-                    "HTTP/2"
-                } else {
-                    "HTTP/1.1"
-                },
-                info.measured_secs,
-                info.warmup_secs,
-                info.hit_ratio_target * 100.0,
-                mib(info.working_set_bytes)
+                "{}\n\nLoad: {load} over {} {version} connections, {:.0} s measured after {:.0} s of warm-up.",
+                info.description, info.connections, info.measured_secs, info.warmup_secs,
             );
+            if decisions {
+                let _ = writeln!(
+                    out,
+                    " Every request is a ShouldRateLimit call, so throughput is decisions per second.\n"
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    " Hit ratio target {:.0}%, working set {}.\n",
+                    info.hit_ratio_target * 100.0,
+                    mib(info.working_set_bytes)
+                );
+            }
             let extras: Vec<&String> = {
                 let mut keys: Vec<&String> = Vec::new();
                 for row in &rows {
@@ -640,14 +662,19 @@ pub fn render_with(title: &str, intro: &str, results: &[BenchResult], sections: 
                 let errors = m.errors.connect + m.errors.timeout + m.errors.other + m.errors.grpc;
                 let _ = write!(
                     out,
-                    "| {} | {} | {} req/s | {} | {} | {} | {:.1}% | {} | {} | {} | {:.1} s ({:.2} cores) | {} |",
+                    "| {} | {} | {} req/s | {} | {} | {} | {} | {} | {} | {} | {:.1} s ({:.2} cores) | {} |",
                     row.target.name,
                     row.target.version,
                     grouped(m.throughput_rps),
                     ms(m.latency.p50_ms),
                     ms(m.latency.p99_ms),
                     ms(m.latency.p999_ms),
-                    m.hit_ratio * 100.0,
+                    // A decision service is asked for no objects.
+                    if decisions {
+                        "n/a".to_owned()
+                    } else {
+                        format!("{:.1}%", m.hit_ratio * 100.0)
+                    },
                     grouped(errors as f64),
                     mib(row.resources.peak_rss_bytes),
                     mib(row.resources.peak_memory_bytes),
@@ -680,6 +707,11 @@ pub fn render_with(title: &str, intro: &str, results: &[BenchResult], sections: 
         }
     }
     out.push_str(sections);
+    if results.iter().any(|r| r.scenario.streams.is_some()) {
+        out.push_str(
+            "A closed-loop scenario has no schedule: each of its streams sends its next request when the last is answered, so its latency is from that send and its throughput is the most the target answered at that concurrency.\n\n",
+        );
+    }
     out.push_str(
         "Latency is response time from each request's scheduled send time, so queueing behind a stall counts (no coordinated omission). Hit ratio is the share of measured requests the origin never saw. Peak RSS is the highest resident set (anon plus mapped file pages) summed over the target's containers, sampled every 100 ms; peak memory is the cgroup's `memory.peak`, page cache and tmpfs included. CPU is the target's CPU time over the measured phase. Image is the uncompressed size of the target's images.\n",
     );
@@ -810,6 +842,7 @@ pub(crate) mod tests {
                 tls_server_name: None,
                 requests: None,
                 origin_delay_ms: None,
+                streams: None,
             },
             target: TargetInfo {
                 name: target.into(),

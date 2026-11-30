@@ -31,6 +31,18 @@
 //! is not HTTP 200 with `grpc-status: 0` (in the trailers, or the headers
 //! of a Trailers-Only answer) is a gRPC error.
 //!
+//! **Closed-loop streams.** With [`LoadConfig::streams`] the schedule's
+//! rates are ignored and each phase instead keeps that many requests on
+//! the wire for its duration: every stream sends its next request as soon
+//! as the last one is answered (or fails), over HTTP/2 connections it
+//! shares with the other streams (stream `i` on connection
+//! `i % connections`). That is the most the target answers at that
+//! concurrency, which a fixed schedule can only bracket. Coordinated
+//! omission does not arise in the sense above: there is no schedule to
+//! fall behind, so a request's response time is from the moment its
+//! stream sent it, and [`PhaseReport::scheduled`] counts the requests
+//! each phase sent. A request belongs to the phase it was sent in.
+//!
 //! Each phase also reports the most requests that were on the wire at once
 //! while it ran ([`PhaseReport::peak_in_flight`]): over HTTP/2, the most
 //! concurrent streams.
@@ -221,6 +233,9 @@ pub struct LoadConfig {
     pub tls: Option<TlsClient>,
     /// Hold every answer to gRPC's rules: HTTP 200 and `grpc-status: 0`.
     pub grpc: bool,
+    /// Keep this many requests on the wire in every phase instead of
+    /// sending on the schedule (HTTP/2 only); see the module docs.
+    pub streams: Option<usize>,
 }
 
 impl LoadConfig {
@@ -236,6 +251,7 @@ impl LoadConfig {
             schedule,
             tls: None,
             grpc: false,
+            streams: None,
         }
     }
 }
@@ -256,6 +272,10 @@ pub enum LoadError {
     ZeroTimeout,
     /// `authority` is not a valid authority.
     InvalidAuthority(String),
+    /// `streams` is zero.
+    NoStreams,
+    /// Closed-loop streams over HTTP/1.1.
+    StreamsNeedHttp2,
 }
 
 impl fmt::Display for LoadError {
@@ -269,6 +289,10 @@ impl fmt::Display for LoadError {
             LoadError::ZeroTimeout => write!(f, "the timeout must be above zero"),
             LoadError::InvalidAuthority(authority) => {
                 write!(f, "{authority:?} is not a valid authority")
+            }
+            LoadError::NoStreams => write!(f, "a closed-loop load needs at least one stream"),
+            LoadError::StreamsNeedHttp2 => {
+                write!(f, "closed-loop streams need HTTP/2")
             }
         }
     }
@@ -437,6 +461,9 @@ pub async fn run(
     source: Arc<dyn RequestSource>,
 ) -> Result<RunReport, LoadError> {
     let target = Target::new(&config, source)?;
+    if let Some(streams) = config.streams {
+        return Ok(closed(target, config, streams).await);
+    }
     let in_flight = Arc::new(InFlight::new(config.schedule.phases.len()));
     let (job_tx, job_rx) = mpsc::unbounded_channel();
     let (out_tx, mut out_rx) = mpsc::unbounded_channel();
@@ -472,6 +499,123 @@ pub async fn run(
         phases,
         elapsed: start.elapsed(),
     })
+}
+
+/// Runs `config`'s phases with `streams` requests on the wire in each, over
+/// `config.connections` shared HTTP/2 connections.
+async fn closed(target: Arc<Target>, config: LoadConfig, streams: usize) -> RunReport {
+    let phases = config.schedule.phases;
+    let in_flight = Arc::new(InFlight::new(phases.len()));
+    let slots: Arc<Vec<Mutex<Option<Conn>>>> =
+        Arc::new((0..config.connections).map(|_| Mutex::new(None)).collect());
+    let seq = Arc::new(AtomicU64::new(0));
+    let start = Instant::now();
+    let mut ends = Vec::with_capacity(phases.len());
+    let mut end = start;
+    for phase in &phases {
+        end += phase.duration;
+        ends.push(end);
+    }
+    let ends = Arc::new(ends);
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+    for stream in 0..streams {
+        tokio::spawn(closed_stream(
+            Arc::clone(&target),
+            Arc::clone(&slots),
+            stream % config.connections,
+            Arc::clone(&seq),
+            Arc::clone(&ends),
+            out_tx.clone(),
+            Arc::clone(&in_flight),
+        ));
+    }
+    drop(out_tx);
+    let mut reports: Vec<PhaseReport> = phases.iter().map(PhaseReport::new).collect();
+    for report in &mut reports {
+        report.scheduled = 0;
+    }
+    while let Some(outcome) = out_rx.recv().await {
+        let report = &mut reports[outcome.phase];
+        report.scheduled += 1;
+        report.record(outcome);
+    }
+    for (report, peak) in reports.iter_mut().zip(&in_flight.peaks) {
+        report.peak_in_flight = peak.load(Ordering::Relaxed);
+    }
+    RunReport {
+        protocol: config.protocol,
+        connections: config.connections,
+        phases: reports,
+        elapsed: start.elapsed(),
+    }
+}
+
+/// How long a stream waits after a failed connect before it tries again,
+/// so a target that is down is not asked thousands of times a second.
+const RECONNECT_PAUSE: Duration = Duration::from_millis(10);
+
+/// One closed-loop stream: sends a request, waits for its answer and
+/// sends the next, until the last phase ends.
+async fn closed_stream(
+    target: Arc<Target>,
+    slots: Arc<Vec<Mutex<Option<Conn>>>>,
+    slot: usize,
+    seq: Arc<AtomicU64>,
+    ends: Arc<Vec<Instant>>,
+    out: mpsc::UnboundedSender<Outcome>,
+    in_flight: Arc<InFlight>,
+) {
+    loop {
+        let due = Instant::now();
+        let Some(phase) = ends.iter().position(|&end| due < end) else {
+            return;
+        };
+        let request = target.request(seq.fetch_add(1, Ordering::Relaxed));
+        let deadline = due + target.timeout;
+        let sender = {
+            let mut conn = slots[slot].lock().await;
+            match ready(&target, &mut conn, deadline).await {
+                Ok(()) => match conn.as_ref() {
+                    Some(Conn::Http2(sender)) => Ok(sender.clone()),
+                    // Target::new refuses streams over HTTP/1.1.
+                    _ => Err(Failure::Other),
+                },
+                Err(failure) => Err(failure),
+            }
+        };
+        let result = match sender {
+            Err(failure) => Err(failure),
+            Ok(mut sender) => match timeout_at(deadline, sender.ready()).await {
+                Ok(Ok(())) => {
+                    let _guard = in_flight.start(phase);
+                    exchange(
+                        sender.send_request(request),
+                        Instant::now(),
+                        deadline,
+                        target.grpc,
+                    )
+                    .await
+                }
+                Ok(Err(_)) => Err(Failure::Other),
+                Err(_) => Err(Failure::Timeout),
+            },
+        };
+        let failed_connect = matches!(result, Err(Failure::Connect));
+        if out
+            .send(Outcome {
+                phase,
+                due,
+                done: Instant::now(),
+                result,
+            })
+            .is_err()
+        {
+            return;
+        }
+        if failed_connect {
+            tokio::time::sleep(RECONNECT_PAUSE).await;
+        }
+    }
 }
 
 /// Requests on the wire now, and the most there were at once while each
@@ -537,6 +681,13 @@ impl Target {
         }
         if config.timeout.is_zero() {
             return Err(LoadError::ZeroTimeout);
+        }
+        match config.streams {
+            Some(0) => return Err(LoadError::NoStreams),
+            Some(_) if config.protocol != Protocol::Http2 => {
+                return Err(LoadError::StreamsNeedHttp2);
+            }
+            _ => {}
         }
         let invalid = || LoadError::InvalidAuthority(config.authority.clone());
         let authority: Authority = config.authority.parse().map_err(|_| invalid())?;
@@ -1094,6 +1245,86 @@ mod tests {
         config.connections = 3;
         let report = run(config, get("/obj/10/k1")).await.unwrap();
         assert_eq!(report.measured().peak_in_flight, 3);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn closed_loop_streams_keep_that_many_on_the_wire() {
+        // 8 streams over 2 connections, each answer held 20 ms: a stream
+        // finishes at most one request every 20 ms.
+        let (addr, state) = server(Protocol::Http2, true).await;
+        let schedule = Schedule::constant(1.0, Duration::from_secs(1))
+            .with_warmup(1.0, Duration::from_millis(200));
+        let mut config = LoadConfig::new(addr, Protocol::Http2, schedule);
+        config.connections = 2;
+        config.streams = Some(8);
+        let report = run(config, get("/sleep/20")).await.unwrap();
+        assert_eq!(state.connections.load(Ordering::Relaxed), 2);
+        let mut sent = 0;
+        for phase in &report.phases {
+            // The rates are ignored: each phase counts what it sent.
+            assert_eq!(phase.scheduled, phase.completed + phase.errors.total());
+            assert_eq!(phase.errors.total(), 0, "{:?}", phase.errors);
+            assert!(phase.peak_in_flight <= 8, "{}", phase.peak_in_flight);
+            sent += phase.scheduled;
+        }
+        let measured = report.measured();
+        assert!(measured.peak_in_flight >= 2, "{}", measured.peak_in_flight);
+        // At most 8 streams × (1 s / 20 ms), plus each stream's last; at
+        // least a fifth of that on a loaded machine.
+        assert!(
+            (80..=408).contains(&measured.completed),
+            "{}",
+            measured.completed
+        );
+        assert_eq!(state.requests.load(Ordering::Relaxed), sent);
+        // Within the histogram's three significant digits of 20 ms.
+        assert!(measured.service_time.min() >= 19_900_000);
+    }
+
+    #[tokio::test]
+    async fn closed_loop_streams_pause_between_failed_connects() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let mut config = LoadConfig::new(
+            addr,
+            Protocol::Http2,
+            Schedule::constant(1.0, Duration::from_millis(200)),
+        );
+        config.streams = Some(2);
+        config.connections = 2;
+        let report = run(config, get("/")).await.unwrap();
+        let m = report.measured();
+        assert_eq!(m.completed, 0);
+        assert_eq!(m.errors.connect, m.scheduled);
+        // Each stream tries at most once every 10 ms.
+        assert!((2..=44).contains(&m.errors.connect), "{}", m.errors.connect);
+    }
+
+    #[tokio::test]
+    async fn closed_loop_streams_need_http2_and_a_stream() {
+        let schedule = Schedule::constant(1.0, Duration::from_millis(10));
+        let addr: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let mut config = LoadConfig::new(addr, Protocol::Http1, schedule.clone());
+        config.streams = Some(4);
+        assert_eq!(
+            run(config, get("/")).await.err(),
+            Some(LoadError::StreamsNeedHttp2)
+        );
+        let mut config = LoadConfig::new(addr, Protocol::Http2, schedule);
+        config.streams = Some(0);
+        assert_eq!(
+            run(config, get("/")).await.err(),
+            Some(LoadError::NoStreams)
+        );
+        assert_eq!(
+            LoadError::StreamsNeedHttp2.to_string(),
+            "closed-loop streams need HTTP/2"
+        );
+        assert_eq!(
+            LoadError::NoStreams.to_string(),
+            "a closed-loop load needs at least one stream"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

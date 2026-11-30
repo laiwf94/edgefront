@@ -147,6 +147,7 @@ async fn each_scenario_keeps_1000_streams_open_against_the_origin() {
         let per = match s.kind {
             RequestKind::Get => 4096,
             RequestKind::Grpc => 1024 + 5,
+            RequestKind::Rls => unreachable!("h2_grpc.toml has no decision calls"),
         };
         assert_eq!(m.body_bytes, 10_000 * per, "{}", s.name);
     }

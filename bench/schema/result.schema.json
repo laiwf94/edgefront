@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/laiwf94/edgefront/bench/schema/result.schema.json",
   "title": "edgefront-bench result",
-  "description": "One benchmark scenario run against one target, as written by edgefront-bench run. Latencies are milliseconds of response time from each request's scheduled send time.",
+  "description": "One benchmark scenario run against one target, as written by edgefront-bench run. Latencies are milliseconds of response time from each request's scheduled send time (from its send, for a closed-loop scenario).",
   "$defs": {
     "latency": {
       "type": "object",
@@ -168,8 +168,13 @@
           "minLength": 1
         },
         "requests": {
-          "description": "grpc when every request was a unary gRPC call; absent for GETs.",
-          "enum": ["grpc"]
+          "description": "grpc when every request was a unary gRPC call, rls when each was a ShouldRateLimit call to a rate limit service; absent for GETs.",
+          "enum": ["grpc", "rls"]
+        },
+        "streams": {
+          "description": "The closed-loop streams kept on the wire, each sending its next request when the last is answered; absent for a scheduled load. Latency is then from each request's send, and measured.scheduled counts the requests sent.",
+          "type": "integer",
+          "minimum": 1
         },
         "origin_delay_ms": {
           "description": "How long the origin held each object request; absent for none.",
@@ -205,7 +210,8 @@
         "kind": {
           "enum": [
             "cache",
-            "proxy"
+            "proxy",
+            "service"
           ]
         },
         "images": {

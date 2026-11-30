@@ -7,7 +7,7 @@
 //! ```toml
 //! product = "Varnish Cache"
 //! version = "9.0.4"
-//! kind = "cache"                  # or "proxy": it does not cache
+//! kind = "cache"                  # "proxy": it does not cache; "service": a rate limit service
 //! track = "cache"                 # cache, proxy or limiter; default cache
 //! image = "varnish:9.0.4@sha256:…" # pinned by digest
 //! port = 80
@@ -198,7 +198,8 @@ pub struct Target {
     pub product: String,
     /// Its version.
     pub version: String,
-    /// `cache` or `proxy`.
+    /// `cache`, `proxy` or `service` (a rate limit service, loaded with
+    /// decision calls instead of object requests).
     pub kind: String,
     /// `cache`, `proxy` or `limiter`.
     pub track: String,
@@ -227,8 +228,11 @@ impl Target {
         let file: TargetFile =
             toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
         let bad = |why: String| format!("{}: {why}", path.display());
-        if !matches!(file.kind.as_str(), "cache" | "proxy") {
-            return Err(bad(format!("kind {:?} must be cache or proxy", file.kind)));
+        if !matches!(file.kind.as_str(), "cache" | "proxy" | "service") {
+            return Err(bad(format!(
+                "kind {:?} must be cache, proxy or service",
+                file.kind
+            )));
         }
         if !matches!(file.track.as_str(), "cache" | "proxy" | "limiter") {
             return Err(bad(format!(
@@ -1091,9 +1095,22 @@ pub async fn load_and_measure(
         .as_deref()
         .map(|name| TlsClient::new(name, crate::load::Protocol::Http1))
         .transpose()?;
-    client::wait_ready_over(target, READY_PATH, options.ready_within, probe.as_ref())
-        .await
-        .map_err(|e| format!("the target at {}: {e}", options.target))?;
+    match &scenario.rls {
+        // A rate limit service is ready once it decides: one call answered
+        // OK, decoded.
+        Some(call) => {
+            crate::rls::probe(
+                target,
+                || crate::rls::request(&call.domain, &call.key, "k1"),
+                options.ready_within,
+            )
+            .await
+        }
+        None => {
+            client::wait_ready_over(target, READY_PATH, options.ready_within, probe.as_ref()).await
+        }
+    }
+    .map_err(|e| format!("the target at {}: {e}", options.target))?;
     let mut cgroups = Vec::new();
     for id in &options.cgroups {
         cgroups.push(Cgroup::find(&options.cgroup_root, id)?);
@@ -1129,7 +1146,8 @@ pub async fn load_and_measure(
     config.connections = scenario.connections;
     config.timeout = scenario.timeout;
     config.tls = tls;
-    config.grpc = scenario.kind == crate::scenario::RequestKind::Grpc;
+    config.grpc = scenario.kind != crate::scenario::RequestKind::Get;
+    config.streams = scenario.streams();
     let report = load::run(config, scenario.requests())
         .await
         .map_err(|e| e.to_string())?;

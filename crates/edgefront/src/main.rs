@@ -7,13 +7,16 @@
 //! the `proxy` module, and `edgefront check` lints a limiter config; see
 //! the `check` module. `edgefront limits` runs pacerd's TCP proxy with its
 //! limits (the `limits` module), and `edgefront ctl limits` talks to its
-//! admin socket (the `ctl` module).
+//! admin socket (the `ctl` module). `edgefront rls` serves Envoy's rate
+//! limit service API from an envoyproxy/ratelimit config (the `rls`
+//! module).
 
 mod check;
 mod cli;
 mod ctl;
 mod limits;
 mod proxy;
+mod rls;
 
 use std::process::ExitCode;
 

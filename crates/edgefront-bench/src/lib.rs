@@ -35,6 +35,9 @@
 //!   `edgefront limits` (`scenarios/l4_proxy.toml`).
 //! - [`memory`]: memory per tracked client of libpacer's and
 //!   edgefront-limiter's keyed tables.
+//! - [`rls`]: Envoy's `ShouldRateLimit` calls for decision service
+//!   scenarios (`scenarios/rls.toml`), and the probe that a rate limit
+//!   service decides before it is loaded.
 //! - [`cli`]: the `edgefront-bench` command line.
 
 pub mod cli;
@@ -50,6 +53,7 @@ pub mod memory;
 pub mod origin;
 pub mod overload;
 pub mod report;
+pub mod rls;
 pub mod scenario;
 pub mod schema;
 pub mod targets;

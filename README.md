@@ -323,6 +323,8 @@ Week 7 adds the pieces a real policy needs, all in edgefront-limiter:
 
 `crates/edgefront-limiter/tests/e2e_descriptors.rs` runs nested descriptors with replaces and shared wildcards, five limits decided together, the three costs through the proxy's filter phases and a burst held 200 ms apart.
 
+`edgefront rls` serves the decision service from an envoyproxy/ratelimit deployment's own files and environment variables (`RUNTIME_ROOT` and the rest, `GRPC_PORT`, default 8081), answering Envoy's `ShouldRateLimit` over gRPC with its counters in the process. `crates/edgefront-bench/scenarios/rls.toml` loads it and envoyproxy/ratelimit with Redis directly with those calls at 64 concurrent streams (`edgefront-bench run --scenario crates/edgefront-bench/scenarios/rls.toml --targets edgefront-rls,ratelimit-redis --target-cpus 2`; the bench workflow's `rls` job runs it on every push to main). On a 4-core Linux container, each service on two CPUs, edgefront answered 57,900 to 59,100 decisions a second at a 2.1 to 2.2 ms p99, against 13,600 to 13,700 at 12.5 to 12.7 ms for envoyproxy/ratelimit with Redis, with the load generator nearly saturating its own two CPUs ([docs/DESIGN.md](docs/DESIGN.md), "Serving it, and how fast it decides").
+
 ### Penalty box, bans and overload mode
 
 - **Penalty box** (`penalty`): an HTTP rule with `[http_limits.penalty]` (`windows`, `window`, `timeout`, `max_timeout`, `forget`) boxes a key refused in that many windows running. A boxed key is refused before its limit's table is looked at, in 16 to 23 ns at p50 and 23 to 56 ns at p99. A repeat offence doubles the timeout, and `ban_after` with `ban_for` bans a key boxed that many times.

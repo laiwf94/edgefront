@@ -64,6 +64,11 @@ pub fn run(args: &[String]) -> ExitCode {
         return crate::limits::run(rest);
     }
     if let [command, rest @ ..] = args
+        && command == "rls"
+    {
+        return crate::rls::run(rest);
+    }
+    if let [command, rest @ ..] = args
         && command == "ctl"
     {
         return crate::ctl::run(rest);
