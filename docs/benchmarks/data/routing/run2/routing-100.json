@@ -1,0 +1,21 @@
+{
+  "routes": 100,
+  "regex_share": 0.1,
+  "lookups": 1000000,
+  "timer_p50_ns": 29,
+  "timer_p99_ns": 54,
+  "p50_ns": 190,
+  "p99_ns": 454,
+  "p999_ns": 767,
+  "max_ns": 2752570,
+  "by_kind": {
+    "exact": { "lookups": 174816, "p50_ns": 143, "p99_ns": 264 },
+    "prefix": { "lookups": 364983, "p50_ns": 186, "p99_ns": 322 },
+    "regex": { "lookups": 90095, "p50_ns": 331, "p99_ns": 540 },
+    "method": { "lookups": 87149, "p50_ns": 192, "p99_ns": 344 },
+    "header": { "lookups": 92775, "p50_ns": 210, "p99_ns": 399 },
+    "query": { "lookups": 100342, "p50_ns": 308, "p99_ns": 544 },
+    "fallback": { "lookups": 42724, "p50_ns": 165, "p99_ns": 303 },
+    "miss": { "lookups": 47116, "p50_ns": 129, "p99_ns": 281 }
+  }
+}

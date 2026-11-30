@@ -40,6 +40,10 @@ name = "route"
 harness = false
 
 [[bench]]
+name = "routing"
+harness = false
+
+[[bench]]
 name = "balancer"
 harness = false
 
