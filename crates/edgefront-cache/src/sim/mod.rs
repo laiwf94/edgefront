@@ -9,6 +9,13 @@
 //! and `wtinylfu` are the store's own SIEVE ([`crate::store::evict::sieve`])
 //! and W-TinyLFU ([`crate::store::evict::tinylfu`]) over ids.
 //!
+//! A simulation can also put the disk tier's admission filter
+//! ([`crate::store::admission`]) in front of its policy: a miss is stored
+//! only on the id's second request within the window. The simulated cache
+//! then stands for the disk tier alone, and a first sighting is not stored
+//! anywhere, where the real store keeps it in memory and writes it on a
+//! memory hit; the byte hit ratio it loses is therefore an upper bound.
+//!
 //! [`trace`] reads traces as a stream, one record at a time: libCacheSim's
 //! binary oracleGeneral format and CSV with configurable columns, either one
 //! optionally gzip- or zstd-compressed. [`replay`] reads the trace once and
@@ -30,6 +37,7 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
+use crate::store::admission::{AdmissionKind, Doorkeeper};
 use crate::store::evict::sieve::{self, Sieve};
 use crate::store::evict::tinylfu::{self, TinyLfu};
 
@@ -171,6 +179,8 @@ fn ratio(part: u64, whole: u64) -> f64 {
 pub struct Simulation {
     pub capacity: u64,
     pub policy: Box<dyn Policy>,
+    /// The admission filter in front of the policy, if any.
+    pub(crate) admission: Option<Doorkeeper<IdHasher>>,
     pub stats: Stats,
 }
 
@@ -179,7 +189,31 @@ impl Simulation {
         Simulation {
             capacity,
             policy,
+            admission: None,
             stats: Stats::default(),
+        }
+    }
+
+    /// A simulation storing a miss only when `admission` admits it, with a
+    /// filter remembering `window` first sightings.
+    pub fn with_admission(
+        policy: Box<dyn Policy>,
+        capacity: u64,
+        admission: AdmissionKind,
+        window: u64,
+    ) -> Self {
+        let mut sim = Simulation::new(policy, capacity);
+        if admission == AdmissionKind::SecondHit {
+            sim.admission = Some(Doorkeeper::with_hasher(window, IdHasher::default()));
+        }
+        sim
+    }
+
+    /// The admission the simulation runs with.
+    pub fn admission_kind(&self) -> AdmissionKind {
+        match self.admission {
+            Some(_) => AdmissionKind::SecondHit,
+            None => AdmissionKind::All,
         }
     }
 
@@ -190,6 +224,10 @@ impl Simulation {
         if self.policy.get(req.id) {
             stats.hits += 1;
             stats.hit_bytes += req.size;
+        } else if let Some(filter) = &self.admission
+            && !filter.admit(&req.id)
+        {
+            // A first sighting: not stored.
         } else if self.policy.insert(req.id, req.size) {
             stats.writes += 1;
             stats.write_bytes += req.size;

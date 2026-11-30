@@ -534,10 +534,22 @@ pub struct DiskConfig {
     pub max_bytes: u64,
     #[serde(default = "default_disk_queue")]
     pub queue: usize,
+    /// Which stored objects are written to disk: `all` (the default), or
+    /// `second-hit`, an object on its second request within the window
+    /// (`crate::store::admission`).
+    #[serde(default)]
+    pub admission: crate::store::admission::AdmissionKind,
+    /// First sightings the `second-hit` filter remembers per window.
+    #[serde(default = "default_admission_window")]
+    pub admission_window: u64,
 }
 
 fn default_disk_queue() -> usize {
     1024
+}
+
+fn default_admission_window() -> u64 {
+    crate::store::admission::DEFAULT_WINDOW
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -733,6 +745,14 @@ impl Config {
                     .into(),
             );
         }
+        if let Some(d) = &c.disk
+            && !(1..=crate::store::admission::MAX_WINDOW).contains(&d.admission_window)
+        {
+            return Err(format!(
+                "cache.disk.admission_window must be between 1 and {}",
+                crate::store::admission::MAX_WINDOW
+            ));
+        }
         if let Some(e) = c.route_errors().first() {
             return Err(e.to_string());
         }
@@ -872,6 +892,8 @@ mod tests {
             [cache.disk]
             path = "/var/cache/cachet"
             max_bytes = 1073741824
+            admission = "second-hit"
+            admission_window = 50000
             [health]
             path = "/up"
             interval_ms = 500
@@ -885,7 +907,13 @@ mod tests {
         "#;
         let c = Config::parse(text).unwrap();
         assert_eq!(c.origins.len(), 2);
-        assert_eq!(c.cache.disk.as_ref().unwrap().queue, 1024);
+        let disk = c.cache.disk.as_ref().unwrap();
+        assert_eq!(disk.queue, 1024);
+        assert_eq!(
+            disk.admission,
+            crate::store::admission::AdmissionKind::SecondHit
+        );
+        assert_eq!(disk.admission_window, 50_000);
         assert_eq!(c.cache.eviction, crate::store::evict::PolicyKind::WTinyLfu);
         assert_eq!(c.health.path, "/up");
         assert_eq!(c.timeouts.response_ms, 10_000);
@@ -936,6 +964,14 @@ mod tests {
             ("[cache]\nmax_variants = 0", "max_variants"),
             ("[cache]\neviction = \"lru\"", "unknown variant"),
             ("[cache.disk]\npath = \"/tmp/x\"\nmax_bytes = 1", "disk"),
+            (
+                "[cache.disk]\npath = \"/tmp/x\"\nmax_bytes = 99999999\nadmission_window = 0",
+                "admission_window",
+            ),
+            (
+                "[cache.disk]\npath = \"/tmp/x\"\nmax_bytes = 99999999\nadmission = \"twice\"",
+                "unknown variant",
+            ),
             ("[health]\npath = \"nope\"", "health.path"),
             ("[health]\nrise = 0", "rise"),
             ("[timeouts]\nconnect_ms = 0", "timeouts"),

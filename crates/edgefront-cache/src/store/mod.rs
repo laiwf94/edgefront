@@ -6,11 +6,16 @@
 //! a memory eviction costs nothing. Disk writes happen on one background
 //! thread fed by a bounded queue; when the queue is full the write is
 //! skipped, because the entry is still in memory and a cache may forget.
+//! With `admission = "second-hit"` the disk tier writes an object on its
+//! second request within a window instead of its first ([`admission`]):
+//! the first stays in memory alone, held back, so one-hit objects cost no
+//! disk write.
 //! The disk tier is a log-structured segment store ([`segment`]); the
 //! writer thread compacts it whenever the queue runs dry, and
 //! [`Cache::shutdown`] writes its index snapshot ([`index`]) for a warm
 //! restart.
 
+pub mod admission;
 pub mod codec;
 pub mod evict;
 pub mod index;
@@ -28,6 +33,7 @@ use tokio::sync::oneshot;
 
 use crate::object::{CachedObject, Entry, Key};
 use crate::purge::{PurgeLog, PurgeTarget};
+use admission::{AdmissionKind, Doorkeeper};
 use evict::PolicyKind;
 use memory::MemoryStore;
 use segment::SegmentStore;
@@ -50,6 +56,10 @@ pub struct DiskSettings {
     pub path: PathBuf,
     pub max_bytes: u64,
     pub queue: usize,
+    /// Which stored objects are written to disk.
+    pub admission: AdmissionKind,
+    /// First sightings the admission filter remembers per window.
+    pub admission_window: u64,
 }
 
 impl Default for CacheSettings {
@@ -74,6 +84,10 @@ pub struct CacheStats {
     pub disk_writes: AtomicU64,
     pub disk_write_errors: AtomicU64,
     pub disk_queue_full: AtomicU64,
+    /// Stores the admission filter kept off disk: first sightings.
+    pub disk_held_back: AtomicU64,
+    /// Held-back entries written once they were requested again.
+    pub disk_admitted_late: AtomicU64,
 }
 
 enum Job {
@@ -89,6 +103,8 @@ pub struct Cache {
     memory: MemoryStore,
     disk: Option<Arc<SegmentStore>>,
     writer: Option<SyncSender<Job>>,
+    /// The disk tier's admission filter, when it has one.
+    admission: Option<Doorkeeper>,
     log: Arc<PurgeLog>,
     max_variants: usize,
     pub stats: Arc<CacheStats>,
@@ -111,6 +127,11 @@ impl Cache {
                 (Some(disk), Some(tx))
             }
         };
+        let admission = settings
+            .disk
+            .as_ref()
+            .filter(|d| d.admission == AdmissionKind::SecondHit)
+            .map(|d| Doorkeeper::new(d.admission_window));
         Ok(Cache {
             memory: MemoryStore::with_policy(
                 settings.memory_bytes,
@@ -120,6 +141,7 @@ impl Cache {
             ),
             disk,
             writer,
+            admission,
             log,
             max_variants: settings.max_variants,
             stats,
@@ -144,10 +166,20 @@ impl Cache {
         self.disk.as_deref()
     }
 
+    /// The disk tier's admission filter, when it has one.
+    pub fn admission(&self) -> Option<&Doorkeeper> {
+        self.admission.as_ref()
+    }
+
     /// The stored variant matching this request, from memory or disk. A disk
-    /// hit is copied back into memory.
+    /// hit is copied back into memory. A memory hit on an entry the
+    /// admission filter held back is its second sighting: once the filter
+    /// confirms it, the entry is queued for disk.
     pub async fn lookup(&self, key: &Key, req: &HeaderMap) -> Option<Arc<CachedObject>> {
         if let Some(entry) = self.memory.get(key) {
+            if entry.held_back.is_held() {
+                self.sighted_again(key, &entry);
+            }
             return entry.find(req).cloned();
         }
         let disk = self.disk.clone()?;
@@ -167,6 +199,29 @@ impl Cache {
         }
         self.stats.disk_hits.fetch_add(1, Ordering::Relaxed);
         found
+    }
+
+    /// A request for a held-back entry. The filter forgets a key after one
+    /// to two windows of other first sightings; one it has forgotten is
+    /// remembered again and waits for its next request.
+    fn sighted_again(&self, key: &Key, entry: &Arc<Entry>) {
+        let Some(filter) = &self.admission else {
+            return;
+        };
+        if filter.admit(&**key)
+            && let Some(epoch) = entry.held_back.release()
+        {
+            self.stats
+                .disk_admitted_late
+                .fetch_add(1, Ordering::Relaxed);
+            self.write_behind(key.clone(), entry.clone(), epoch);
+        }
+    }
+
+    /// Whether a store of `key` goes to disk now. A key already in memory
+    /// was requested before, so only a key new to the cache asks the filter.
+    fn admits(&self, key: &Key, in_memory: bool) -> bool {
+        in_memory || self.admission.as_ref().is_none_or(|f| f.admit(&**key))
     }
 
     /// The purge epoch; a fetch takes it before going to the origin.
@@ -200,9 +255,38 @@ impl Cache {
         epoch: u64,
         max_variants: usize,
     ) -> bool {
+        self.store_with(key, obj, req, epoch, max_variants, false)
+    }
+
+    /// [`Cache::store_limited`] for a slice, or the manifest, of a large
+    /// object being streamed from the origin: it bypasses the disk tier's
+    /// admission filter, since the transfer is already paid for and memory
+    /// cannot hold many slices for long ([`admission`]).
+    pub fn store_streamed(
+        &self,
+        key: Key,
+        obj: Arc<CachedObject>,
+        req: &HeaderMap,
+        epoch: u64,
+        max_variants: usize,
+    ) -> bool {
+        self.store_with(key, obj, req, epoch, max_variants, true)
+    }
+
+    fn store_with(
+        &self,
+        key: Key,
+        obj: Arc<CachedObject>,
+        req: &HeaderMap,
+        epoch: u64,
+        max_variants: usize,
+        streamed: bool,
+    ) -> bool {
         let max_variants = max_variants.min(self.max_variants);
         let tags = obj.tags.clone();
-        let entry = Arc::new(match self.memory.peek(&key) {
+        let existing = self.memory.peek(&key);
+        let in_memory = existing.is_some();
+        let entry = Arc::new(match existing {
             Some(existing) => existing.with_variant(obj, req, max_variants),
             None => Entry::single(obj),
         });
@@ -215,7 +299,15 @@ impl Cache {
             self.memory.remove(&key);
             return false;
         }
-        self.write_behind(key, entry, epoch);
+        if self.disk.is_none() {
+            return true;
+        }
+        if streamed || self.admits(&key, in_memory) {
+            self.write_behind(key, entry, epoch);
+        } else {
+            entry.held_back.hold(epoch);
+            self.stats.disk_held_back.fetch_add(1, Ordering::Relaxed);
+        }
         true
     }
 
@@ -237,6 +329,12 @@ impl Cache {
             return false;
         };
         let entry = Arc::new(entry);
+        // An entry held back stays held, with its own fetch's epoch: adding
+        // compressed copies is not a request for it.
+        let held = existing.held_back.epoch();
+        if let Some(e) = held {
+            entry.held_back.hold(e);
+        }
         let out = self.memory.insert(key.clone(), entry.clone());
         self.count_evictions(out.evicted.len());
         if !out.stored {
@@ -246,7 +344,9 @@ impl Cache {
             self.memory.remove(&key);
             return false;
         }
-        self.write_behind(key, entry, epoch);
+        if held.is_none() {
+            self.write_behind(key, entry, epoch);
+        }
         true
     }
 
@@ -431,6 +531,8 @@ mod tests {
                 path: dir.0.clone(),
                 max_bytes: 1 << 20,
                 queue: 64,
+                admission: AdmissionKind::All,
+                admission_window: admission::DEFAULT_WINDOW,
             }),
             ..CacheSettings::default()
         })
@@ -638,6 +740,8 @@ mod tests {
             path: dir.0.clone(),
             max_bytes: 1 << 20,
             queue: 1,
+            admission: AdmissionKind::All,
+            admission_window: admission::DEFAULT_WINDOW,
         });
         let c = Cache::new(&settings).unwrap();
         for i in 0..200 {
@@ -655,6 +759,193 @@ mod tests {
         assert_eq!(c.memory().len(), 200);
     }
 
+    fn second_hit(dir: &TempDir, memory_bytes: usize, window: u64) -> Cache {
+        Cache::new(&CacheSettings {
+            memory_bytes,
+            shards: 1,
+            max_object_bytes: memory_bytes,
+            disk: Some(DiskSettings {
+                path: dir.0.clone(),
+                max_bytes: 1 << 20,
+                queue: 64,
+                admission: AdmissionKind::SecondHit,
+                admission_window: window,
+            }),
+            ..CacheSettings::default()
+        })
+        .unwrap()
+    }
+
+    fn counted(c: &Cache) -> (u64, u64, u64) {
+        let s = &c.stats;
+        (
+            s.disk_writes.load(Ordering::Relaxed),
+            s.disk_held_back.load(Ordering::Relaxed),
+            s.disk_admitted_late.load(Ordering::Relaxed),
+        )
+    }
+
+    #[tokio::test]
+    async fn one_hit_objects_stay_off_disk() {
+        let dir = TempDir::new("admit-once");
+        let c = second_hit(&dir, 1 << 20, 1_000);
+        assert!(c.admission().is_some());
+        let req = HeaderMap::new();
+        for i in 0..20 {
+            assert!(c.store(format!("h/{i}").into(), obj("", "x"), &req, c.epoch()));
+        }
+        c.flush().await;
+        // Every object is served from memory, none was written.
+        assert_eq!(c.memory().len(), 20);
+        assert!(c.disk().unwrap().is_empty());
+        assert_eq!(counted(&c), (0, 20, 0));
+        assert!(c.memory().peek("h/3").unwrap().held_back.is_held());
+    }
+
+    #[tokio::test]
+    async fn a_memory_hit_on_a_held_back_entry_writes_it() {
+        let dir = TempDir::new("admit-hit");
+        let c = second_hit(&dir, 1 << 20, 1_000);
+        let req = HeaderMap::new();
+        assert!(c.store(k("h/a"), obj("", "a"), &req, c.epoch()));
+        assert_eq!(c.lookup(&k("h/a"), &req).await.unwrap().body, "a");
+        // Only the first hit queues the write.
+        assert_eq!(c.lookup(&k("h/a"), &req).await.unwrap().body, "a");
+        c.flush().await;
+        assert!(c.disk().unwrap().contains("h/a"));
+        assert!(!c.memory().peek("h/a").unwrap().held_back.is_held());
+        assert_eq!(counted(&c), (1, 1, 1));
+    }
+
+    #[tokio::test]
+    async fn a_second_miss_within_the_window_writes_it() {
+        let dir = TempDir::new("admit-miss");
+        // Memory for one object, so the second store is a fresh miss.
+        let c = second_hit(&dir, 600, 1_000);
+        let req = HeaderMap::new();
+        assert!(c.store(k("h/a"), obj("", "a"), &req, c.epoch()));
+        assert!(c.store(k("h/b"), obj("", "b"), &req, c.epoch()));
+        assert!(c.memory().peek("h/a").is_none(), "h/a was evicted");
+        assert!(c.store(k("h/a"), obj("", "a"), &req, c.epoch()));
+        c.flush().await;
+        assert!(c.disk().unwrap().contains("h/a"));
+        assert!(!c.disk().unwrap().contains("h/b"));
+        assert_eq!(counted(&c), (1, 2, 0));
+        // Once on disk, a memory eviction costs nothing.
+        c.memory().remove("h/a");
+        assert_eq!(c.lookup(&k("h/a"), &req).await.unwrap().body, "a");
+        assert_eq!(c.stats.disk_hits.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn a_store_over_a_held_entry_is_a_second_sighting() {
+        let dir = TempDir::new("admit-replace");
+        let c = second_hit(&dir, 1 << 20, 1);
+        let req = HeaderMap::new();
+        assert!(c.store(k("h/a"), obj("", "old"), &req, c.epoch()));
+        // A window of one: the next first sighting forgets h/a, yet the
+        // revalidated copy goes to disk, since h/a is still in memory.
+        assert!(c.store(k("h/b"), obj("", "b"), &req, c.epoch()));
+        assert!(c.store(k("h/c"), obj("", "c"), &req, c.epoch()));
+        assert!(!c.admission().unwrap().contains("h/a"));
+        assert!(c.store(k("h/a"), obj("", "new"), &req, c.epoch()));
+        c.flush().await;
+        assert_eq!(c.disk().unwrap().len(), 1);
+        assert_eq!(
+            c.disk().unwrap().get("h/a").unwrap().variants[0].body,
+            "new"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_forgotten_entry_waits_for_its_next_request() {
+        let dir = TempDir::new("admit-forgot");
+        let c = second_hit(&dir, 1 << 20, 1);
+        let req = HeaderMap::new();
+        assert!(c.store(k("h/a"), obj("", "a"), &req, c.epoch()));
+        assert!(c.store(k("h/b"), obj("", "b"), &req, c.epoch()));
+        assert!(c.store(k("h/c"), obj("", "c"), &req, c.epoch()));
+        // h/a is forgotten: its next hit is a first sighting again...
+        assert!(c.lookup(&k("h/a"), &req).await.is_some());
+        assert!(c.memory().peek("h/a").unwrap().held_back.is_held());
+        // ...and the one after it writes.
+        assert!(c.lookup(&k("h/a"), &req).await.is_some());
+        c.flush().await;
+        assert!(c.disk().unwrap().contains("h/a"));
+        assert_eq!(counted(&c), (1, 3, 1));
+    }
+
+    #[tokio::test]
+    async fn streamed_slices_bypass_the_filter() {
+        let dir = TempDir::new("admit-stream");
+        let c = second_hit(&dir, 1 << 20, 1_000);
+        let req = HeaderMap::new();
+        for i in 0..3 {
+            let key = crate::slice::slice_key("h/big", i);
+            assert!(c.store_streamed(key, obj("", "slice"), &req, c.epoch(), 1));
+        }
+        assert!(c.store_streamed(k("h/big"), obj("", ""), &req, c.epoch(), 8));
+        c.flush().await;
+        assert_eq!(c.disk().unwrap().len(), 4);
+        assert_eq!(counted(&c), (4, 0, 0));
+    }
+
+    #[tokio::test]
+    async fn derived_variants_keep_the_hold() {
+        let dir = TempDir::new("admit-derived");
+        let c = second_hit(&dir, 1 << 20, 1_000);
+        let req = HeaderMap::new();
+        let source = obj("", "source");
+        assert!(c.store(k("h/a"), source.clone(), &req, c.epoch()));
+        let started = c.epoch();
+        assert!(c.store_derived(k("h/a"), &source, &[obj("", "copy")], started));
+        c.flush().await;
+        assert!(c.disk().unwrap().is_empty());
+        let entry = c.memory().peek("h/a").unwrap();
+        assert_eq!(entry.variants.len(), 2);
+        assert!(entry.held_back.is_held());
+        // Its next request writes both variants.
+        assert!(c.lookup(&k("h/a"), &req).await.is_some());
+        c.flush().await;
+        assert_eq!(c.disk().unwrap().get("h/a").unwrap().variants.len(), 2);
+        // Once written, derived copies are written too.
+        let entry = c.memory().peek("h/a").unwrap();
+        let held = entry.variants[0].clone();
+        assert!(c.store_derived(k("h/a"), &held, &[obj("", "again")], c.epoch()));
+        c.flush().await;
+        assert_eq!(counted(&c), (2, 1, 1));
+    }
+
+    #[tokio::test]
+    async fn a_purge_before_the_second_sighting_keeps_it_off_disk() {
+        let dir = TempDir::new("admit-purge");
+        let c = second_hit(&dir, 1 << 20, 1_000);
+        let req = HeaderMap::new();
+        let started = c.epoch();
+        assert!(c.store(k("h/a"), obj("t", "old"), &req, started));
+        // A purge recorded but not yet applied to memory, as if it raced
+        // with the hit: the late write is checked from the fetch's epoch.
+        c.log.record(&[PurgeTarget::Tag("t".into())]);
+        assert!(c.lookup(&k("h/a"), &req).await.is_some());
+        c.flush().await;
+        assert!(c.disk().unwrap().is_empty());
+        assert_eq!(counted(&c), (0, 1, 1));
+    }
+
+    #[tokio::test]
+    async fn admission_all_writes_every_store() {
+        let dir = TempDir::new("admit-all");
+        let c = with_disk(&dir, 1 << 20);
+        assert!(c.admission().is_none());
+        c.store(k("h/a"), obj("", "a"), &HeaderMap::new(), c.epoch());
+        c.flush().await;
+        assert_eq!(counted(&c), (1, 0, 0));
+        // Without a disk tier nothing is held back.
+        let c = cache();
+        c.store(k("h/a"), obj("", "a"), &HeaderMap::new(), c.epoch());
+        assert!(!c.memory().peek("h/a").unwrap().held_back.is_held());
+    }
+
     #[test]
     fn unusable_disk_path_fails_at_startup() {
         let dir = TempDir::new("tier-bad");
@@ -664,6 +955,8 @@ mod tests {
                 path: dir.0.clone(),
                 max_bytes: 1,
                 queue: 1,
+                admission: AdmissionKind::All,
+                admission_window: admission::DEFAULT_WINDOW,
             }),
             ..CacheSettings::default()
         };

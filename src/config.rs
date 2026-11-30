@@ -38,6 +38,8 @@ impl Settings for Config {
                 path: d.path.clone(),
                 max_bytes: d.max_bytes,
                 queue: d.queue,
+                admission: d.admission,
+                admission_window: d.admission_window,
             }),
         }
     }

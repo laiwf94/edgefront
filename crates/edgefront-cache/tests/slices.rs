@@ -11,7 +11,8 @@ use edgefront_cache::config::CacheConfig;
 use edgefront_cache::layer::{CacheLayer, Clock, LayerSettings};
 use edgefront_cache::purge::PurgeTarget;
 use edgefront_cache::slice::slice_key;
-use edgefront_cache::store::{Cache, CacheSettings};
+use edgefront_cache::store::admission::AdmissionKind;
+use edgefront_cache::store::{Cache, CacheSettings, DiskSettings};
 use edgefront_core::config::Config;
 use edgefront_core::listener::{ServerLimits, serve};
 use edgefront_proxy::server::Proxy;
@@ -121,6 +122,13 @@ async fn origin() -> Origin {
 }
 
 async fn start(up: &Origin) -> (SocketAddr, Arc<Cache>, oneshot::Sender<()>) {
+    start_with(up, None).await
+}
+
+async fn start_with(
+    up: &Origin,
+    disk: Option<DiskSettings>,
+) -> (SocketAddr, Arc<Cache>, oneshot::Sender<()>) {
     let config = format!(
         "{{\"listen\":\"127.0.0.1:0\",\"routes\":[\
          {{\"host\":\"a\",\"path_prefix\":\"/\",\"cluster\":\"web\"}}],\
@@ -139,6 +147,7 @@ async fn start(up: &Origin) -> (SocketAddr, Arc<Cache>, oneshot::Sender<()>) {
             memory_bytes: 64 << 20,
             shards: 1,
             max_object_bytes: 1 << 20,
+            disk,
             ..CacheSettings::default()
         })
         .unwrap(),
@@ -251,6 +260,39 @@ async fn a_large_object_is_stored_as_slices_and_served_from_them() {
     // A purge of the URL takes the slices with it.
     cache.purge(&[PurgeTarget::Key("a/video".into())]).await;
     assert!(!cache.contains("a/video") && !cache.contains(&slice_key("a/video", 3)));
+}
+
+/// With the disk tier's second-hit admission, a sliced object still goes to
+/// disk on its first fetch: its slices and manifest bypass the filter.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn streamed_slices_bypass_disk_admission() {
+    let up = origin().await;
+    let dir = std::env::temp_dir().join(format!("edgefront-slices-admit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let disk = DiskSettings {
+        path: dir.clone(),
+        max_bytes: 64 << 20,
+        queue: 1024,
+        admission: AdmissionKind::SecondHit,
+        admission_window: 1_000,
+    };
+    let (addr, cache, _stop) = start_with(&up, Some(disk)).await;
+    let first = fetch(addr, "").await;
+    assert!(first.body == content(1, 0, LEN - 1));
+    wait_stored(&cache).await;
+    cache.flush().await;
+    let on_disk = cache.disk().unwrap();
+    for i in 0..LEN / SLICE {
+        assert!(on_disk.contains(&slice_key("a/video", i)), "slice {i}");
+    }
+    assert!(on_disk.contains("a/video"));
+    assert_eq!(on_disk.len() as u64, LEN / SLICE + 1);
+    assert_eq!(cache.stats.disk_held_back.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        cache.stats.disk_writes.load(Ordering::Relaxed),
+        LEN / SLICE + 1
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

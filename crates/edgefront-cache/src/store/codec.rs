@@ -277,7 +277,11 @@ pub fn decode(record: &[u8]) -> Result<(Key, Entry), DecodeError> {
         let obj = CachedObject::with_vary(v.status, v.headers, body, v.freshness, v.vary);
         variants.push(Arc::new(obj));
     }
-    Ok((header.key, Entry { variants }))
+    let entry = Entry {
+        variants,
+        ..Entry::default()
+    };
+    Ok((header.key, entry))
 }
 
 #[cfg(test)]
@@ -298,6 +302,7 @@ mod tests {
         let b = object(&[("vary", "accept-encoding")], &[], "plain");
         Entry {
             variants: vec![a, b],
+            ..Entry::default()
         }
     }
 

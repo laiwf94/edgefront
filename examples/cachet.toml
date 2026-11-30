@@ -40,6 +40,10 @@ dictionary_max_ttl_secs = 2592000  # 30 days at most, however long it is fresh
 # [cache.disk]
 # path = "/var/cache/cachet"
 # max_bytes = 10737418240
+# Write an object to disk on its second request within the window, not its
+# first, so one-hit objects cost no disk write. The default is "all".
+# admission = "second-hit"
+# admission_window = 1000000
 
 [health]
 path = "/healthz"

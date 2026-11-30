@@ -17,6 +17,10 @@
 //! Then `memory/get_hit` and `memory/insert_evict` time the same through
 //! `MemoryStore`, with its 16 shards, its read-write locks, its tag index
 //! and, for W-TinyLFU, its read buffer.
+//!
+//! `admission/*` times the disk tier's admission filter on the same keys:
+//! `first` a key never seen (hashed, checked in both filters, recorded,
+//! with the filters rotating every 100,000), `seen` a key remembered.
 
 use std::hint::black_box;
 use std::sync::Arc;
@@ -26,6 +30,7 @@ use bytes::Bytes;
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use edgefront_cache::object::{CachedObject, Entry, Key};
 use edgefront_cache::policy::Freshness;
+use edgefront_cache::store::admission::Doorkeeper;
 use edgefront_cache::store::evict::{Eviction, PolicyKind, Read};
 use edgefront_cache::store::memory::MemoryStore;
 use http::{HeaderMap, StatusCode};
@@ -212,5 +217,39 @@ fn memory(c: &mut Criterion) {
     g.finish();
 }
 
-criterion_group!(benches, policies, memory);
+fn admission(c: &mut Criterion) {
+    let held = keys(OBJECTS, "held");
+    let fresh = keys(4 * OBJECTS, "fresh");
+    let mut g = c.benchmark_group("admission");
+    g.throughput(Throughput::Elements(OPS as u64));
+    let filter = Doorkeeper::new(OBJECTS as u64);
+    let mut next = 0;
+    g.bench_function("first", |b| {
+        b.iter(|| {
+            for _ in 0..OPS {
+                let k = &fresh[next % fresh.len()];
+                next += 1;
+                black_box(filter.admit(&**k));
+            }
+        })
+    });
+    let filter = Doorkeeper::new(2 * OBJECTS as u64);
+    for k in &held {
+        filter.admit(&**k);
+    }
+    let seen: Vec<Key> = zipf(OBJECTS, OPS, 5)
+        .into_iter()
+        .map(|i| held[i].clone())
+        .collect();
+    g.bench_function("seen", |b| {
+        b.iter(|| {
+            for k in &seen {
+                black_box(filter.admit(&**k));
+            }
+        })
+    });
+    g.finish();
+}
+
+criterion_group!(benches, policies, memory, admission);
 criterion_main!(benches);

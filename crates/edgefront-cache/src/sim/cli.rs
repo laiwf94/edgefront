@@ -9,6 +9,7 @@ use serde::Serialize;
 
 use super::trace::{self, CsvColumns, Format, Trace};
 use super::{Footprint, POLICIES, Replay, Request, Simulation, Stats};
+use crate::store::admission::{self, AdmissionKind};
 
 pub const USAGE: &str = "\
 usage: cache_sim [options] TRACE
@@ -22,6 +23,13 @@ cache size, and prints hit ratio, byte hit ratio and writes per pair.
                         trace once more first; required
   -p, --policies LIST   policies to run (default: all of s3fifo, lru, sieve,
                         wtinylfu)
+      --admission LIST  disk admission to run each policy with, comma-
+                        separated: all (store every miss) or second-hit
+                        (store on the second request within the window);
+                        default all
+      --admission-window N
+                        first sightings the second-hit filter remembers per
+                        window (default 1000000)
       --format F        oracleGeneral or csv (default: csv when the name
                         contains .csv, else oracleGeneral)
       --columns SPEC    CSV columns, 1-based (default time=1,id=2,size=3;
@@ -85,6 +93,8 @@ pub struct Options {
     pub format: Format,
     pub sizes: Vec<(String, Size)>,
     pub policies: Vec<&'static str>,
+    pub admissions: Vec<AdmissionKind>,
+    pub admission_window: u64,
     pub ignore_size: bool,
     pub limit: Option<u64>,
     pub threads: usize,
@@ -96,6 +106,8 @@ pub fn parse(args: &[String]) -> Result<Option<Options>, Error> {
     let mut trace = None;
     let mut sizes = None;
     let mut policies: Vec<&'static str> = POLICIES.to_vec();
+    let mut admissions = vec![AdmissionKind::All];
+    let mut admission_window = admission::DEFAULT_WINDOW;
     let mut format = None;
     let mut columns = None;
     let mut delimiter = b',';
@@ -116,6 +128,8 @@ pub fn parse(args: &[String]) -> Result<Option<Options>, Error> {
             "-h" | "--help" => return Ok(None),
             "-s" | "--sizes" => sizes = Some(parse_sizes(value(arg)?)?),
             "-p" | "--policies" => policies = parse_policies(value(arg)?)?,
+            "--admission" => admissions = parse_admissions(value(arg)?)?,
+            "--admission-window" => admission_window = count(arg, value(arg)?)?,
             "--format" => {
                 format = Some(match value(arg)?.to_ascii_lowercase().as_str() {
                     "oraclegeneral" | "oracle" => "oracle",
@@ -188,6 +202,8 @@ pub fn parse(args: &[String]) -> Result<Option<Options>, Error> {
         format,
         sizes,
         policies,
+        admissions,
+        admission_window,
         ignore_size,
         limit,
         threads: threads.max(1),
@@ -202,6 +218,20 @@ fn count(name: &str, v: &str) -> Result<u64, Error> {
             "{name} takes a whole number above 0, not `{v}`"
         ))),
     }
+}
+
+fn parse_admissions(list: &str) -> Result<Vec<AdmissionKind>, Error> {
+    let mut out = Vec::new();
+    for name in list.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+        let kind = name.parse::<AdmissionKind>().map_err(usage)?;
+        if !out.contains(&kind) {
+            out.push(kind);
+        }
+    }
+    if out.is_empty() {
+        return Err(usage("--admission names no admission"));
+    }
+    Ok(out)
 }
 
 fn parse_policies(list: &str) -> Result<Vec<&'static str>, Error> {
@@ -270,6 +300,8 @@ fn parse_size(s: &str) -> Option<Size> {
 #[derive(Debug, Clone, Serialize)]
 pub struct Row {
     pub policy: &'static str,
+    /// The disk admission in front of the policy.
+    pub admission: &'static str,
     /// The size as given.
     pub size: String,
     pub cache_bytes: u64,
@@ -313,27 +345,36 @@ pub fn simulate(opts: &Options) -> Result<Report, Error> {
         None
     };
     let mut sims = Vec::new();
+    let mut labels = Vec::new();
     for &policy in &opts.policies {
-        for (_, size) in &opts.sizes {
-            let capacity = match *size {
-                Size::Bytes(b) => b,
-                Size::Share(s) => {
-                    let total = footprint.map_or(0, |f| f.bytes);
-                    ((total as f64 * s).round() as u64).max(1)
-                }
-            };
-            let p = super::policy(policy, capacity).expect("policies are checked when parsed");
-            sims.push(Simulation::new(p, capacity));
+        for &admission in &opts.admissions {
+            for (label, size) in &opts.sizes {
+                let capacity = match *size {
+                    Size::Bytes(b) => b,
+                    Size::Share(s) => {
+                        let total = footprint.map_or(0, |f| f.bytes);
+                        ((total as f64 * s).round() as u64).max(1)
+                    }
+                };
+                let p = super::policy(policy, capacity).expect("policies are checked when parsed");
+                sims.push(Simulation::with_admission(
+                    p,
+                    capacity,
+                    admission,
+                    opts.admission_window,
+                ));
+                labels.push(label);
+            }
         }
     }
     let Replay { requests, elapsed } =
         super::replay(open(opts)?, &mut sims, opts.threads).map_err(read_err)?;
-    let labels = opts.policies.iter().flat_map(|_| opts.sizes.iter());
     let results = sims
         .into_iter()
         .zip(labels)
-        .map(|(sim, (label, _))| Row {
+        .map(|(sim, label)| Row {
             policy: sim.policy.name(),
+            admission: sim.admission_kind().name(),
             size: label.clone(),
             cache_bytes: sim.capacity,
             hit_ratio: sim.stats.hit_ratio(),
@@ -372,14 +413,15 @@ pub fn write_report(report: &Report, output: Output, out: &mut dyn Write) -> io:
         Output::Csv => {
             writeln!(
                 out,
-                "policy,size,cache_bytes,requests,hits,hit_ratio,bytes,hit_bytes,byte_hit_ratio,writes,write_bytes"
+                "policy,admission,size,cache_bytes,requests,hits,hit_ratio,bytes,hit_bytes,byte_hit_ratio,writes,write_bytes"
             )?;
             for r in &report.results {
                 let s = &r.stats;
                 writeln!(
                     out,
-                    "{},{},{},{},{},{:.6},{},{},{:.6},{},{}",
+                    "{},{},{},{},{},{},{:.6},{},{},{:.6},{},{}",
                     r.policy,
+                    r.admission,
                     r.size,
                     r.cache_bytes,
                     s.requests,
@@ -423,6 +465,7 @@ fn write_table(report: &Report, out: &mut dyn Write) -> io::Result<()> {
     }
     let header = [
         "policy",
+        "admission",
         "size",
         "cache",
         "hit ratio",
@@ -430,12 +473,13 @@ fn write_table(report: &Report, out: &mut dyn Write) -> io::Result<()> {
         "writes",
         "written",
     ];
-    let rows: Vec<[String; 7]> = report
+    let rows: Vec<[String; 8]> = report
         .results
         .iter()
         .map(|r| {
             [
                 r.policy.to_string(),
+                r.admission.to_string(),
                 r.size.clone(),
                 human(r.cache_bytes),
                 format!("{:.4}", r.hit_ratio),
@@ -458,7 +502,7 @@ fn write_table(report: &Report, out: &mut dyn Write) -> io::Result<()> {
                 s.push_str("  ");
             }
             // Names left-aligned, numbers right-aligned.
-            if i < 2 {
+            if i < 3 {
                 s.push_str(&format!("{cell:<w$}"));
             } else {
                 s.push_str(&format!("{cell:>w$}"));
@@ -552,6 +596,8 @@ mod tests {
         assert_eq!(o.output, Output::Table);
         assert!(o.threads >= 1);
         assert_eq!((o.limit, o.ignore_size), (None, false));
+        assert_eq!(o.admissions, [AdmissionKind::All]);
+        assert_eq!(o.admission_window, admission::DEFAULT_WINDOW);
 
         let o = opts(&[
             "t.txt",
@@ -573,8 +619,14 @@ mod tests {
             "3",
             "--output",
             "json",
+            "--admission",
+            "second-hit, all,SECOND-HIT",
+            "--admission-window",
+            "500",
         ]);
         assert_eq!(o.policies, ["lru", "s3fifo"]);
+        assert_eq!(o.admissions, [AdmissionKind::SecondHit, AdmissionKind::All]);
+        assert_eq!(o.admission_window, 500);
         assert_eq!(
             o.format,
             Format::Csv(CsvColumns {
@@ -624,6 +676,18 @@ mod tests {
                 "unknown policy `clock` (known: s3fifo, lru, sieve, wtinylfu)",
             ),
             (&["t", "-s", "1", "-p", ","], "no policies given"),
+            (
+                &["t", "-s", "1", "--admission", "twice"],
+                "unknown admission `twice` (known: all, second-hit)",
+            ),
+            (
+                &["t", "-s", "1", "--admission", " ,"],
+                "--admission names no admission",
+            ),
+            (
+                &["t", "-s", "1", "--admission-window", "0"],
+                "--admission-window takes a whole number above 0, not `0`",
+            ),
             (
                 &["t", "-s", "1", "--format", "parquet"],
                 "unknown format `parquet`",
@@ -755,9 +819,9 @@ mod tests {
         assert_eq!(code, ExitCode::SUCCESS);
         let lines: Vec<&str> = out.lines().collect();
         assert_eq!(lines.len(), 2);
-        assert!(lines[0].starts_with("policy,size,cache_bytes,requests,hits,"));
+        assert!(lines[0].starts_with("policy,admission,size,cache_bytes,requests,hits,"));
         assert!(
-            lines[1].starts_with("lru,1MiB,1048576,20000,"),
+            lines[1].starts_with("lru,all,1MiB,1048576,20000,"),
             "{}",
             lines[1]
         );
@@ -782,16 +846,16 @@ mod tests {
         let table: Vec<&str> = out.lines().skip(2).collect();
         assert_eq!(
             table[0],
-            "policy    size    cache  hit ratio  byte hit ratio  writes  written"
+            "policy    admission  size    cache  hit ratio  byte hit ratio  writes  written"
         );
         assert_eq!(table.len(), 9);
         assert!(
-            table[1].starts_with("s3fifo    1MiB  1.0 MiB "),
+            table[1].starts_with("s3fifo    all        1MiB  1.0 MiB "),
             "{}",
             table[1]
         );
         assert!(
-            table[2].starts_with("s3fifo    10%      52 B "),
+            table[2].starts_with("s3fifo    all        10%      52 B "),
             "{}",
             table[2]
         );
@@ -799,7 +863,92 @@ mod tests {
         // only the objects it admits.
         assert_eq!(
             table[8],
-            "wtinylfu  10%      52 B     0.4800          0.4800      84     84 B"
+            "wtinylfu  all        10%      52 B     0.4800          0.4800      84     84 B"
+        );
+    }
+
+    #[test]
+    fn admission_runs_beside_every_policy() {
+        let reqs = workload();
+        let path = write_trace("admit.oracleGeneral", &reqs);
+        let p = path.to_str().unwrap();
+        let (code, out, err) = run_str(&args(&[
+            "-s",
+            "64KiB,256KiB",
+            p,
+            "-p",
+            "lru,s3fifo",
+            "--admission",
+            "all,second-hit",
+            "--output",
+            "json",
+        ]));
+        assert_eq!(code, ExitCode::SUCCESS, "{err}");
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let results = v["results"].as_array().unwrap();
+        let order: Vec<(String, String, String)> = results
+            .iter()
+            .map(|r| {
+                let s = |k: &str| r[k].as_str().unwrap().to_string();
+                (s("policy"), s("admission"), s("size"))
+            })
+            .collect();
+        let want: Vec<(String, String, String)> = ["lru", "s3fifo"]
+            .iter()
+            .flat_map(|p| {
+                ["all", "second-hit"].iter().flat_map(move |a| {
+                    ["64KiB", "256KiB"].map(|s| (p.to_string(), a.to_string(), s.to_string()))
+                })
+            })
+            .collect();
+        assert_eq!(order, want);
+        let writes = |i: usize| results[i]["writes"].as_u64().unwrap();
+        let byte_hits = |i: usize| results[i]["byte_hit_ratio"].as_f64().unwrap();
+        for (all, second) in [(0, 2), (1, 3), (4, 6), (5, 7)] {
+            // Here the cold half's first sightings go unwritten: 25% fewer
+            // writes for a fraction of a point of byte hit ratio.
+            assert!(writes(second) < writes(all), "{all} vs {second}");
+            assert!(
+                byte_hits(all) - byte_hits(second) < 0.01,
+                "{all} vs {second}"
+            );
+            assert!(byte_hits(second) > 0.0);
+        }
+
+        // A trace of one-hit objects: the filter writes only its false
+        // positives, 24 of 3,000 (0.8%), the same every run, as ids are
+        // hashed without a seed.
+        let once: Vec<Request> = (0..3_000u64)
+            .map(|i| Request {
+                time: i,
+                id: i,
+                size: 100,
+            })
+            .collect();
+        let path = write_trace("once.oracleGeneral", &once);
+        let a = args(&[
+            "-s",
+            "1MiB",
+            path.to_str().unwrap(),
+            "-p",
+            "sieve",
+            "--admission",
+            "all,second-hit",
+            "--admission-window",
+            "100",
+            "--output",
+            "csv",
+        ]);
+        let (code, out, _) = run_str(&a);
+        assert_eq!(code, ExitCode::SUCCESS);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(
+            lines,
+            [
+                "policy,admission,size,cache_bytes,requests,hits,hit_ratio,bytes,hit_bytes,byte_hit_ratio,writes,write_bytes",
+                "sieve,all,1MiB,1048576,3000,0,0.000000,300000,0,0.000000,3000,300000",
+                "sieve,second-hit,1MiB,1048576,3000,0,0.000000,300000,0,0.000000,24,2400",
+            ]
         );
     }
 

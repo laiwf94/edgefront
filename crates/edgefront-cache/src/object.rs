@@ -11,6 +11,7 @@ use crate::cache_control::CacheControl;
 use crate::encoding::{self, Coding};
 use crate::headers::{EntityTag, field_list};
 use crate::policy::Freshness;
+use crate::store::admission::HeldBack;
 
 /// The primary cache key: lower-cased host followed by the request target.
 pub type Key = Arc<str>;
@@ -213,12 +214,16 @@ fn normalized(headers: &HeaderMap, name: &HeaderName) -> Option<String> {
 #[derive(Debug, Clone, Default)]
 pub struct Entry {
     pub variants: Vec<Arc<CachedObject>>,
+    /// Set while the disk tier's admission filter keeps this entry in
+    /// memory only ([`crate::store::admission`]).
+    pub held_back: HeldBack,
 }
 
 impl Entry {
     pub fn single(obj: Arc<CachedObject>) -> Self {
         Entry {
             variants: vec![obj],
+            held_back: HeldBack::default(),
         }
     }
 
@@ -297,7 +302,10 @@ impl Entry {
                     .iter()
                     .any(|s| s.coding == Some(Coding::Identity) && s.same_group(v))
         });
-        Entry { variants: kept }
+        Entry {
+            variants: kept,
+            held_back: HeldBack::default(),
+        }
     }
 
     /// A copy with `derived`, compressed from `source`, added in place of
@@ -320,7 +328,10 @@ impl Entry {
             .cloned()
             .collect();
         variants.extend(derived.iter().cloned());
-        Some(Entry { variants })
+        Some(Entry {
+            variants,
+            held_back: HeldBack::default(),
+        })
     }
 
     pub fn size(&self) -> usize {

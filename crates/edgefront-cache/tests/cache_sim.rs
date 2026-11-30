@@ -54,9 +54,9 @@ fn replays_an_oracle_general_file() {
         .map(|l| l.split(',').collect())
         .collect();
     assert_eq!(rows.len(), 12);
-    let hits = |row: &[&str]| row[4].parse::<u64>().unwrap();
+    let hits = |row: &[&str]| row[5].parse::<u64>().unwrap();
     for row in &rows {
-        assert_eq!(row[3], "60000");
+        assert_eq!(row[4], "60000");
         // Only the hot set can hit: at most its share, less its first misses.
         assert!(hits(row) <= 20_000 - 100, "{row:?}");
     }
@@ -76,8 +76,47 @@ fn replays_an_oracle_general_file() {
     // at 256 KiB it keeps nearly all of the hot set, and writes under 40%
     // of what LRU writes.
     assert!(hits(&rows[9]) > 19_500, "{:?}", rows[9]);
-    let writes = |row: &[&str]| row[9].parse::<u64>().unwrap();
+    let writes = |row: &[&str]| row[10].parse::<u64>().unwrap();
     assert!(writes(&rows[9]) * 5 < writes(&rows[3]) * 2, "{rows:?}");
+}
+
+/// The second-hit admission filter on the same scan: no one-hit object is
+/// ever stored, so even LRU keeps the hot set at 256 KiB, writing little
+/// more than the hot set and the filter's false positives.
+#[test]
+fn second_hit_admission_keeps_scans_out() {
+    let path = dir().join("admit.oracleGeneral");
+    let bytes: Vec<u8> = workload().iter().flat_map(oracle_record).collect();
+    std::fs::write(&path, bytes).unwrap();
+    let out = bin()
+        .args([
+            "--sizes",
+            "256KiB",
+            "-p",
+            "lru",
+            "--admission",
+            "all,second-hit",
+            "--admission-window",
+            "100000",
+            "--output",
+            "json",
+        ])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let (all, second) = (&v["results"][0], &v["results"][1]);
+    assert_eq!(all["admission"], "all");
+    assert_eq!(second["admission"], "second-hit");
+    let n = |r: &serde_json::Value, k: &str| r[k].as_u64().unwrap();
+    assert_eq!(n(all, "hits"), 0, "LRU loses the hot set to the scan");
+    // Every hot object misses twice, once to be seen and once to be stored.
+    assert_eq!(n(second, "hits"), 19_800);
+    assert_eq!(n(all, "writes"), 60_000);
+    // The hot set, and under 1% of the 40,000 scanned objects let in by
+    // the Bloom filters' false positives.
+    assert!(n(second, "writes") < 100 + 400, "{second}");
 }
 
 #[test]

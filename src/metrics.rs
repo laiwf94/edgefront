@@ -285,6 +285,18 @@ impl Metrics {
             "Disk tier writes skipped because the queue was full.",
             get(&s.disk_queue_full),
         );
+        counter(
+            &mut out,
+            "cachet_disk_held_back_total",
+            "Stored objects the admission filter kept off disk on their first request.",
+            get(&s.disk_held_back),
+        );
+        counter(
+            &mut out,
+            "cachet_disk_admitted_late_total",
+            "Held-back objects written to disk once they were requested again.",
+            get(&s.disk_admitted_late),
+        );
         gauge(
             &mut out,
             "cachet_memory_bytes",
@@ -438,6 +450,8 @@ mod tests {
                 path: dir.0.clone(),
                 max_bytes: 1 << 20,
                 queue: 4,
+                admission: crate::store::admission::AdmissionKind::SecondHit,
+                admission_window: 1_000,
             }),
             ..CacheSettings::default()
         })
@@ -471,6 +485,7 @@ mod tests {
         assert!(text.contains("cachet_request_duration_seconds_count 3"));
         assert!(text.contains("cachet_origin_up{origin=\"primary\"} 1"));
         assert!(text.contains("cachet_disk_objects 0"));
+        assert!(text.contains("cachet_disk_held_back_total 0"));
         assert!(text.contains("cachet_origin_fetches_in_flight 2"));
         assert_eq!(m.requests(Outcome::Hit), 1);
     }

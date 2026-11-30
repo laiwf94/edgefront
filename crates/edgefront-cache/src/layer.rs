@@ -1593,7 +1593,7 @@ impl Fill {
                     freshness,
                     &HeaderMap::new(),
                 ));
-                shared.cache.store_limited(
+                shared.cache.store_streamed(
                     slice::slice_key(&key, index),
                     obj,
                     &HeaderMap::new(),
@@ -1648,7 +1648,7 @@ impl Fill {
                 Ok(Ok(())) => {
                     shared
                         .cache
-                        .store_limited(key, head, &client_headers, epoch, max_variants);
+                        .store_streamed(key, head, &client_headers, epoch, max_variants);
                     progress.end(End::Complete(None));
                 }
                 Ok(Err(why)) => progress.end(End::Aborted(why.into())),

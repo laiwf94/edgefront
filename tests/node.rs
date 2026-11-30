@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use cachet::config::Secrets;
 use cachet::node;
-use common::{TOKEN, TestOrigin, handler, http, node_config, reply, secrets};
+use common::{Scratch, TOKEN, TestOrigin, handler, http, node_config, reply, secrets};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -220,6 +220,50 @@ async fn the_eviction_policy_switches_while_the_node_serves() {
     .await;
     assert_eq!(off.status, 403);
     n.shutdown().await;
+}
+
+#[tokio::test]
+async fn second_hit_admission_writes_only_objects_requested_again() {
+    let o = TestOrigin::start(handler(|_, _| {
+        reply(200, &[("cache-control", "max-age=60")], "page")
+    }))
+    .await;
+    let dir = Scratch::new("admission");
+    let disk = format!(
+        "[cache.disk]\npath = \"{}\"\nmax_bytes = 100000000\nadmission = \"second-hit\"\nadmission_window = 1000\n",
+        dir.0.join("cache").display()
+    );
+    let n = node::start(&node_config("edge-a", &[o.addr], &disk), &secrets())
+        .await
+        .unwrap();
+    let p = n.proxy_addr;
+    for i in 0..10 {
+        let got = http("GET", p, &format!("/p/{i}"), &[], "").await;
+        assert!(got.cache_status().contains("fwd=miss"));
+    }
+    // Three are requested again: memory hits, which queue their writes.
+    for i in 0..3 {
+        let got = http("GET", p, &format!("/p/{i}"), &[], "").await;
+        assert!(got.cache_status().starts_with("edge-a; hit"));
+    }
+    let cache = &n.proxy.cache;
+    cache.flush().await;
+    assert_eq!(o.hits(), 10);
+    assert_eq!(cache.memory().len(), 10);
+    let disk = cache.disk().unwrap();
+    assert_eq!(disk.len(), 3);
+    assert!((0..3).all(|i| disk.contains(&format!("example.com/p/{i}"))));
+    let m = http("GET", n.admin_addr, "/metrics", &[], "").await;
+    let text = String::from_utf8_lossy(&m.body);
+    for line in [
+        "cachet_disk_writes_total 3",
+        "cachet_disk_held_back_total 10",
+        "cachet_disk_admitted_late_total 3",
+    ] {
+        assert!(text.contains(line), "{line} missing from:\n{text}");
+    }
+    n.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir.0);
 }
 
 #[tokio::test]
