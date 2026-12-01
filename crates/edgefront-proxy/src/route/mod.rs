@@ -22,6 +22,7 @@
 //! client address. [`policy::RoutePolicy`] lays a route's own timeout,
 //! retry, header and host settings over its cluster's defaults.
 
+mod dfa;
 mod host;
 pub mod matcher;
 pub mod policy;
@@ -30,9 +31,47 @@ pub mod split;
 pub mod tree;
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 
 pub use host::normalize_host;
 use prefix::PrefixTree;
+
+/// A fast hash for host names: eight bytes per round of rotate, xor and
+/// multiply, then a final mix (MurmurHash3's) so every input bit reaches
+/// the low bits the table indexes with. The std default, SipHash, costs
+/// several times more on a 20 to 30 byte host. Flooding is not a concern:
+/// the maps are built from config and only read per request, so a crafted
+/// host can at worst probe one group of slots.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct HostHasher(u64);
+
+impl Hasher for HostHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        let (chunks, tail) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            let word = u64::from_le_bytes(*chunk);
+            self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(K);
+        }
+        if !tail.is_empty() {
+            let mut last = [0u8; 8];
+            last[..tail.len()].copy_from_slice(tail);
+            let word = u64::from_le_bytes(last) ^ ((tail.len() as u64) << 59);
+            self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(K);
+        }
+    }
+
+    fn finish(&self) -> u64 {
+        let mut h = self.0;
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+        h ^ (h >> 33)
+    }
+}
+
+type HostMap = HashMap<Box<str>, usize, BuildHasherDefault<HostHasher>>;
 
 /// Picks a virtual host for a normalised request host: an exact name, else
 /// the longest `*.suffix` wildcard, else `*`. Shared by [`Router`] and
@@ -40,10 +79,10 @@ use prefix::PrefixTree;
 #[derive(Debug, Clone)]
 pub(crate) struct HostIndex {
     /// Virtual hosts by exact host name.
-    exact: HashMap<Box<str>, usize>,
+    exact: HostMap,
     /// Wildcard virtual hosts by suffix, dot included: `*.example.com` is
     /// stored under `.example.com`.
-    suffixes: HashMap<Box<str>, usize>,
+    suffixes: HostMap,
     /// The shortest and longest key in `suffixes`, so a lookup only probes
     /// host suffixes that could be there.
     suffix_lens: (usize, usize),
@@ -56,8 +95,8 @@ pub(crate) struct HostIndex {
 impl Default for HostIndex {
     fn default() -> Self {
         Self {
-            exact: HashMap::new(),
-            suffixes: HashMap::new(),
+            exact: HostMap::default(),
+            suffixes: HostMap::default(),
             suffix_lens: (usize::MAX, 0),
             any: None,
             count: 0,
@@ -185,6 +224,39 @@ impl<T> Router<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
+
+    fn host_hash(bytes: &[u8]) -> u64 {
+        let mut h = HostHasher::default();
+        h.write(bytes);
+        h.finish()
+    }
+
+    /// Hosts that differ in one byte anywhere spread over the low bits a
+    /// table indexes with, and trailing zero bytes still count.
+    #[test]
+    fn host_hash_spreads_similar_names() {
+        for bits in [6u32, 10] {
+            let mask = (1u64 << bits) - 1;
+            let mut seen = HashSet::new();
+            for n in 0..(4u64 << bits) {
+                seen.insert(host_hash(format!("svc{n}.example.com").as_bytes()) & mask);
+            }
+            // Four keys per slot leave about 2% of slots empty.
+            assert!(
+                seen.len() as u64 * 100 >= (mask + 1) * 95,
+                "{bits}: {}",
+                seen.len()
+            );
+        }
+        assert_ne!(host_hash(b"abcdefgh"), host_hash(b"abcdefgh\0"));
+        assert_ne!(host_hash(b"a"), host_hash(b"a\0"));
+        assert_ne!(host_hash(b""), host_hash(b"\0"));
+        assert_eq!(
+            host_hash(b"shop.example.com"),
+            host_hash(b"shop.example.com")
+        );
+    }
 
     /// steer's TestMatch, case for case.
     #[test]

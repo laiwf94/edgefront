@@ -47,6 +47,8 @@ use http::Method;
 use http::header::{HeaderMap, HeaderName};
 use regex::bytes::{Regex, RegexBuilder};
 
+use super::dfa::AsciiDfa;
+
 /// The largest compiled regex program, in bytes, a matcher accepts. A
 /// route pattern is short; this is far above any sensible one and far
 /// below what would hurt a node.
@@ -96,7 +98,35 @@ enum Pattern {
     /// Compiled to an escaped literal, so the search is the regex crate's
     /// substring search, ASCII case folding included.
     Contains(Regex),
-    Regex(Regex),
+    Regex(Box<FullRegex>),
+}
+
+/// A whole-value regex: a small DFA for ASCII values when the pattern is
+/// in its subset (see [`super::dfa`]), and the regex crate for the rest.
+/// The DFA is one allocation of a few hundred bytes, so a regex route that
+/// no recent request used costs a handful of cache misses rather than the
+/// regex crate's few dozen (docs/benchmarks/routing.md).
+#[derive(Debug, Clone)]
+struct FullRegex {
+    ascii: Option<AsciiDfa>,
+    regex: Regex,
+}
+
+impl FullRegex {
+    fn new(pattern: &str, ignore_case: bool) -> Result<Self, MatchError> {
+        let regex = full_regex(pattern, ignore_case)?;
+        Ok(Self {
+            ascii: AsciiDfa::new(pattern, ignore_case),
+            regex,
+        })
+    }
+
+    fn is_match(&self, value: &[u8]) -> bool {
+        match &self.ascii {
+            Some(dfa) if value.is_ascii() => dfa.matches(value),
+            _ => self.regex.is_match(value),
+        }
+    }
 }
 
 /// A test on a string value: exact, prefix, suffix, contains or regex,
@@ -130,7 +160,7 @@ impl StringMatcher {
                     .map_err(|e| MatchError(format!("contains {pattern:?}: {e}")))?;
                 Pattern::Contains(re)
             }
-            StringKind::Regex => Pattern::Regex(full_regex(pattern, ignore_case)?),
+            StringKind::Regex => Pattern::Regex(Box::new(FullRegex::new(pattern, ignore_case)?)),
         };
         Ok(Self {
             pattern,
@@ -156,7 +186,8 @@ impl StringMatcher {
             Pattern::Exact(p) => eq(value, p),
             Pattern::Prefix(p) => value.len() >= p.len() && eq(&value[..p.len()], p),
             Pattern::Suffix(p) => value.len() >= p.len() && eq(&value[value.len() - p.len()..], p),
-            Pattern::Contains(re) | Pattern::Regex(re) => re.is_match(value),
+            Pattern::Contains(re) => re.is_match(value),
+            Pattern::Regex(re) => re.is_match(value),
         }
     }
 }
@@ -537,7 +568,18 @@ impl RequestMatch {
     pub fn matches(&self, req: &RequestView<'_>) -> bool {
         self.method.as_ref().is_none_or(|m| m.matches(req.method))
             && self.path.as_ref().is_none_or(|p| p.matches(req.path))
-            && self.headers.iter().all(|h| h.matches(req.headers))
+            && self.matches_headers_and_query(req)
+    }
+
+    /// As [`RequestMatch::matches`] for a request whose path is already
+    /// known to pass: the method, headers and query only.
+    pub(crate) fn matches_beside_path(&self, req: &RequestView<'_>) -> bool {
+        self.method.as_ref().is_none_or(|m| m.matches(req.method))
+            && self.matches_headers_and_query(req)
+    }
+
+    fn matches_headers_and_query(&self, req: &RequestView<'_>) -> bool {
+        self.headers.iter().all(|h| h.matches(req.headers))
             && (self.query.is_empty() || {
                 let query = req.query();
                 self.query.iter().all(|q| q.matches(query))

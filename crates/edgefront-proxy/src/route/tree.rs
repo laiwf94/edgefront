@@ -24,22 +24,45 @@
 //! no path outside that prefix could match it, so skipping the routes
 //! filed elsewhere never changes the answer. The proptest below checks
 //! exactly that against a linear first-match over random route sets.
+//!
+//! ## Layout
+//!
+//! A lookup over a large table mostly waits on memory: a uniform stream
+//! over 10,000 routes comes back to any one route about once every 10,000
+//! requests, so whatever a lookup touches is cold (docs/benchmarks/
+//! routing.md). The tree is therefore built with ordinary maps and tries,
+//! then laid out flat in a few arrays shared by every virtual host:
+//!
+//! - **Nodes**, 32 bytes each, two to a cache line, in breadth-first order
+//!   so a node's children sit side by side. A node holds its edge label
+//!   (inline when it is at most 8 bytes, which is most of them), where its
+//!   children start and how many there are, and its two candidate lists:
+//!   routes filed under exactly this path and under it as a prefix. Exact
+//!   paths are nodes of the same trie, so one walk finds both kinds.
+//! - **First bytes** of every node's label, parallel to the nodes, so
+//!   picking a child reads one short run of bytes.
+//! - **Candidates**: a list of one is kept in the node itself; longer ones
+//!   are runs in one shared array.
+//!
+//! Each candidate also records how much of its route is left to test once
+//! the walk has reached it. A case-sensitive exact or prefix path is proven
+//! by where the route was filed, so a route with nothing else (most of
+//! them) matches without its conditions being read at all, and one with a
+//! method, header or query test skips the path comparison.
 
-use std::collections::HashMap;
+use std::collections::VecDeque;
 
 use super::matcher::{PathKind, PathMatcher, RequestMatch, RequestView};
-use super::prefix::PrefixTree;
+use super::prefix::{NodeRef, PrefixTree};
 use super::{HostIndex, normalize_host};
 
-/// Positions of routes in config order, ascending.
-type Candidates = Vec<u32>;
-
+/// The routes filed under one trie node while building.
 #[derive(Debug, Clone, Default)]
-struct VirtualHost {
-    /// Routes whose path must equal the key.
-    exact: HashMap<Box<[u8]>, Candidates>,
-    /// Routes whose path must start with the key.
-    prefixes: PrefixTree<Candidates>,
+struct Lists {
+    /// Routes whose path must equal the node's path.
+    exact: Vec<u32>,
+    /// Routes whose path must start with it.
+    prefix: Vec<u32>,
 }
 
 /// Where a route is filed inside its virtual host.
@@ -49,13 +72,52 @@ enum Key {
     Prefix(Box<[u8]>),
 }
 
+/// The bits of a candidate that hold its route's config position.
+const POSITION: u32 = (1 << 30) - 1;
+/// Test every condition, the path included.
+const CHECK_ALL: u32 = 0;
+/// The path is proven by where the route is filed: test the rest.
+const CHECK_REST: u32 = 1 << 30;
+/// The path is proven and there is nothing else: the route matches.
+const CHECK_NONE: u32 = 2 << 30;
+
+/// A candidate list: empty, one candidate held inline in `first`, or
+/// `len` candidates from `first` in [`RouteTree::candidates`].
+#[derive(Debug, Clone, Copy, Default)]
+struct List {
+    first: u32,
+    len: u32,
+}
+
+/// A trie node in the flat layout.
+#[derive(Debug, Clone, Copy, Default)]
+struct Node {
+    label_len: u16,
+    children_len: u16,
+    /// The index of the first child in [`RouteTree::nodes`].
+    children: u32,
+    /// The label's bytes when it is at most 8 bytes long; otherwise
+    /// where it starts in [`RouteTree::labels`], as a little-endian u64.
+    label: [u8; 8],
+    exact: List,
+    prefix: List,
+}
+
 /// An immutable route table with header, query, method and regex
 /// matchers, safe to share between threads. `T` is what a route resolves
 /// to.
 #[derive(Debug, Clone)]
 pub struct RouteTree<T> {
     hosts: HostIndex,
-    vhosts: Vec<VirtualHost>,
+    /// The root node of each virtual host.
+    roots: Vec<u32>,
+    nodes: Vec<Node>,
+    /// The first byte of each node's label, parallel to `nodes`.
+    firsts: Vec<u8>,
+    /// Labels longer than 8 bytes.
+    labels: Vec<u8>,
+    /// Candidate lists longer than one.
+    candidates: Vec<u32>,
     routes: Vec<(RequestMatch, T)>,
 }
 
@@ -66,32 +128,112 @@ impl<T> RouteTree<T> {
     ///
     /// # Panics
     ///
-    /// With more than `u32::MAX` routes.
+    /// With more than 2^30 routes, or a virtual host whose trie needs
+    /// more than `u32::MAX` nodes.
     pub fn new<I, H>(routes: I) -> Self
     where
         I: IntoIterator<Item = (H, RequestMatch, T)>,
         H: AsRef<str>,
     {
-        let mut tree = Self {
-            hosts: HostIndex::default(),
-            vhosts: Vec::new(),
-            routes: Vec::new(),
-        };
+        let mut hosts = HostIndex::default();
+        let mut tries: Vec<PrefixTree<Lists>> = Vec::new();
+        let mut all = Vec::new();
         for (host, matcher, target) in routes {
-            let at = u32::try_from(tree.routes.len()).expect("at most u32::MAX routes");
-            let (vhost, new) = tree.hosts.insert(host.as_ref());
+            let at = u32::try_from(all.len())
+                .ok()
+                .filter(|&at| at <= POSITION)
+                .expect("at most 2^30 routes");
+            let (vhost, new) = hosts.insert(host.as_ref());
             if new {
-                tree.vhosts.push(VirtualHost::default());
+                tries.push(PrefixTree::default());
             }
-            let vhost = &mut tree.vhosts[vhost];
-            let list = match index_key(matcher.path.as_ref()) {
-                Key::Exact(path) => vhost.exact.entry(path).or_default(),
-                Key::Prefix(prefix) => vhost.prefixes.slot(&prefix).get_or_insert_default(),
+            let trie = &mut tries[vhost];
+            let key = index_key(matcher.path.as_ref());
+            let candidate = at | check(&matcher);
+            let lists = match &key {
+                Key::Exact(path) | Key::Prefix(path) => trie.slot(path).get_or_insert_default(),
             };
-            list.push(at);
-            tree.routes.push((matcher, target));
+            match key {
+                Key::Exact(_) => lists.exact.push(candidate),
+                Key::Prefix(_) => lists.prefix.push(candidate),
+            }
+            all.push((matcher, target));
         }
+        let mut tree = Self {
+            hosts,
+            roots: Vec::with_capacity(tries.len()),
+            nodes: Vec::new(),
+            firsts: Vec::new(),
+            labels: Vec::new(),
+            candidates: Vec::new(),
+            routes: all,
+        };
+        for trie in &tries {
+            let root = tree.lay_out(trie.root());
+            tree.roots.push(root);
+        }
+        tree.nodes.shrink_to_fit();
+        tree.firsts.shrink_to_fit();
+        tree.labels.shrink_to_fit();
+        tree.candidates.shrink_to_fit();
         tree
+    }
+
+    /// Appends the trie under `root` breadth first, so each node's
+    /// children are adjacent, and returns the root's index.
+    fn lay_out(&mut self, root: NodeRef<'_, Lists>) -> u32 {
+        let index = |n: usize| u32::try_from(n).expect("at most u32::MAX nodes");
+        let at = index(self.nodes.len());
+        self.nodes.push(Node::default());
+        self.firsts.push(0);
+        let mut queue = VecDeque::from([(root, at)]);
+        while let Some((node, at)) = queue.pop_front() {
+            let children = index(self.nodes.len());
+            for child in node.children() {
+                queue.push_back((child, index(self.nodes.len())));
+                self.nodes.push(Node::default());
+                self.firsts.push(child.label()[0]);
+            }
+            let label = node.label();
+            let packed = if label.len() <= 8 {
+                let mut bytes = [0u8; 8];
+                bytes[..label.len()].copy_from_slice(label);
+                bytes
+            } else {
+                let start = self.labels.len() as u64;
+                self.labels.extend_from_slice(label);
+                start.to_le_bytes()
+            };
+            let lists = node.value();
+            self.nodes[at as usize] = Node {
+                label_len: u16::try_from(label.len()).expect("a path label under 64 KiB"),
+                children_len: u16::try_from(node.children().len()).expect("at most 256 children"),
+                children,
+                label: packed,
+                exact: self.list(lists.map_or(&[][..], |l| &l.exact)),
+                prefix: self.list(lists.map_or(&[][..], |l| &l.prefix)),
+            };
+        }
+        at
+    }
+
+    fn list(&mut self, entries: &[u32]) -> List {
+        match entries {
+            [] => List::default(),
+            [one] => List {
+                first: *one,
+                len: 1,
+            },
+            many => {
+                let first =
+                    u32::try_from(self.candidates.len()).expect("at most u32::MAX candidates");
+                self.candidates.extend_from_slice(many);
+                List {
+                    first,
+                    len: u32::try_from(many.len()).expect("at most 2^30 routes"),
+                }
+            }
+        }
     }
 
     /// The first route, in config order, that matches the request. `host`
@@ -110,25 +252,67 @@ impl<T> RouteTree<T> {
     /// The config position of the route [`RouteTree::route_normalized`]
     /// picks.
     pub fn route_index(&self, host: &str, req: &RequestView<'_>) -> Option<usize> {
-        let vhost = &self.vhosts[self.hosts.get(host)?];
-        let path = req.path();
+        let root = self.roots[self.hosts.get(host)?];
+        let mut node = &self.nodes[root as usize];
+        let mut rest = req.path();
         let mut best = u32::MAX;
-        let mut scan = |list: &Candidates| {
-            for &at in list {
-                if at >= best {
-                    return;
-                }
-                if self.routes[at as usize].0.matches(req) {
-                    best = at;
-                    return;
-                }
-            }
-        };
-        if let Some(list) = vhost.exact.get(path) {
-            scan(list);
+        self.scan(node.prefix, req, &mut best);
+        loop {
+            let Some(&first) = rest.first() else {
+                self.scan(node.exact, req, &mut best);
+                break;
+            };
+            let children = node.children as usize;
+            let firsts = &self.firsts[children..children + usize::from(node.children_len)];
+            let Ok(i) = firsts.binary_search(&first) else {
+                break;
+            };
+            let child = &self.nodes[children + i];
+            let Some(after) = rest.strip_prefix(self.label(child)) else {
+                break;
+            };
+            node = child;
+            rest = after;
+            self.scan(node.prefix, req, &mut best);
         }
-        vhost.prefixes.for_each_prefix(path, &mut scan);
         (best != u32::MAX).then_some(best as usize)
+    }
+
+    /// The bytes on the edge into `node`.
+    fn label<'a>(&'a self, node: &'a Node) -> &'a [u8] {
+        let len = usize::from(node.label_len);
+        if len <= 8 {
+            &node.label[..len]
+        } else {
+            let start = u64::from_le_bytes(node.label) as usize;
+            &self.labels[start..][..len]
+        }
+    }
+
+    /// Tests the candidates in `list` that come before `best` in config
+    /// order, and lowers `best` to the first that matches.
+    #[inline]
+    fn scan(&self, list: List, req: &RequestView<'_>, best: &mut u32) {
+        let entries = match list.len {
+            0 => return,
+            1 => std::slice::from_ref(&list.first),
+            n => &self.candidates[list.first as usize..][..n as usize],
+        };
+        for &candidate in entries {
+            let at = candidate & POSITION;
+            if at >= *best {
+                return;
+            }
+            let matched = match candidate & !POSITION {
+                CHECK_NONE => true,
+                CHECK_REST => self.routes[at as usize].0.matches_beside_path(req),
+                _ => self.routes[at as usize].0.matches(req),
+            };
+            if matched {
+                *best = at;
+                return;
+            }
+        }
     }
 
     /// The target of the route at config position `at`.
@@ -144,6 +328,21 @@ impl<T> RouteTree<T> {
     /// Whether there are no routes, and so nothing matches.
     pub fn is_empty(&self) -> bool {
         self.routes.is_empty()
+    }
+}
+
+/// How much of a route a lookup must still test once it reaches the route
+/// where [`index_key`] filed it.
+fn check(m: &RequestMatch) -> u32 {
+    let path_proven = m
+        .path
+        .as_ref()
+        .is_none_or(|p| !p.ignore_case() && matches!(p.kind(), PathKind::Exact | PathKind::Prefix));
+    let nothing_else = m.method.is_none() && m.headers.is_empty() && m.query.is_empty();
+    match (path_proven, nothing_else) {
+        (true, true) => CHECK_NONE,
+        (true, false) => CHECK_REST,
+        (false, _) => CHECK_ALL,
     }
 }
 
@@ -380,6 +579,56 @@ mod tests {
     }
 
     #[test]
+    fn long_labels_and_exact_paths_share_one_trie() {
+        let t = RouteTree::new([
+            (
+                "*",
+                path(PathKind::Exact, "/very/long/exact/path", false),
+                0,
+            ),
+            ("*", path(PathKind::Prefix, "/very/long/prefix/", false), 1),
+            ("*", path(PathKind::Prefix, "/very/long/", false), 2),
+            ("*", path(PathKind::Exact, "/very/long/prefix/x", false), 3),
+            ("*", path(PathKind::Exact, "", false), 4),
+            ("*", path(PathKind::Prefix, "/", false), 5),
+        ]);
+        let none = HeaderMap::new();
+        let m = Method::GET;
+        let cases = [
+            ("/very/long/exact/path", Some(0)),
+            ("/very/long/exact/path/", Some(2)),
+            ("/very/long/exact/pat", Some(2)),
+            ("/very/long/prefix/x", Some(1)),
+            ("/very/long/prefi", Some(2)),
+            ("/very/lon", Some(5)),
+            ("", Some(4)),
+            ("x", None),
+        ];
+        for (p, want) in cases {
+            assert_eq!(t.route("a", &get(&m, p, &none)).copied(), want, "{p:?}");
+        }
+    }
+
+    #[test]
+    fn candidates_skip_what_their_filing_proves() {
+        let method = RequestMatch {
+            method: Some(MethodMatcher::new(["POST"]).unwrap()),
+            ..path(PathKind::Prefix, "/a", false)
+        };
+        assert_eq!(check(&RequestMatch::default()), CHECK_NONE);
+        assert_eq!(check(&path(PathKind::Exact, "/a", false)), CHECK_NONE);
+        assert_eq!(check(&path(PathKind::Prefix, "/a", false)), CHECK_NONE);
+        assert_eq!(check(&method), CHECK_REST);
+        assert_eq!(check(&path(PathKind::Prefix, "/a", true)), CHECK_ALL);
+        assert_eq!(check(&path(PathKind::Exact, "/a", true)), CHECK_ALL);
+        assert_eq!(check(&path(PathKind::Regex, "/a", false)), CHECK_ALL);
+        let t = RouteTree::new([("*", method, 0), ("*", RequestMatch::default(), 1)]);
+        let none = HeaderMap::new();
+        assert_eq!(t.route("a", &get(&Method::POST, "/ab", &none)), Some(&0));
+        assert_eq!(t.route("a", &get(&Method::GET, "/ab", &none)), Some(&1));
+    }
+
+    #[test]
     fn empty_tree_matches_nothing() {
         let t: RouteTree<u8> = RouteTree::new(Vec::<(&str, RequestMatch, u8)>::new());
         let none = HeaderMap::new();
@@ -461,10 +710,21 @@ mod tests {
         "yx.com",
     ];
 
-    /// Paths over a small alphabet, so routes and requests collide often.
+    /// Paths over a small alphabet, so routes and requests collide often,
+    /// with a long piece so some trie labels are over the 8 bytes a node
+    /// holds inline.
     fn path_text() -> impl Strategy<Value = String> {
         proptest::collection::vec(
-            prop::sample::select(vec!["/", "a", "b", "A", ".", "1"]),
+            prop::sample::select(vec![
+                "/",
+                "a",
+                "b",
+                "A",
+                ".",
+                "1",
+                "/segment-a",
+                "/segment-",
+            ]),
             0..5,
         )
         .prop_map(|parts| parts.concat())

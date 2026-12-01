@@ -83,30 +83,6 @@ impl<V> PrefixTree<V> {
         }
     }
 
-    /// Calls `f` with the value under every stored prefix of `key`,
-    /// shortest first.
-    pub(crate) fn for_each_prefix<'a>(&'a self, key: &[u8], mut f: impl FnMut(&'a V)) {
-        let mut node = &self.root;
-        let mut rest = key;
-        if let Some(v) = &node.value {
-            f(v);
-        }
-        while let Some(&first) = rest.first() {
-            let Ok(at) = node.firsts.binary_search(&first) else {
-                return;
-            };
-            let child = &node.children[at];
-            let Some(after) = rest.strip_prefix(&*child.label) else {
-                return;
-            };
-            if let Some(v) = &child.value {
-                f(v);
-            }
-            node = child;
-            rest = after;
-        }
-    }
-
     /// The value stored under the longest prefix of `key`, if any.
     pub(crate) fn longest_prefix(&self, key: &[u8]) -> Option<&V> {
         let mut node = &self.root;
@@ -127,6 +103,42 @@ impl<V> PrefixTree<V> {
             rest = after;
         }
         best
+    }
+}
+
+impl<V> PrefixTree<V> {
+    /// The root, for walking the trie's shape (an empty label).
+    pub(crate) fn root(&self) -> NodeRef<'_, V> {
+        NodeRef(&self.root)
+    }
+}
+
+/// A read-only view of one node, for code that lays the trie out anew.
+#[derive(Debug)]
+pub(crate) struct NodeRef<'a, V>(&'a Node<V>);
+
+impl<V> Clone for NodeRef<'_, V> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<V> Copy for NodeRef<'_, V> {}
+
+impl<'a, V> NodeRef<'a, V> {
+    /// The bytes on the edge from the parent.
+    pub(crate) fn label(self) -> &'a [u8] {
+        &self.0.label
+    }
+
+    /// The value stored under the path to this node.
+    pub(crate) fn value(self) -> Option<&'a V> {
+        self.0.value.as_ref()
+    }
+
+    /// The children, by the first byte of their labels, ascending.
+    pub(crate) fn children(self) -> impl ExactSizeIterator<Item = NodeRef<'a, V>> {
+        self.0.children.iter().map(NodeRef)
     }
 }
 
@@ -204,26 +216,19 @@ mod tests {
     }
 
     #[test]
-    fn visits_every_stored_prefix_shortest_first() {
-        let t = tree(&[
-            ("/abcdef", 1),
-            ("/abc", 2),
-            ("", 3),
-            ("/abx", 4),
-            ("/ab", 5),
-        ]);
-        let seen = |key: &[u8]| {
-            let mut v = Vec::new();
-            t.for_each_prefix(key, |&x| v.push(x));
-            v
-        };
-        assert_eq!(seen(b"/abcdefg"), [3, 5, 2, 1]);
-        assert_eq!(seen(b"/abcd"), [3, 5, 2]);
-        assert_eq!(seen(b"/abxx"), [3, 5, 4]);
-        assert_eq!(seen(b"/a"), [3]);
-        assert_eq!(seen(b""), [3]);
-        let empty: PrefixTree<u32> = PrefixTree::default();
-        empty.for_each_prefix(b"/x", |_| panic!("no values stored"));
+    fn node_views_show_the_shape() {
+        let t = tree(&[("/ab", 1), ("/ac", 2), ("/b", 3)]);
+        let root = t.root();
+        assert_eq!(root.label(), b"");
+        assert_eq!(root.value(), None);
+        let slash: Vec<_> = root.children().collect();
+        assert_eq!(slash.len(), 1);
+        assert_eq!(slash[0].label(), b"/");
+        let below: Vec<_> = slash[0].children().map(|n| n.label()).collect();
+        assert_eq!(below, [&b"a"[..], b"b"]);
+        let a = slash[0].children().next().unwrap();
+        let leaves: Vec<_> = a.children().map(|n| (n.label(), n.value())).collect();
+        assert_eq!(leaves, [(&b"b"[..], Some(&1)), (&b"c"[..], Some(&2))]);
     }
 
     #[test]
