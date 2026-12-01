@@ -1,9 +1,11 @@
 //! The `cache_sim` command line: replays a trace through policies at cache
 //! sizes and prints one result per (policy, size).
 
+use std::cell::Cell;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::rc::Rc;
 
 use serde::Serialize;
 
@@ -30,6 +32,12 @@ cache size, and prints hit ratio, byte hit ratio and writes per pair.
       --admission-window N
                         first sightings the second-hit filter remembers per
                         window (default 1000000)
+      --admission-bypass SIZE
+                        objects larger than SIZE skip the second-hit filter
+                        and are stored on their first request, as the
+                        store's slices of large responses are (default
+                        8MiB, the cache's max_object_bytes; none for no
+                        bypass)
       --format F        oracleGeneral or csv (default: csv when the name
                         contains .csv, else oracleGeneral)
       --columns SPEC    CSV columns, 1-based (default time=1,id=2,size=3;
@@ -37,6 +45,9 @@ cache size, and prints hit ratio, byte hit ratio and writes per pair.
       --delimiter C     CSV delimiter: one character, tab or space (default ,)
       --header          the CSV's first line is a header
       --ignore-size     count every object as 1 byte
+      --max-size SIZE   skip requests for more than SIZE bytes, before any
+                        simulation or footprint sees them; oracleGeneral
+                        traces mark an unknown size as 4294967295
       --limit N         replay at most the first N requests
       --threads N       worker threads (default: the CPUs available)
       --output F        table, csv or json (default table)
@@ -95,11 +106,21 @@ pub struct Options {
     pub policies: Vec<&'static str>,
     pub admissions: Vec<AdmissionKind>,
     pub admission_window: u64,
+    /// Objects larger than this skip the second-hit filter; `None` lets
+    /// none through.
+    pub admission_bypass: Option<u64>,
     pub ignore_size: bool,
+    /// Requests for more bytes than this are skipped.
+    pub max_size: Option<u64>,
     pub limit: Option<u64>,
     pub threads: usize,
     pub output: Output,
 }
+
+/// The default `--admission-bypass`: the cache's default
+/// `max_object_bytes`, above which it stores a response as slices, and
+/// slices skip the admission filter.
+pub const DEFAULT_ADMISSION_BYPASS: u64 = 8 << 20;
 
 /// Parses the command line. `Ok(None)` asks for the usage text.
 pub fn parse(args: &[String]) -> Result<Option<Options>, Error> {
@@ -108,11 +129,13 @@ pub fn parse(args: &[String]) -> Result<Option<Options>, Error> {
     let mut policies: Vec<&'static str> = POLICIES.to_vec();
     let mut admissions = vec![AdmissionKind::All];
     let mut admission_window = admission::DEFAULT_WINDOW;
+    let mut admission_bypass = Some(DEFAULT_ADMISSION_BYPASS);
     let mut format = None;
     let mut columns = None;
     let mut delimiter = b',';
     let mut header = false;
     let mut ignore_size = false;
+    let mut max_size = None;
     let mut limit = None;
     let mut threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     let mut output = Output::Table;
@@ -130,6 +153,19 @@ pub fn parse(args: &[String]) -> Result<Option<Options>, Error> {
             "-p" | "--policies" => policies = parse_policies(value(arg)?)?,
             "--admission" => admissions = parse_admissions(value(arg)?)?,
             "--admission-window" => admission_window = count(arg, value(arg)?)?,
+            "--admission-bypass" => {
+                admission_bypass = match value(arg)? {
+                    "none" => None,
+                    v => match parse_size(v) {
+                        Some(Size::Bytes(b)) => Some(b),
+                        _ => {
+                            return Err(usage(format!(
+                                "--admission-bypass takes a size in bytes or none, not `{v}`"
+                            )));
+                        }
+                    },
+                }
+            }
             "--format" => {
                 format = Some(match value(arg)?.to_ascii_lowercase().as_str() {
                     "oraclegeneral" | "oracle" => "oracle",
@@ -148,6 +184,17 @@ pub fn parse(args: &[String]) -> Result<Option<Options>, Error> {
             }
             "--header" => header = true,
             "--ignore-size" => ignore_size = true,
+            "--max-size" => {
+                let v = value(arg)?;
+                match parse_size(v) {
+                    Some(Size::Bytes(b)) => max_size = Some(b),
+                    _ => {
+                        return Err(usage(format!(
+                            "--max-size takes a size in bytes, not `{v}`"
+                        )));
+                    }
+                }
+            }
             "--limit" => limit = Some(count(arg, value(arg)?)?),
             "--threads" => threads = count(arg, value(arg)?)? as usize,
             "--output" => {
@@ -204,7 +251,9 @@ pub fn parse(args: &[String]) -> Result<Option<Options>, Error> {
         policies,
         admissions,
         admission_window,
+        admission_bypass,
         ignore_size,
+        max_size,
         limit,
         threads: threads.max(1),
         output,
@@ -316,16 +365,33 @@ pub struct Report {
     pub trace: String,
     pub requests: u64,
     pub elapsed_secs: f64,
+    /// Requests over `--max-size`, skipped and not counted in `requests`.
+    pub skipped: u64,
     /// Present when a size was a share of it.
     pub footprint: Option<Footprint>,
     pub results: Vec<Row>,
 }
 
-fn open(opts: &Options) -> Result<Trace, Error> {
+/// Opens the trace as `opts` reads it, counting the requests `--max-size`
+/// skips in `skipped`.
+fn open(opts: &Options, skipped: &Rc<Cell<u64>>) -> Result<Trace, Error> {
     let t = trace::open(&opts.trace, &opts.format)
         .map_err(|e| Error::Run(format!("{}: {e}", opts.trace.display())))?;
     let t: Trace = match opts.limit {
         Some(n) => Box::new(t.take(n as usize)),
+        None => t,
+    };
+    let t: Trace = match opts.max_size {
+        Some(max) => {
+            let skipped = Rc::clone(skipped);
+            Box::new(t.filter(move |r| match r {
+                Ok(r) if r.size > max => {
+                    skipped.set(skipped.get() + 1);
+                    false
+                }
+                _ => true,
+            }))
+        }
         None => t,
     };
     Ok(if opts.ignore_size {
@@ -340,7 +406,7 @@ pub fn simulate(opts: &Options) -> Result<Report, Error> {
     let name = |p: &Path| p.display().to_string();
     let read_err = |e: io::Error| Error::Run(format!("{}: {e}", name(&opts.trace)));
     let footprint = if opts.sizes.iter().any(|(_, s)| matches!(s, Size::Share(_))) {
-        Some(super::footprint(open(opts)?).map_err(read_err)?)
+        Some(super::footprint(open(opts, &Rc::default())?).map_err(read_err)?)
     } else {
         None
     };
@@ -357,18 +423,18 @@ pub fn simulate(opts: &Options) -> Result<Report, Error> {
                     }
                 };
                 let p = super::policy(policy, capacity).expect("policies are checked when parsed");
-                sims.push(Simulation::with_admission(
-                    p,
-                    capacity,
-                    admission,
-                    opts.admission_window,
-                ));
+                let sim = Simulation::with_admission(p, capacity, admission, opts.admission_window);
+                sims.push(match opts.admission_bypass {
+                    Some(b) => sim.bypassing_above(b),
+                    None => sim,
+                });
                 labels.push(label);
             }
         }
     }
+    let skipped = Rc::default();
     let Replay { requests, elapsed } =
-        super::replay(open(opts)?, &mut sims, opts.threads).map_err(read_err)?;
+        super::replay(open(opts, &skipped)?, &mut sims, opts.threads).map_err(read_err)?;
     let results = sims
         .into_iter()
         .zip(labels)
@@ -386,6 +452,7 @@ pub fn simulate(opts: &Options) -> Result<Report, Error> {
         trace: name(&opts.trace),
         requests,
         elapsed_secs: elapsed.as_secs_f64(),
+        skipped: skipped.get(),
         footprint,
         results,
     })
@@ -454,6 +521,9 @@ fn write_table(report: &Report, out: &mut dyn Write) -> io::Result<()> {
         report.results.len(),
         report.elapsed_secs,
     )?;
+    if report.skipped > 0 {
+        writeln!(out, "skipped: {} requests over --max-size", report.skipped)?;
+    }
     if let Some(f) = report.footprint {
         writeln!(
             out,
@@ -598,6 +668,13 @@ mod tests {
         assert_eq!((o.limit, o.ignore_size), (None, false));
         assert_eq!(o.admissions, [AdmissionKind::All]);
         assert_eq!(o.admission_window, admission::DEFAULT_WINDOW);
+        assert_eq!(o.admission_bypass, Some(8 << 20));
+        assert_eq!(o.max_size, None);
+        assert_eq!(
+            DEFAULT_ADMISSION_BYPASS,
+            crate::config::CacheConfig::default().max_object_bytes,
+            "the bypass follows the size the cache starts slicing at"
+        );
 
         let o = opts(&[
             "t.txt",
@@ -623,7 +700,13 @@ mod tests {
             "second-hit, all,SECOND-HIT",
             "--admission-window",
             "500",
+            "--admission-bypass",
+            "1MiB",
+            "--max-size",
+            "4294967294",
         ]);
+        assert_eq!(o.max_size, Some(4_294_967_294));
+        assert_eq!(o.admission_bypass, Some(1 << 20));
         assert_eq!(o.policies, ["lru", "s3fifo"]);
         assert_eq!(o.admissions, [AdmissionKind::SecondHit, AdmissionKind::All]);
         assert_eq!(o.admission_window, 500);
@@ -660,6 +743,8 @@ mod tests {
             })
         ));
         assert!(parse(&args(&["--help"])).unwrap().is_none());
+        let o = opts(&["-s", "1", "t", "--admission-bypass", "none"]);
+        assert_eq!(o.admission_bypass, None);
     }
 
     #[test]
@@ -687,6 +772,18 @@ mod tests {
             (
                 &["t", "-s", "1", "--admission-window", "0"],
                 "--admission-window takes a whole number above 0, not `0`",
+            ),
+            (
+                &["t", "-s", "1", "--admission-bypass", "10%"],
+                "--admission-bypass takes a size in bytes or none, not `10%`",
+            ),
+            (
+                &["t", "-s", "1", "--max-size", "1%"],
+                "--max-size takes a size in bytes, not `1%`",
+            ),
+            (
+                &["t", "-s", "1", "--admission-bypass", "big"],
+                "--admission-bypass takes a size in bytes or none, not `big`",
             ),
             (
                 &["t", "-s", "1", "--format", "parquet"],
@@ -950,6 +1047,110 @@ mod tests {
                 "sieve,second-hit,1MiB,1048576,3000,0,0.000000,300000,0,0.000000,24,2400",
             ]
         );
+
+        // One-hit objects of 9 MiB, over the default bypass: written on
+        // their first request, as the store writes a large response's
+        // slices, unless the bypass is turned off or raised over them.
+        let large: Vec<Request> = (0..200u64)
+            .map(|i| Request {
+                time: i,
+                id: i,
+                size: 9 << 20,
+            })
+            .collect();
+        let path = write_trace("large.oracleGeneral", &large);
+        let writes = |extra: &[&str]| {
+            let mut a = args(&[
+                "-s",
+                "4GiB",
+                path.to_str().unwrap(),
+                "-p",
+                "lru",
+                "--admission",
+                "second-hit",
+                "--output",
+                "json",
+            ]);
+            a.extend(args(extra));
+            let (code, out, err) = run_str(&a);
+            assert_eq!(code, ExitCode::SUCCESS, "{err}");
+            let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+            v["results"][0]["writes"].as_u64().unwrap()
+        };
+        assert_eq!(writes(&[]), 200);
+        assert_eq!(writes(&["--admission-bypass", "8MiB"]), 200);
+        assert!(writes(&["--admission-bypass", "none"]) < 5);
+        assert!(writes(&["--admission-bypass", "16MiB"]) < 5);
+    }
+
+    #[test]
+    fn max_size_skips_placeholder_sizes() {
+        // Object 1 is asked for at its size and at oracleGeneral's
+        // placeholder for an unknown size; object 2 only at the placeholder.
+        const UNKNOWN: u64 = u32::MAX as u64;
+        let reqs: Vec<Request> = [(1, 100), (1, UNKNOWN), (2, UNKNOWN), (1, 100)]
+            .iter()
+            .enumerate()
+            .map(|(t, &(id, size))| Request {
+                time: t as u64,
+                id,
+                size,
+            })
+            .collect();
+        let path = write_trace("unknown.oracleGeneral", &reqs);
+        let run_json = |extra: &[&str]| {
+            let mut a = args(&["-s", "1MiB,50%", path.to_str().unwrap(), "-p", "lru"]);
+            a.extend(args(&["--output", "json"]));
+            a.extend(args(extra));
+            let (code, out, err) = run_str(&a);
+            assert_eq!(code, ExitCode::SUCCESS, "{err}");
+            serde_json::from_str::<serde_json::Value>(&out).unwrap()
+        };
+
+        // Read as it is, the stored 100 bytes answer a 4 GiB request.
+        let v = run_json(&[]);
+        assert_eq!(
+            (v["requests"].as_u64(), v["skipped"].as_u64()),
+            (Some(4), Some(0))
+        );
+        assert_eq!(v["results"][0]["hit_bytes"], UNKNOWN + 100);
+        assert_eq!(v["footprint"]["bytes"], UNKNOWN + 100);
+
+        let v = run_json(&["--max-size", "4294967294"]);
+        assert_eq!(
+            (v["requests"].as_u64(), v["skipped"].as_u64()),
+            (Some(2), Some(2))
+        );
+        let r = &v["results"][0];
+        assert_eq!(
+            (r["hits"].as_u64(), r["hit_bytes"].as_u64()),
+            (Some(1), Some(100))
+        );
+        assert_eq!(
+            (r["bytes"].as_u64(), r["writes"].as_u64()),
+            (Some(200), Some(1))
+        );
+        // The footprint is read through the same filter: one object of 100
+        // bytes, so 50% is a cache of 50 bytes, too small to hold it.
+        assert_eq!(v["footprint"]["objects"], 1);
+        assert_eq!(v["footprint"]["bytes"], 100);
+        assert_eq!(v["results"][1]["cache_bytes"], 50);
+        assert_eq!(v["results"][1]["hits"], 0);
+
+        let (code, out, _) = run_str(&args(&[
+            "-s",
+            "1MiB",
+            path.to_str().unwrap(),
+            "-p",
+            "lru",
+            "--max-size",
+            "1KiB",
+        ]));
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(
+            out.lines().nth(1),
+            Some("skipped: 2 requests over --max-size")
+        );
     }
 
     #[test]
@@ -1010,6 +1211,7 @@ mod tests {
             trace: "empty".into(),
             requests: 0,
             elapsed_secs: 0.0,
+            skipped: 0,
             footprint: None,
             results: Vec::new(),
         };

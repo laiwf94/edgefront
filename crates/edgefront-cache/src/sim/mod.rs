@@ -15,6 +15,9 @@
 //! then stands for the disk tier alone, and a first sighting is not stored
 //! anywhere, where the real store keeps it in memory and writes it on a
 //! memory hit; the byte hit ratio it loses is therefore an upper bound.
+//! An object over the bypass size (by default the cache's 8 MiB
+//! `max_object_bytes`, above which the store caches a response as slices,
+//! which skip the filter) is stored on its first request, as there.
 //!
 //! [`trace`] reads traces as a stream, one record at a time: libCacheSim's
 //! binary oracleGeneral format and CSV with configurable columns, either one
@@ -181,6 +184,9 @@ pub struct Simulation {
     pub policy: Box<dyn Policy>,
     /// The admission filter in front of the policy, if any.
     pub(crate) admission: Option<Doorkeeper<IdHasher>>,
+    /// Objects larger than this skip the admission filter and are stored
+    /// on their first request.
+    pub(crate) bypass_above: u64,
     pub stats: Stats,
 }
 
@@ -190,6 +196,7 @@ impl Simulation {
             capacity,
             policy,
             admission: None,
+            bypass_above: u64::MAX,
             stats: Stats::default(),
         }
     }
@@ -209,6 +216,14 @@ impl Simulation {
         sim
     }
 
+    /// Lets objects larger than `bytes` skip the admission filter, as the
+    /// store's streamed slices do (`Cache::store_streamed`): it caches a
+    /// response over `max_object_bytes` as slices, written on first fetch.
+    pub fn bypassing_above(mut self, bytes: u64) -> Self {
+        self.bypass_above = bytes;
+        self
+    }
+
     /// The admission the simulation runs with.
     pub fn admission_kind(&self) -> AdmissionKind {
         match self.admission {
@@ -225,6 +240,7 @@ impl Simulation {
             stats.hits += 1;
             stats.hit_bytes += req.size;
         } else if let Some(filter) = &self.admission
+            && req.size <= self.bypass_above
             && !filter.admit(&req.id)
         {
             // A first sighting: not stored.
@@ -457,6 +473,66 @@ mod tests {
         assert!((sim.stats.byte_hit_ratio() - 20.0 / 1_030.0).abs() < 1e-12);
         assert_eq!(Stats::default().hit_ratio(), 0.0);
         assert_eq!(Stats::default().byte_hit_ratio(), 0.0);
+    }
+
+    #[test]
+    fn objects_over_the_bypass_size_skip_the_admission_filter() {
+        let second_hit = |bypass: Option<u64>| {
+            let sim = Simulation::with_admission(
+                policy(lru::NAME, 10_000).unwrap(),
+                10_000,
+                AdmissionKind::SecondHit,
+                1_000,
+            );
+            match bypass {
+                Some(b) => sim.bypassing_above(b),
+                None => sim,
+            }
+        };
+        let reqs = [
+            req(1, 50),
+            req(2, 500),
+            req(3, 100),
+            req(1, 50),
+            req(2, 500),
+        ];
+
+        // Without a bypass, every object waits for its second request.
+        let mut all = second_hit(None);
+        for r in &reqs {
+            all.access(r);
+        }
+        assert_eq!((all.stats.hits, all.stats.writes), (0, 2));
+        assert_eq!(all.stats.write_bytes, 550);
+
+        // Over 100 bytes, 2 is written on its first request and hits on its
+        // second; 3, at exactly 100, is filtered like 1.
+        let mut sim = second_hit(Some(100));
+        assert_eq!(sim.admission_kind(), AdmissionKind::SecondHit);
+        for r in &reqs {
+            sim.access(r);
+        }
+        assert_eq!(
+            sim.stats,
+            Stats {
+                requests: 5,
+                hits: 1,
+                bytes: 1_200,
+                hit_bytes: 500,
+                writes: 2,
+                write_bytes: 550,
+            }
+        );
+        // 1 and 2 are held; 3 waits for its second request.
+        assert!(sim.policy.get(2) && sim.policy.get(1) && !sim.policy.get(3));
+
+        // Without admission the bypass changes nothing.
+        let mut plain =
+            Simulation::new(policy(lru::NAME, 10_000).unwrap(), 10_000).bypassing_above(100);
+        for r in &reqs {
+            plain.access(r);
+        }
+        assert_eq!((plain.stats.hits, plain.stats.writes), (2, 3));
     }
 
     fn sims() -> Vec<Simulation> {
