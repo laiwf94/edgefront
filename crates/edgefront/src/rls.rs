@@ -3,7 +3,8 @@
 //! from the config files of an envoyproxy/ratelimit deployment.
 //!
 //! ```text
-//! edgefront rls [--listen ADDR] [--counters N]
+//! edgefront rls [--listen ADDR] [--counters N] [--max-in-flight N]
+//!               [--max-queued N] [--queue-timeout DURATION]
 //! ```
 //!
 //! The settings are the service's own environment variables, so a
@@ -15,9 +16,17 @@
 //! | `RUNTIME_ROOT`, `RUNTIME_SUBDIRECTORY`, `RUNTIME_APPDIRECTORY`, `RUNTIME_IGNOREDOTFILES`, `MERGE_DOMAIN_CONFIG` | where the YAML files are and how they combine ([`rls_config`]) |
 //! | `SHADOW_MODE`, `QUOTA_MODE`, `RESPONSE_DYNAMIC_METADATA` | the whole-response settings |
 //! | `LIMIT_RESPONSE_HEADERS_ENABLED` | add `RateLimit-*` headers to the answers, named by `LIMIT_LIMIT_HEADER`, `LIMIT_REMAINING_HEADER` and `LIMIT_RESET_HEADER` |
+//! | `GRPC_SERVER_USE_TLS`, `GRPC_SERVER_TLS_CERT`, `GRPC_SERVER_TLS_KEY` | serve TLS with this PEM certificate chain and key |
+//! | `GRPC_CLIENT_TLS_CACERT`, `GRPC_CLIENT_TLS_SAN` | with TLS: require client certificates from these CAs, and this DNS or URI name in them |
 //!
-//! The listener speaks HTTP/2 with prior knowledge (as gRPC clients do)
-//! beside HTTP/1.1 on one port. Counters live in this process, at most
+//! The service runs on the decision service's shared listener
+//! (`edgefront_limiter::service::DecisionServer`): HTTP/2 with prior
+//! knowledge (as gRPC clients do) beside HTTP/1.1 on one port, or h2 and
+//! HTTP/1.1 over TLS, with `GET /healthcheck` and `GET /metrics` beside
+//! the gRPC service. At most `--max-in-flight` decisions run at once
+//! (default 1,024), `--max-queued` more wait (default 4,096) for at most
+//! `--queue-timeout` (default `100ms`, a Go duration), and the rest are
+//! refused with `UNAVAILABLE`. Counters live in this process, at most
 //! `--counters` windows (default 1,048,576). The files are read once, at
 //! start.
 //!
@@ -30,16 +39,19 @@ use std::net::SocketAddr;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use edgefront_core::config::Http2;
-use edgefront_core::h2::Settings;
-use edgefront_core::listener::{Handler, ServerLimits, serve};
+use std::time::Duration;
+
+use edgefront_core::config::go::parse_duration;
 use edgefront_limiter::descriptor::DescriptorLimiter;
 use edgefront_limiter::service::rls::{RateLimitService, ResponseHeaders};
 use edgefront_limiter::service::rls_config::{self, RlsSettings};
-use hyper::body::Incoming;
+use edgefront_limiter::service::{
+    DecisionServer, ServiceOptions, TlsFiles, server_limits, tls_acceptor,
+};
 use tracing_subscriber::EnvFilter;
 
-const USAGE: &str = "usage: edgefront rls [--listen ADDR] [--counters N]\n";
+const USAGE: &str = "usage: edgefront rls [--listen ADDR] [--counters N] [--max-in-flight N] \
+                     [--max-queued N] [--queue-timeout DURATION]\n";
 
 /// The counters the service keeps when `--counters` is not given.
 pub const DEFAULT_COUNTERS: usize = 1 << 20;
@@ -51,6 +63,8 @@ struct Options {
     counters: usize,
     settings: RlsSettings,
     headers: Option<ResponseHeaders>,
+    service: ServiceOptions,
+    tls: Option<TlsFiles>,
 }
 
 /// A boolean as the service reads one (Go's `strconv.ParseBool`).
@@ -67,6 +81,7 @@ fn options(args: &[String], var: impl Fn(&str) -> Option<String>) -> Result<Opti
     let port = var("GRPC_PORT").unwrap_or_else(|| "8081".to_owned());
     let mut listen = None;
     let mut counters = DEFAULT_COUNTERS;
+    let mut service = ServiceOptions::default();
     let mut rest = args.iter();
     while let Some(flag) = rest.next() {
         let value = rest.next().ok_or_else(|| format!("{flag} needs a value"))?;
@@ -84,6 +99,26 @@ fn options(args: &[String], var: impl Fn(&str) -> Option<String>) -> Result<Opti
                     .ok()
                     .filter(|&n: &usize| n > 0)
                     .ok_or_else(|| format!("--counters {value:?} is not a positive count"))?;
+            }
+            "--max-in-flight" => {
+                service.admission.max_in_flight = value
+                    .parse()
+                    .ok()
+                    .filter(|&n: &usize| n > 0)
+                    .ok_or_else(|| format!("--max-in-flight {value:?} is not a positive count"))?;
+            }
+            "--max-queued" => {
+                service.admission.max_queued = value
+                    .parse()
+                    .map_err(|_| format!("--max-queued {value:?} is not a count"))?;
+            }
+            "--queue-timeout" => {
+                service.admission.queue_timeout = parse_duration(value)
+                    .and_then(|n| u64::try_from(n).ok())
+                    .map(Duration::from_nanos)
+                    .ok_or_else(|| {
+                        format!("--queue-timeout {value:?} is not a duration such as 100ms")
+                    })?;
             }
             _ => return Err(format!("unknown flag {flag:?}")),
         }
@@ -118,27 +153,37 @@ fn options(args: &[String], var: impl Fn(&str) -> Option<String>) -> Result<Opti
         }
         h
     });
+    let tls = match var("GRPC_SERVER_USE_TLS") {
+        Some(v) => go_bool("GRPC_SERVER_USE_TLS", &v)?,
+        None => false,
+    };
+    let tls = if tls {
+        let file = |name: &str| {
+            var(name)
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| format!("GRPC_SERVER_USE_TLS is set but {name} is not"))
+        };
+        service.client_san = var("GRPC_CLIENT_TLS_SAN").filter(|v| !v.is_empty());
+        let client_ca_file = var("GRPC_CLIENT_TLS_CACERT").filter(|v| !v.is_empty());
+        if service.client_san.is_some() && client_ca_file.is_none() {
+            return Err("GRPC_CLIENT_TLS_SAN needs GRPC_CLIENT_TLS_CACERT".to_owned());
+        }
+        Some(TlsFiles {
+            cert_file: file("GRPC_SERVER_TLS_CERT")?,
+            key_file: file("GRPC_SERVER_TLS_KEY")?,
+            client_ca_file,
+        })
+    } else {
+        None
+    };
     Ok(Options {
         listen,
         counters,
         settings,
         headers,
+        service,
+        tls,
     })
-}
-
-/// The service as the listener's handler.
-struct Rls(RateLimitService);
-
-impl Handler for Rls {
-    type Body = tonic::body::Body;
-
-    async fn call(
-        self: Arc<Self>,
-        req: http::Request<Incoming>,
-        _: SocketAddr,
-    ) -> http::Response<tonic::body::Body> {
-        self.0.call(req.map(tonic::body::Body::new)).await
-    }
 }
 
 /// Runs `edgefront rls` with the arguments after `rls`.
@@ -157,6 +202,13 @@ pub fn run(args: &[String]) -> ExitCode {
     };
     let loaded = match rls_config::load_settings(&options.settings) {
         Ok(l) => l,
+        Err(e) => {
+            eprintln!("edgefront: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let acceptor = match options.tls.as_ref().map(tls_acceptor).transpose() {
+        Ok(a) => a,
         Err(e) => {
             eprintln!("edgefront: {e}");
             return ExitCode::from(2);
@@ -200,22 +252,17 @@ pub fn run(args: &[String]) -> ExitCode {
         if let Some(h) = options.headers {
             service = service.with_response_headers(h);
         }
-        tracing::info!(rls = %bound, "listening");
+        tracing::info!(rls = %bound, tls = acceptor.is_some(), "listening");
         tracing::info!(files = loaded.files.len(), stats = %loaded.stats, "rls config loaded");
-        let limits = ServerLimits {
-            http2: Some(Settings::from(&Http2 {
-                cleartext: true,
-                ..Http2::default()
-            })),
-            ..ServerLimits::default()
-        };
-        let report = serve(
-            socket,
-            Arc::new(Rls(service)),
-            limits,
-            crate::cli::wait_for_signal(),
-        )
-        .await;
+        let server = Arc::new(DecisionServer::new(options.service).with_frontend(service));
+        let report = server
+            .serve(
+                socket,
+                acceptor,
+                server_limits(),
+                crate::cli::wait_for_signal(),
+            )
+            .await;
         tracing::info!(?report, "stopped");
         ExitCode::SUCCESS
     })
@@ -224,6 +271,7 @@ pub fn run(args: &[String]) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use edgefront_limiter::service::Admission;
     use std::collections::HashMap;
 
     fn parse(args: &[&str], env: &[(&str, &str)]) -> Result<Options, String> {
@@ -242,6 +290,76 @@ mod tests {
         assert_eq!(o.counters, DEFAULT_COUNTERS);
         assert_eq!(o.settings, RlsSettings::default());
         assert_eq!(o.headers, None);
+        assert_eq!(o.service, ServiceOptions::default());
+        assert_eq!(o.tls, None);
+    }
+
+    #[test]
+    fn admission_comes_from_the_flags() {
+        let o = parse(
+            &[
+                "--max-in-flight",
+                "8",
+                "--max-queued",
+                "0",
+                "--queue-timeout",
+                "1.5s",
+            ],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            o.service.admission,
+            Admission {
+                max_in_flight: 8,
+                max_queued: 0,
+                queue_timeout: Duration::from_millis(1500),
+            }
+        );
+        assert!(parse(&["--max-in-flight", "0"], &[]).is_err());
+        assert!(parse(&["--max-queued", "-1"], &[]).is_err());
+        assert!(parse(&["--queue-timeout", "100"], &[]).is_err());
+        assert!(parse(&["--queue-timeout", "-1s"], &[]).is_err());
+    }
+
+    #[test]
+    fn tls_comes_from_the_services_variables() {
+        // Without GRPC_SERVER_USE_TLS the files are not read.
+        let o = parse(&[], &[("GRPC_SERVER_TLS_CERT", "/c.pem")]).unwrap();
+        assert_eq!(o.tls, None);
+        let env = [
+            ("GRPC_SERVER_USE_TLS", "true"),
+            ("GRPC_SERVER_TLS_CERT", "/tls/cert.pem"),
+            ("GRPC_SERVER_TLS_KEY", "/tls/key.pem"),
+        ];
+        let o = parse(&[], &env).unwrap();
+        assert_eq!(
+            o.tls,
+            Some(TlsFiles {
+                cert_file: "/tls/cert.pem".into(),
+                key_file: "/tls/key.pem".into(),
+                client_ca_file: None,
+            })
+        );
+        assert_eq!(o.service.client_san, None);
+        let mut mtls = env.to_vec();
+        mtls.push(("GRPC_CLIENT_TLS_CACERT", "/tls/ca.pem"));
+        mtls.push(("GRPC_CLIENT_TLS_SAN", "envoy.internal"));
+        let o = parse(&[], &mtls).unwrap();
+        assert_eq!(
+            o.tls.unwrap().client_ca_file.as_deref(),
+            Some("/tls/ca.pem")
+        );
+        assert_eq!(o.service.client_san.as_deref(), Some("envoy.internal"));
+
+        let e = parse(&[], &env[..2]).unwrap_err();
+        assert!(e.contains("GRPC_SERVER_TLS_KEY"), "{e}");
+        let e = parse(&[], &[env[0], env[2]]).unwrap_err();
+        assert!(e.contains("GRPC_SERVER_TLS_CERT"), "{e}");
+        let mut san_only = env.to_vec();
+        san_only.push(("GRPC_CLIENT_TLS_SAN", "envoy.internal"));
+        assert!(parse(&[], &san_only).is_err());
+        assert!(parse(&[], &[("GRPC_SERVER_USE_TLS", "on")]).is_err());
     }
 
     #[test]

@@ -56,11 +56,15 @@
 //!
 //! [`RateLimitService::call`] serves the method over gRPC on tonic's
 //! framing, with the messages encoded by prost through [`ProstCodec`];
-//! any HTTP/2 server that hands it the request can serve it.
+//! any HTTP/2 server that hands it the request can serve it. As a
+//! [`Frontend`] it is served by the shared
+//! [`DecisionServer`](super::DecisionServer), under its admission control
+//! and with its metrics, labelled `rls`.
 
 use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use prost::Message;
@@ -78,6 +82,7 @@ use super::proto::envoy::service::ratelimit::v3::{RateLimitRequest, RateLimitRes
 use super::proto::envoy::r#type::v3::RateLimitUnit;
 use super::proto::google::protobuf;
 use super::proto::google::protobuf::value::Kind;
+use super::{Answer, BoxFuture, Frontend, Outcome, Protocol};
 use crate::descriptor::{
     self, DescriptorLimiter, LimitOverride, MetaValue, Query, Unit, merge_metadata,
 };
@@ -87,6 +92,10 @@ pub const SERVICE_NAME: &str = "envoy.service.ratelimit.v3.RateLimitService";
 
 /// The path of its one method, `ShouldRateLimit`.
 pub const SHOULD_RATE_LIMIT: &str = "/envoy.service.ratelimit.v3.RateLimitService/ShouldRateLimit";
+
+/// The path prefix of the service's methods, which it owns on the shared
+/// listener.
+pub const PATH_PREFIX: &str = "/envoy.service.ratelimit.v3.RateLimitService/";
 
 /// A tonic codec for prost messages: `E` is encoded, `D` decoded.
 pub struct ProstCodec<E, D>(PhantomData<fn(E) -> D>);
@@ -678,27 +687,84 @@ impl RateLimitService {
         &self,
         req: http::Request<tonic::body::Body>,
     ) -> http::Response<tonic::body::Body> {
+        self.answer(req).await.response
+    }
+
+    /// [`call`](Self::call), with how the call ended: the overall code
+    /// of the answer, [`Outcome::Invalid`] for a call that could not be
+    /// decoded or decided as sent (no method at its path, a malformed
+    /// message, no domain or descriptors, an override without a unit), and
+    /// [`Outcome::Error`] for any other failure.
+    pub async fn answer(&self, req: http::Request<tonic::body::Body>) -> Answer {
         if req.uri().path() != SHOULD_RATE_LIMIT {
-            return Status::unimplemented(format!(
-                "{} is not a method of {SERVICE_NAME}",
-                req.uri().path()
-            ))
-            .into_http();
+            return Answer {
+                response: Status::unimplemented(format!(
+                    "{} is not a method of {SERVICE_NAME}",
+                    req.uri().path()
+                ))
+                .into_http(),
+                outcome: Outcome::Invalid,
+            };
         }
+        // tonic decodes the message before calling the method, so a call
+        // the method never sees was not one it could decode.
+        let outcome = Arc::new(AtomicU8::new(Outcome::Invalid as u8));
         let mut grpc = Grpc::new(ProstCodec::<RateLimitResponse, RateLimitRequest>::default());
-        grpc.unary(ShouldRateLimit(self.clone()), req).await
+        let response = grpc
+            .unary(
+                ShouldRateLimit {
+                    service: self.clone(),
+                    outcome: outcome.clone(),
+                },
+                req,
+            )
+            .await;
+        Answer {
+            response,
+            outcome: Outcome::from_u8(outcome.load(Ordering::Relaxed)),
+        }
     }
 }
 
-/// `ShouldRateLimit` as a tonic unary service.
-struct ShouldRateLimit(RateLimitService);
+impl Frontend for RateLimitService {
+    fn name(&self) -> &'static str {
+        "rls"
+    }
+
+    fn path_prefix(&self) -> &str {
+        PATH_PREFIX
+    }
+
+    fn protocol(&self) -> Protocol {
+        Protocol::Grpc
+    }
+
+    fn call(&self, req: http::Request<bytes::Bytes>) -> BoxFuture<'_, Answer> {
+        Box::pin(self.answer(req.map(super::full)))
+    }
+}
+
+/// `ShouldRateLimit` as a tonic unary service, recording how each call
+/// ended in `outcome`.
+struct ShouldRateLimit {
+    service: RateLimitService,
+    outcome: Arc<AtomicU8>,
+}
 
 impl UnaryService<RateLimitRequest> for ShouldRateLimit {
     type Response = RateLimitResponse;
     type Future = std::future::Ready<Result<Response<RateLimitResponse>, Status>>;
 
     fn call(&mut self, req: Request<RateLimitRequest>) -> Self::Future {
-        std::future::ready(self.0.decide(req.get_ref()).map(Response::new))
+        let decided = self.service.decide(req.get_ref());
+        let outcome = match &decided {
+            Ok(r) if r.overall_code == i32::from(Code::OverLimit) => Outcome::OverLimit,
+            Ok(_) => Outcome::Ok,
+            Err(s) if s.code() == tonic::Code::InvalidArgument => Outcome::Invalid,
+            Err(_) => Outcome::Error,
+        };
+        self.outcome.store(outcome as u8, Ordering::Relaxed);
+        std::future::ready(decided.map(Response::new))
     }
 }
 
