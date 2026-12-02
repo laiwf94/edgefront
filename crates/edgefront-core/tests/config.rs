@@ -6,7 +6,10 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use edgefront_core::config::{Config, ConfigError, Format, Policy, TlsVersion, defaults, limits};
+use edgefront_core::config::{
+    Cohort, Config, ConfigError, Format, Policy, TlsVersion, ValueMatch, ValueTest,
+    WeightedCluster, defaults, limits,
+};
 use proptest::prelude::*;
 
 const FULL: &str = r#"{
@@ -364,6 +367,326 @@ fn rejects_with_the_field_path() {
             ),
         }
     }
+}
+
+/// Routes with conditions beyond host and prefix, and weighted splits.
+#[test]
+fn parses_route_conditions_and_splits() {
+    let doc = r#"{"listen":":80","clusters":[
+        {"name":"stable","endpoints":[{"address":"h:1"}]},
+        {"name":"canary","endpoints":[{"address":"h:2"}]}],
+      "routes":[
+        {"host":"API.example.com","path":"/v1/items","methods":["GET","HEAD","GET"],
+         "headers":[{"name":"X-Canary","exact":"On","ignore_case":true},
+                    {"name":"x-debug","present":true,"invert":true},
+                    {"name":"x-tier","regex":"gold|silver","missing_as_empty":true}],
+         "query":[{"name":"v","range":{"start":2,"end":5}},{"name":"Beta","absent":true},
+                  {"name":"q","prefix":"a"},{"name":"r","suffix":"z"},{"name":"s","contains":"m"}],
+         "cluster":"stable"},
+        {"path_regex":"/v[0-9]+/.*","ignore_case":true,
+         "weighted_clusters":{"clusters":[{"name":"stable","weight":99},{"name":"canary","weight":1}],
+                              "cohort":{"cookie":"uid"},"salt":"rollout-7"}},
+        {"path_prefix":"/h","weighted_clusters":{"clusters":[{"name":"canary","weight":0},{"name":"stable","weight":1}],"cohort":{"header":"X-User"}}},
+        {"path_prefix":"/c","weighted_clusters":{"clusters":[{"name":"canary","weight":5}],"cohort":{"client_address":true}}},
+        {"cluster":"stable"}]}"#;
+    let c = parse(doc).unwrap();
+    let r = &c.routes[0];
+    assert_eq!(
+        (r.host.as_str(), r.path.as_str(), r.path_prefix.as_str()),
+        ("api.example.com", "/v1/items", "")
+    );
+    assert_eq!(r.methods, ["GET", "HEAD"]);
+    assert!(r.has_conditions());
+    assert_eq!(
+        r.headers[0],
+        ValueMatch {
+            name: "x-canary".into(),
+            test: ValueTest::Exact("On".into()),
+            ignore_case: true,
+            invert: false,
+            missing_as_empty: false,
+        }
+    );
+    assert_eq!(r.headers[1].test, ValueTest::Present);
+    assert!(r.headers[1].invert);
+    assert!(r.headers[2].missing_as_empty);
+    assert_eq!(r.query[0].test, ValueTest::Range { start: 2, end: 5 });
+    assert_eq!(
+        (r.query[1].name.as_str(), &r.query[1].test),
+        ("Beta", &ValueTest::Absent)
+    );
+    assert_eq!(r.targets(), [("stable", 1)]);
+
+    let r = &c.routes[1];
+    assert!(r.ignore_case && r.path_prefix.is_empty() && r.cluster.is_empty());
+    let w = r.weighted_clusters.as_ref().unwrap();
+    assert_eq!(
+        w.clusters,
+        [
+            WeightedCluster {
+                name: "stable".into(),
+                weight: 99
+            },
+            WeightedCluster {
+                name: "canary".into(),
+                weight: 1
+            }
+        ]
+    );
+    assert_eq!(w.cohort, Some(Cohort::Cookie("uid".into())));
+    assert_eq!(w.salt, "rollout-7");
+    assert_eq!(r.targets(), [("stable", 99), ("canary", 1)]);
+    let cohort = |i: usize| {
+        c.routes[i]
+            .weighted_clusters
+            .as_ref()
+            .unwrap()
+            .cohort
+            .clone()
+    };
+    assert_eq!(cohort(2), Some(Cohort::Header("x-user".into())));
+    assert_eq!(cohort(3), Some(Cohort::ClientAddress));
+    assert!(!c.routes[4].has_conditions());
+    assert_eq!(c.routes[4].path_prefix, "/");
+
+    // Back to JSON and in again; a steer route prints only steer's fields.
+    let json = serde_json::to_value(&c).unwrap();
+    assert_eq!(
+        json["routes"][4],
+        serde_json::json!({"host":"*","path_prefix":"/","cluster":"stable"})
+    );
+    assert_eq!(
+        json["routes"][0]["headers"][1],
+        serde_json::json!({"name":"x-debug","present":true,"invert":true})
+    );
+    assert_eq!(
+        json["routes"][3]["weighted_clusters"]["cohort"],
+        serde_json::json!({"client_address":true})
+    );
+    assert_eq!(parse(&json.to_string()).unwrap(), c);
+
+    // The same in TOML.
+    let toml = r#"listen = ":80"
+[[clusters]]
+name = "a"
+endpoints = [{address = "h:1"}]
+[[routes]]
+path = "/x"
+methods = ["PUT"]
+headers = [{name = "x-a", suffix = "z"}]
+[routes.weighted_clusters]
+clusters = [{name = "a", weight = 3}]
+cohort = {header = "x-user"}
+"#;
+    let c = Config::parse(toml.as_bytes(), Format::Toml).unwrap();
+    assert_eq!(c.routes[0].headers[0].test, ValueTest::Suffix("z".into()));
+    assert_eq!(c.routes[0].targets(), [("a", 3)]);
+}
+
+#[test]
+fn rejects_bad_route_conditions() {
+    let route = |r: &str| {
+        format!(
+            r#"{{"listen":":80","routes":[{r}],"clusters":[{{"name":"a","endpoints":[{{"address":"h:1"}}]}},{{"name":"b","endpoints":[{{"address":"h:2"}}]}}]}}"#
+        )
+    };
+    let long = "a".repeat(1100);
+    let cases: Vec<(String, &str)> = vec![
+        (
+            route(r#"{"cluster":"a","path":"/a","path_prefix":"/b"}"#),
+            "routes[0]: set at most one of path_prefix, path and path_regex",
+        ),
+        (
+            route(r#"{"cluster":"a","path":"a"}"#),
+            "routes[0].path: must start with",
+        ),
+        (
+            route(r#"{"cluster":"a","path":"/a/../b"}"#),
+            "routes[0].path: must not contain empty",
+        ),
+        (
+            route(r#"{"cluster":"a","path_regex":"/a("}"#),
+            "routes[0].path_regex: is not a valid regex",
+        ),
+        (
+            route(r#"{"cluster":"a","path_regex":"(?:a{100}){100}"}"#),
+            "routes[0].path_regex: compiles to more than 262144 bytes",
+        ),
+        (
+            route(&format!(r#"{{"cluster":"a","path_regex":"{long}"}}"#)),
+            "routes[0].path_regex: must be at most 1024",
+        ),
+        (
+            route(r#"{"cluster":"a","methods":["GET","BAD METHOD"]}"#),
+            "routes[0].methods[1]: \"BAD METHOD\" is not a method name",
+        ),
+        (
+            route(&format!(
+                r#"{{"cluster":"a","methods":[{}]}}"#,
+                vec!["\"GET\""; 33].join(",")
+            )),
+            "routes[0].methods: at most 32 methods",
+        ),
+        (
+            route(r#"{"cluster":"a","headers":[{"exact":"1"}]}"#),
+            "routes[0].headers[0].name: is required",
+        ),
+        (
+            route(r#"{"cluster":"a","headers":[{"name":"bad name","exact":"1"}]}"#),
+            "routes[0].headers[0].name: \"bad name\" is not a header name",
+        ),
+        (
+            route(&format!(
+                r#"{{"cluster":"a","query":[{{"name":"{long}","present":true}}]}}"#
+            )),
+            "routes[0].query[0].name: must be at most 1024",
+        ),
+        (
+            route(r#"{"cluster":"a","headers":[{"name":"x"}]}"#),
+            "routes[0].headers[0]: needs one of exact",
+        ),
+        (
+            route(r#"{"cluster":"a","headers":[{"name":"x","present":false}]}"#),
+            "routes[0].headers[0]: needs one of exact",
+        ),
+        (
+            route(r#"{"cluster":"a","query":[{"name":"x","exact":"1","present":true}]}"#),
+            "routes[0].query[0]: set only one of",
+        ),
+        (
+            route(r#"{"cluster":"a","query":[{"name":"x","regex":"("}]}"#),
+            "routes[0].query[0].regex: is not a valid regex",
+        ),
+        (
+            route(&format!(
+                r#"{{"cluster":"a","query":[{{"name":"x","contains":"{long}"}}]}}"#
+            )),
+            "routes[0].query[0].contains: must be at most 1024",
+        ),
+        (
+            route(r#"{"cluster":"a","query":[{"name":"x","range":{"start":5,"end":5}}]}"#),
+            "routes[0].query[0].range: start must be below end",
+        ),
+        (
+            route(r#"{"cluster":"a","query":[{"name":"x","range":{"start":5}}]}"#),
+            "routes[0].query[0].range: needs start and end",
+        ),
+        (
+            route(&format!(
+                r#"{{"cluster":"a","headers":[{}]}}"#,
+                vec![r#"{"name":"x","present":true}"#; 33].join(",")
+            )),
+            "routes[0].headers: at most 32 conditions",
+        ),
+        (
+            route(r#"{"cluster":"a","weighted_clusters":{"clusters":[{"name":"a","weight":1}]}}"#),
+            "routes[0]: set cluster or weighted_clusters, not both",
+        ),
+        (
+            route(r#"{"weighted_clusters":{}}"#),
+            "routes[0].weighted_clusters.clusters: at least one cluster is required",
+        ),
+        (
+            route(r#"{"weighted_clusters":{"clusters":[{"name":"z","weight":1}]}}"#),
+            "routes[0].weighted_clusters.clusters[0].name: unknown cluster \"z\"",
+        ),
+        (
+            route(
+                r#"{"weighted_clusters":{"clusters":[{"name":"a","weight":1},{"name":"a","weight":1}]}}"#,
+            ),
+            "routes[0].weighted_clusters.clusters[1].name: duplicate cluster \"a\"",
+        ),
+        (
+            route(r#"{"weighted_clusters":{"clusters":[{"name":"a"}]}}"#),
+            "routes[0].weighted_clusters.clusters[0].weight: is required",
+        ),
+        (
+            route(r#"{"weighted_clusters":{"clusters":[{"name":"a","weight":1000001}]}}"#),
+            "routes[0].weighted_clusters.clusters[0].weight: must be between 0 and 1000000",
+        ),
+        (
+            route(r#"{"weighted_clusters":{"clusters":[{"name":"a","weight":-1}]}}"#),
+            "must be between 0 and 1000000",
+        ),
+        (
+            route(
+                r#"{"weighted_clusters":{"clusters":[{"name":"a","weight":0},{"name":"b","weight":0}]}}"#,
+            ),
+            "routes[0].weighted_clusters.clusters: the weights add up to zero",
+        ),
+        (
+            route(&format!(
+                r#"{{"weighted_clusters":{{"clusters":[{{"name":"a","weight":1}}],"salt":"{}"}}}}"#,
+                "s".repeat(257)
+            )),
+            "routes[0].weighted_clusters.salt: must be at most 256",
+        ),
+        (
+            route(r#"{"weighted_clusters":{"clusters":[{"name":"a","weight":1}],"cohort":{}}}"#),
+            "routes[0].weighted_clusters.cohort: set exactly one of header, cookie and client_address",
+        ),
+        (
+            route(
+                r#"{"weighted_clusters":{"clusters":[{"name":"a","weight":1}],"cohort":{"header":"x","client_address":true}}}"#,
+            ),
+            "set exactly one of",
+        ),
+        (
+            route(
+                r#"{"weighted_clusters":{"clusters":[{"name":"a","weight":1}],"cohort":{"header":"a b"}}}"#,
+            ),
+            "routes[0].weighted_clusters.cohort.header: \"a b\" is not a header name",
+        ),
+        (
+            route(
+                r#"{"weighted_clusters":{"clusters":[{"name":"a","weight":1}],"cohort":{"cookie":"a=b"}}}"#,
+            ),
+            "routes[0].weighted_clusters.cohort.cookie: \"a=b\" is not a cookie name",
+        ),
+        (
+            route(
+                r#"{"cluster":"a","headers":[{"name":"x","exact":"1"}]},{"cluster":"b","headers":[{"name":"X","exact":"1"}]}"#,
+            ),
+            "routes[1]: routes[0] has the same host and conditions, so this route never matches",
+        ),
+        (
+            route(
+                r#"{"cluster":"a","methods":["GET","PUT"]},{"cluster":"b","methods":["PUT","GET"]}"#,
+            ),
+            "routes[1]: routes[0] has the same host",
+        ),
+        (
+            route(r#"{"cluster":"a","methods":["GET"]},{"cluster":"b","methods":["GET"]}"#),
+            "never matches",
+        ),
+        (
+            route(r#"{"cluster":"a","headers":1}"#),
+            "routes[0].headers: expected an array",
+        ),
+        (
+            route(r#"{"cluster":"a","headers":[{"name":"x","exact":"1","other":1}]}"#),
+            "unknown field",
+        ),
+    ];
+    for (input, want) in cases {
+        match parse(&input) {
+            Ok(_) => panic!("accepted {input}"),
+            Err(e) => assert!(
+                e.to_string().contains(want),
+                "{input}\n  err = {e}\n  want it to mention {want:?}"
+            ),
+        }
+    }
+    // Different conditions on one path are not duplicates, nor is a plain
+    // route beside a conditioned one with the same prefix.
+    let ok = route(
+        r#"{"cluster":"a","headers":[{"name":"x","exact":"1"}]},
+           {"cluster":"b","headers":[{"name":"x","exact":"1"}],"methods":["GET"]},
+           {"cluster":"b","headers":[{"name":"x","exact":"1","invert":true}]},
+           {"cluster":"b","host":"a.com","headers":[{"name":"x","exact":"1"}]},
+           {"cluster":"a"}"#,
+    );
+    assert_eq!(parse(&ok).unwrap().routes.len(), 5);
 }
 
 #[test]
@@ -1055,15 +1378,32 @@ fn route(i: usize) -> BoxedStrategy<String> {
             ],
             Just("a.com:80".to_owned()),
         )),
-        mostly(Just(format!("/r{i}/")), Just("/a/../b".to_owned())),
-        mostly(Just("a"), Just("missing")),
+        prop_oneof![
+            6 => mostly(Just(format!("\"path_prefix\":\"/r{i}/\"")), Just("\"path_prefix\":\"/a/../b\"".to_owned())),
+            1 => Just(format!("\"path\":\"/r{i}\"")),
+            1 => mostly(Just(format!("\"path_regex\":\"/r{i}/[a-z]+\",\"ignore_case\":true")), Just("\"path_regex\":\"(\"".to_owned())),
+        ],
+        opt(prop_oneof![
+            Just(r#""methods":["GET","POST"]"#.to_owned()),
+            Just(r#""headers":[{"name":"X-Canary","exact":"1"},{"name":"x-b","present":true,"invert":true}]"#.to_owned()),
+            Just(r#""query":[{"name":"v","range":{"start":1,"end":3}},{"name":"w","regex":"[0-9]+","missing_as_empty":true}]"#.to_owned()),
+            Just(r#""headers":[{"name":"x","exact":"1","prefix":"2"}]"#.to_owned()),
+        ]),
+        prop_oneof![
+            8 => mostly(Just("\"cluster\":\"a\"".to_owned()), Just("\"cluster\":\"missing\"".to_owned())),
+            1 => (0u32..100, opt(prop_oneof![
+                Just(r#"{"header":"X-User"}"#),
+                Just(r#"{"cookie":"uid"}"#),
+                Just(r#"{"client_address":true}"#),
+                Just(r#"{}"#),
+            ])).prop_map(|(w, cohort)| {
+                let cohort = cohort.map(|c| format!(",\"cohort\":{c}")).unwrap_or_default();
+                format!(r#""weighted_clusters":{{"clusters":[{{"name":"a","weight":{w}}}]{cohort},"salt":"s{w}"}}"#)
+            }),
+        ],
     )
-        .prop_map(|(host, prefix, cluster)| {
-            object(vec![
-                field("host", &host),
-                Some(format!("\"path_prefix\":{prefix:?}")),
-                Some(format!("\"cluster\":{cluster:?}")),
-            ])
+        .prop_map(|(host, path, conditions, cluster)| {
+            object(vec![field("host", &host), Some(path), conditions, Some(cluster)])
         })
         .boxed()
 }
@@ -1171,8 +1511,20 @@ proptest! {
             }
         }
         for r in &c.routes {
-            prop_assert!(names.contains(&r.cluster.as_str()));
-            prop_assert!(r.path_prefix.starts_with('/') && !r.host.is_empty());
+            prop_assert!(!r.host.is_empty());
+            prop_assert_eq!(r.cluster.is_empty(), r.weighted_clusters.is_some());
+            let targets = r.targets();
+            prop_assert!(!targets.is_empty() && targets.iter().any(|&(_, w)| w > 0));
+            for (name, _) in targets {
+                prop_assert!(names.contains(&name));
+            }
+            let paths = [&r.path_prefix, &r.path, &r.path_regex];
+            prop_assert_eq!(paths.iter().filter(|p| !p.is_empty()).count(), 1);
+            prop_assert!(r.path_prefix.is_empty() || r.path_prefix.starts_with('/'));
+            prop_assert!(r.path.is_empty() || r.path.starts_with('/'));
+            for h in &r.headers {
+                prop_assert_eq!(&h.name, &h.name.to_lowercase());
+            }
         }
     }
 

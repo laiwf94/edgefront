@@ -78,7 +78,7 @@ TSAN_TESTS_edgefront-core := listener admin client l4 tls ocsp client_auth h2 h2
 TSAN_TESTS_edgefront-cache := layer proxy_layer
 TSAN_TESTS_edgefront-limiter := rls service
 TSAN_TESTS_edgefront-bench := rls
-TSAN_TESTS_edgefront-proxy := server health fakeupstream outlier filters retry resilience operate lifecycle upstream_tls protocol grpc discovery_file discovery_dns discovery_proxy discovery_k8s discovery_delta mirror
+TSAN_TESTS_edgefront-proxy := server health fakeupstream outlier filters retry resilience operate lifecycle upstream_tls protocol grpc discovery_file discovery_dns discovery_proxy discovery_k8s discovery_delta mirror routing
 
 define tsan_crate
 .PHONY: tsan-$(1)

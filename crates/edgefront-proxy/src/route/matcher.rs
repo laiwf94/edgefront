@@ -52,7 +52,7 @@ use super::dfa::AsciiDfa;
 /// The largest compiled regex program, in bytes, a matcher accepts. A
 /// route pattern is short; this is far above any sensible one and far
 /// below what would hurt a node.
-pub const REGEX_SIZE_LIMIT: usize = 256 * 1024;
+pub const REGEX_SIZE_LIMIT: usize = edgefront_core::config::limits::MAX_REGEX_PROGRAM_BYTES;
 
 /// A matcher that could not be built from its config.
 #[derive(Debug, Clone, PartialEq, Eq)]

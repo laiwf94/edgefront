@@ -226,6 +226,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "regex",
  "ring",
  "rustls",
  "serde",
@@ -241,9 +242,12 @@ dependencies = [
 name = "edgefront-limiter"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "edgefront-core",
  "edgefront-proxy",
  "http",
+ "http-body-util",
+ "hyper",
  "prost",
  "serde",
  "tokio",

@@ -131,7 +131,8 @@ use crate::path::RequestTarget;
 use crate::protocol::{ResponseBody, Upstream as Way};
 use crate::reqid;
 use crate::retry::{self, Budget, Outcome, Policy};
-use crate::route::Router;
+use crate::route::matcher::RequestView;
+use crate::route::table::RouteTable;
 use edgefront_core::chunked::Chunked;
 
 /// The header naming the limit that refused a request with `503`.
@@ -199,8 +200,9 @@ struct Runtime {
     listen: String,
     admin_listen: String,
     routes: usize,
-    /// Each route's index and its cluster's.
-    router: Arc<Router<(usize, usize)>>,
+    /// The routes, compiled: each match gives the route's index and its
+    /// cluster's, or the split that picks one.
+    table: Arc<RouteTable>,
     clusters: Vec<Arc<Cluster>>,
     trusted: Arc<[IpPrefix]>,
 }
@@ -217,26 +219,17 @@ impl Runtime {
                 Arc::new(Cluster::new(c, prev.map(|p| &**p), src))
             })
             .collect();
-        let index = |name: &str| {
-            clusters
-                .iter()
-                .position(|c| c.config.name == name)
-                .expect("validation ties every route to a cluster")
-        };
-        let router = Arc::new(Router::new(cfg.routes.iter().enumerate().map(|(ri, r)| {
-            (
-                r.host.as_str(),
-                r.path_prefix.as_str(),
-                (ri, index(&r.cluster)),
-            )
-        })));
+        let table = RouteTable::new(&cfg.routes, |name| {
+            clusters.iter().position(|c| c.config.name == name)
+        })
+        .expect("config validation refuses every route the table cannot compile");
         Runtime {
             version,
             loaded_at: SystemTime::now(),
             listen: cfg.listen.clone(),
             admin_listen: cfg.admin_listen.clone(),
             routes: cfg.routes.len(),
-            router,
+            table: Arc::new(table),
             clusters,
             trusted: cfg.trusted_proxies.clone().into(),
         }
@@ -257,7 +250,7 @@ impl Runtime {
             listen: self.listen.clone(),
             admin_listen: self.admin_listen.clone(),
             routes: self.routes,
-            router: Arc::clone(&self.router),
+            table: Arc::clone(&self.table),
             clusters,
             trusted: Arc::clone(&self.trusted),
         }
@@ -1453,7 +1446,13 @@ impl Proxy {
 
         let id = reqid::from_request(&parts.headers);
         let access = Access::new(&parts, &id, peer, &rt.trusted, target.clean_path());
-        let Some(&(ri, ci)) = rt.router.route(&host, target.clean_path()) else {
+        let view = RequestView::new(
+            &parts.method,
+            target.clean_path(),
+            target.query(),
+            &parts.headers,
+        );
+        let Some(matched) = rt.table.route(&host, &view) else {
             self.metrics.no_route();
             let resp = error(
                 &id,
@@ -1464,6 +1463,8 @@ impl Proxy {
             log(&access, started, &resp, "no_route");
             return resp;
         };
+        let ri = matched.route;
+        let (ci, _) = matched.pick(&parts.headers, access.client_ip, &*self.rng);
         let cluster = &rt.clusters[ci];
         let record = Record::new(cluster, started);
         let access = access.cluster(&cluster.config.name);
@@ -2626,6 +2627,8 @@ impl HttpBody for Proxied {
 struct Access<'a> {
     id: String,
     peer: Option<std::net::IpAddr>,
+    /// The client's address, through the trusted forwarding headers.
+    client_ip: Option<std::net::IpAddr>,
     client: String,
     method: Method,
     host: String,
@@ -2654,6 +2657,7 @@ impl<'a> Access<'a> {
         Access {
             id: id.to_str().unwrap_or_default().to_owned(),
             peer,
+            client_ip: client,
             client: client.map(|c| c.to_string()).unwrap_or_default(),
             method: parts.method.clone(),
             host: String::from_utf8_lossy(host.unwrap_or_default()).into_owned(),

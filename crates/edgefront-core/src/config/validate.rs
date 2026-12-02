@@ -6,12 +6,15 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
-use super::raw::{self, RawCluster, RawConfig, RawHttp2, RawTls};
+use super::raw::{
+    self, RawCluster, RawConfig, RawHttp2, RawRoute, RawTls, RawValueMatch, RawWeightedClusters,
+};
 use super::{
-    Acme, AcmeChallenge, Budget, Certificate, CipherSuite, ClientAuth, Cluster, Config,
+    Acme, AcmeChallenge, Budget, Certificate, CipherSuite, ClientAuth, Cluster, Cohort, Config,
     ConfigError, DeltaSource, Discovery, DiscoverySource, Endpoint, FieldError, HealthCheck, Http2,
     IpPrefix, KubernetesSource, Ocsp, OutlierDetection, Policy, Retry, Route, Tls, TlsVersion,
-    UpstreamProtocol, UpstreamTls, defaults, go, limits,
+    UpstreamProtocol, UpstreamTls, ValueMatch, ValueTest, WeightedCluster, WeightedClusters,
+    defaults, go, limits,
 };
 
 const MS: i64 = 1_000_000;
@@ -225,32 +228,23 @@ impl Validator {
             self.add("routes", format!("at most {} routes", limits::MAX_ROUTES));
         }
         let mut seen = HashSet::new();
+        let mut seen_conditions: Vec<(usize, ConditionKey)> = Vec::new();
         for (i, rr) in routes.iter().enumerate() {
             let path = format!("routes[{i}]");
-            let mut r = Route {
-                host: go::to_lower(&rr.host),
-                path_prefix: rr.path_prefix.clone(),
-                cluster: rr.cluster.clone(),
-            };
-            if r.host.is_empty() {
-                r.host = "*".to_owned();
-            }
-            if let Err(e) = check_host_pattern(&r.host) {
-                self.add(format!("{path}.host"), e);
-            }
-            if r.path_prefix.is_empty() {
-                r.path_prefix = "/".to_owned();
-            }
-            if let Err(e) = check_path_prefix(&r.path_prefix) {
-                self.add(format!("{path}.path_prefix"), e);
-            }
-            if !names.contains(&r.cluster) {
-                self.add(
-                    format!("{path}.cluster"),
-                    format!("unknown cluster {}", go::quote(&r.cluster)),
-                );
-            }
-            if !seen.insert((r.host.clone(), r.path_prefix.clone())) {
+            let r = self.route(&path, rr, &names);
+            if r.has_conditions() {
+                let key = ConditionKey::of(&r);
+                if let Some((j, _)) = seen_conditions.iter().find(|(_, k)| *k == key) {
+                    self.add(
+                        path,
+                        format!(
+                            "routes[{j}] has the same host and conditions, so this route never matches"
+                        ),
+                    );
+                } else {
+                    seen_conditions.push((i, key));
+                }
+            } else if !seen.insert((r.host.clone(), r.path_prefix.clone())) {
                 self.add(
                     path,
                     format!(
@@ -263,6 +257,300 @@ impl Validator {
             cfg.routes.push(r);
         }
         cfg
+    }
+
+    fn route(&mut self, path: &str, rr: &RawRoute, clusters: &HashSet<String>) -> Route {
+        let mut r = Route {
+            host: go::to_lower(&rr.host),
+            path_prefix: rr.path_prefix.clone(),
+            path: rr.path.clone(),
+            path_regex: rr.path_regex.clone(),
+            ignore_case: rr.ignore_case,
+            cluster: rr.cluster.clone(),
+            ..Route::default()
+        };
+        if r.host.is_empty() {
+            r.host = "*".to_owned();
+        }
+        if let Err(e) = check_host_pattern(&r.host) {
+            self.add(format!("{path}.host"), e);
+        }
+        let paths = [&r.path_prefix, &r.path, &r.path_regex]
+            .iter()
+            .filter(|p| !p.is_empty())
+            .count();
+        if paths > 1 {
+            self.add(path, "set at most one of path_prefix, path and path_regex");
+        }
+        if paths == 0 {
+            r.path_prefix = "/".to_owned();
+        }
+        if !r.path_prefix.is_empty()
+            && let Err(e) = check_path_prefix(&r.path_prefix)
+        {
+            self.add(format!("{path}.path_prefix"), e);
+        }
+        if !r.path.is_empty()
+            && let Err(e) = check_path_prefix(&r.path)
+        {
+            self.add(format!("{path}.path"), e);
+        }
+        if !r.path_regex.is_empty()
+            && let Err(e) = check_regex(&r.path_regex, r.ignore_case)
+        {
+            self.add(format!("{path}.path_regex"), e);
+        }
+
+        let methods = rr.methods.as_deref().unwrap_or_default();
+        if methods.len() > limits::MAX_ROUTE_CONDITIONS {
+            self.add(
+                format!("{path}.methods"),
+                format!("at most {} methods", limits::MAX_ROUTE_CONDITIONS),
+            );
+        }
+        for (j, m) in methods.iter().enumerate() {
+            if http::Method::from_bytes(m.as_bytes()).is_err() || m.len() > 64 {
+                self.add(
+                    format!("{path}.methods[{j}]"),
+                    format!("{} is not a method name", go::quote(m)),
+                );
+            } else if !r.methods.contains(m) {
+                r.methods.push(m.clone());
+            }
+        }
+        r.headers = self.value_matches(&format!("{path}.headers"), rr.headers.as_deref(), true);
+        r.query = self.value_matches(&format!("{path}.query"), rr.query.as_deref(), false);
+
+        match (&rr.weighted_clusters, r.cluster.is_empty()) {
+            (Some(_), false) => {
+                self.add(path, "set cluster or weighted_clusters, not both");
+            }
+            (Some(w), true) => {
+                r.weighted_clusters =
+                    Some(self.weighted(&format!("{path}.weighted_clusters"), w, clusters));
+            }
+            (None, _) => {
+                if !clusters.contains(&r.cluster) {
+                    self.add(
+                        format!("{path}.cluster"),
+                        format!("unknown cluster {}", go::quote(&r.cluster)),
+                    );
+                }
+            }
+        }
+        r
+    }
+
+    /// Header (`headers` set) or query parameter conditions.
+    fn value_matches(
+        &mut self,
+        path: &str,
+        raw: Option<&[RawValueMatch]>,
+        headers: bool,
+    ) -> Vec<ValueMatch> {
+        let raw = raw.unwrap_or_default();
+        if raw.len() > limits::MAX_ROUTE_CONDITIONS {
+            self.add(
+                path,
+                format!("at most {} conditions", limits::MAX_ROUTE_CONDITIONS),
+            );
+        }
+        let mut out = Vec::with_capacity(raw.len());
+        for (j, rm) in raw.iter().enumerate() {
+            let at = format!("{path}[{j}]");
+            let mut name = rm.name.clone();
+            if name.is_empty() {
+                self.add(format!("{at}.name"), "is required");
+            } else if name.len() > limits::MAX_PATTERN_LEN {
+                self.add(
+                    format!("{at}.name"),
+                    format!("must be at most {} characters", limits::MAX_PATTERN_LEN),
+                );
+            } else if headers {
+                match http::HeaderName::from_bytes(name.as_bytes()) {
+                    Ok(h) => name = h.as_str().to_owned(),
+                    Err(_) => self.add(
+                        format!("{at}.name"),
+                        format!("{} is not a header name", go::quote(&name)),
+                    ),
+                }
+            }
+            let mut tests = Vec::new();
+            for (key, v, make) in [
+                (
+                    "exact",
+                    &rm.exact,
+                    ValueTest::Exact as fn(String) -> ValueTest,
+                ),
+                ("prefix", &rm.prefix, ValueTest::Prefix),
+                ("suffix", &rm.suffix, ValueTest::Suffix),
+                ("contains", &rm.contains, ValueTest::Contains),
+                ("regex", &rm.regex, ValueTest::Regex),
+            ] {
+                let Some(v) = v else { continue };
+                if v.len() > limits::MAX_PATTERN_LEN {
+                    self.add(
+                        format!("{at}.{key}"),
+                        format!("must be at most {} characters", limits::MAX_PATTERN_LEN),
+                    );
+                }
+                if key == "regex"
+                    && let Err(e) = check_regex(v, rm.ignore_case)
+                {
+                    self.add(format!("{at}.regex"), e);
+                }
+                tests.push(make(v.clone()));
+            }
+            if rm.present {
+                tests.push(ValueTest::Present);
+            }
+            if rm.absent {
+                tests.push(ValueTest::Absent);
+            }
+            if let Some(range) = &rm.range {
+                match (range.start, range.end) {
+                    (Some(start), Some(end)) if start < end => {
+                        tests.push(ValueTest::Range { start, end });
+                    }
+                    (Some(_), Some(_)) => {
+                        self.add(format!("{at}.range"), "start must be below end");
+                        tests.push(ValueTest::Range { start: 0, end: 1 });
+                    }
+                    _ => {
+                        self.add(format!("{at}.range"), "needs start and end");
+                        tests.push(ValueTest::Range { start: 0, end: 1 });
+                    }
+                }
+            }
+            let test = match tests.len() {
+                1 => tests.remove(0),
+                0 => {
+                    self.add(
+                        &at,
+                        "needs one of exact, prefix, suffix, contains, regex, present, absent and range",
+                    );
+                    ValueTest::Present
+                }
+                _ => {
+                    self.add(
+                        &at,
+                        "set only one of exact, prefix, suffix, contains, regex, present, absent and range",
+                    );
+                    tests.remove(0)
+                }
+            };
+            out.push(ValueMatch {
+                name,
+                test,
+                ignore_case: rm.ignore_case,
+                invert: rm.invert,
+                missing_as_empty: rm.missing_as_empty,
+            });
+        }
+        out
+    }
+
+    fn weighted(
+        &mut self,
+        path: &str,
+        rw: &RawWeightedClusters,
+        clusters: &HashSet<String>,
+    ) -> WeightedClusters {
+        let raw = rw.clusters.as_deref().unwrap_or_default();
+        if raw.is_empty() {
+            self.add(
+                format!("{path}.clusters"),
+                "at least one cluster is required",
+            );
+        }
+        if raw.len() > limits::MAX_WEIGHTED_CLUSTERS {
+            self.add(
+                format!("{path}.clusters"),
+                format!("at most {} clusters", limits::MAX_WEIGHTED_CLUSTERS),
+            );
+        }
+        let mut out = WeightedClusters {
+            clusters: Vec::with_capacity(raw.len()),
+            cohort: None,
+            salt: rw.salt.clone(),
+        };
+        let mut total = 0u64;
+        for (j, rc) in raw.iter().enumerate() {
+            let at = format!("{path}.clusters[{j}]");
+            if !clusters.contains(&rc.name) {
+                self.add(
+                    format!("{at}.name"),
+                    format!("unknown cluster {}", go::quote(&rc.name)),
+                );
+            } else if out.clusters.iter().any(|c| c.name == rc.name) {
+                self.add(
+                    format!("{at}.name"),
+                    format!("duplicate cluster {}", go::quote(&rc.name)),
+                );
+            }
+            let Some(w) = rc.weight else {
+                self.add(format!("{at}.weight"), "is required");
+                continue;
+            };
+            let weight = self.int_in(
+                &format!("{at}.weight"),
+                Some(w),
+                0,
+                0,
+                i64::from(limits::MAX_SPLIT_WEIGHT),
+            );
+            let weight: u32 = narrow(weight);
+            total += u64::from(weight);
+            out.clusters.push(WeightedCluster {
+                name: rc.name.clone(),
+                weight,
+            });
+        }
+        if !raw.is_empty() && total == 0 && raw.iter().all(|c| c.weight.is_some()) {
+            self.add(format!("{path}.clusters"), "the weights add up to zero");
+        }
+        if out.salt.len() > limits::MAX_SALT_LEN {
+            self.add(
+                format!("{path}.salt"),
+                format!("must be at most {} characters", limits::MAX_SALT_LEN),
+            );
+        }
+        if let Some(rc) = &rw.cohort {
+            let at = format!("{path}.cohort");
+            let set = [
+                !rc.header.is_empty(),
+                !rc.cookie.is_empty(),
+                rc.client_address,
+            ];
+            if set.iter().filter(|&&s| s).count() != 1 {
+                self.add(&at, "set exactly one of header, cookie and client_address");
+            } else if !rc.header.is_empty() {
+                match http::HeaderName::from_bytes(rc.header.as_bytes()) {
+                    Ok(h) => out.cohort = Some(Cohort::Header(h.as_str().to_owned())),
+                    Err(_) => self.add(
+                        format!("{at}.header"),
+                        format!("{} is not a header name", go::quote(&rc.header)),
+                    ),
+                }
+            } else if !rc.cookie.is_empty() {
+                if rc.cookie.len() > limits::MAX_PATTERN_LEN
+                    || rc
+                        .cookie
+                        .bytes()
+                        .any(|b| b == b'=' || b == b';' || b == b',' || b <= b' ' || b >= 0x7f)
+                {
+                    self.add(
+                        format!("{at}.cookie"),
+                        format!("{} is not a cookie name", go::quote(&rc.cookie)),
+                    );
+                } else {
+                    out.cohort = Some(Cohort::Cookie(rc.cookie.clone()));
+                }
+            } else {
+                out.cohort = Some(Cohort::ClientAddress);
+            }
+        }
+        out
     }
 
     fn tls(&mut self, path: &str, rt: &RawTls) -> Tls {
@@ -1342,6 +1630,60 @@ fn check_host_pattern(h: &str) -> Result<(), String> {
             go::quote(h)
         )
     })
+}
+
+/// A regex the proxy compiles as it does a route's: anchored at both ends,
+/// on bytes, with the compiled program capped.
+fn check_regex(pattern: &str, ignore_case: bool) -> Result<(), String> {
+    if pattern.len() > limits::MAX_PATTERN_LEN {
+        return Err(format!(
+            "must be at most {} characters",
+            limits::MAX_PATTERN_LEN
+        ));
+    }
+    regex::bytes::RegexBuilder::new(&format!(r"\A(?:{pattern})\z"))
+        .case_insensitive(ignore_case)
+        .size_limit(limits::MAX_REGEX_PROGRAM_BYTES)
+        .build()
+        .map(drop)
+        .map_err(|e| match e {
+            regex::Error::CompiledTooBig(_) => format!(
+                "compiles to more than {} bytes",
+                limits::MAX_REGEX_PROGRAM_BYTES
+            ),
+            e => format!("is not a valid regex: {}", e.to_string().trim()),
+        })
+}
+
+/// What makes two routes with conditions the same: their host and every
+/// condition, with methods as a set. The later of two such routes can
+/// never match.
+#[derive(PartialEq, Eq)]
+struct ConditionKey {
+    host: String,
+    path: (String, String, String, bool),
+    methods: Vec<String>,
+    headers: Vec<ValueMatch>,
+    query: Vec<ValueMatch>,
+}
+
+impl ConditionKey {
+    fn of(r: &Route) -> ConditionKey {
+        let mut methods = r.methods.clone();
+        methods.sort();
+        ConditionKey {
+            host: r.host.clone(),
+            path: (
+                r.path_prefix.clone(),
+                r.path.clone(),
+                r.path_regex.clone(),
+                r.ignore_case,
+            ),
+            methods,
+            headers: r.headers.clone(),
+            query: r.query.clone(),
+        }
+    }
 }
 
 /// An absolute path without empty, `.` or `..` segments, so the prefix can

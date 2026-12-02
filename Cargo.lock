@@ -511,6 +511,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "proptest",
+ "regex",
  "ring",
  "rustls",
  "serde",

@@ -19,7 +19,9 @@
 //! conditions all hold, found through a path index instead of a scan.
 //! [`split::Split`] then shares a route's traffic between clusters by
 //! weight, with sticky canary cohorts keyed on a header, a cookie or the
-//! client address. [`policy::RoutePolicy`] lays a route's own timeout,
+//! client address. [`table::RouteTable`] compiles a config's routes into
+//! a tree and its splits, most specific path first, which is the table the
+//! proxy serves. [`policy::RoutePolicy`] lays a route's own timeout,
 //! retry, header and host settings over its cluster's defaults.
 
 mod dfa;
@@ -28,6 +30,7 @@ pub mod matcher;
 pub mod policy;
 mod prefix;
 pub mod split;
+pub mod table;
 pub mod tree;
 
 use std::collections::HashMap;

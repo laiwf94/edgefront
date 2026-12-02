@@ -1046,6 +1046,7 @@ mod tests {
             host: host.into(),
             path_prefix: path_prefix.into(),
             cluster: "web".into(),
+            ..Route::default()
         }
     }
 

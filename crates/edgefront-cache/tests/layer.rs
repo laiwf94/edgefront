@@ -125,6 +125,7 @@ fn route(host: &str, prefix: &str) -> Route {
         host: host.into(),
         path_prefix: prefix.into(),
         cluster: "c".into(),
+        ..Route::default()
     }
 }
 

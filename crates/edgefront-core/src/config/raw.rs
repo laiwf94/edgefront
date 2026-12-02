@@ -297,7 +297,51 @@ raw_struct!(RawCertificate, "an object" {
 raw_struct!(RawRoute, "an object" {
     host: String,
     path_prefix: String,
+    path: String,
+    path_regex: String,
+    ignore_case: bool,
+    methods: Option<Vec<String>>,
+    headers: Option<Vec<RawValueMatch>>,
+    query: Option<Vec<RawValueMatch>>,
     cluster: String,
+    weighted_clusters: Option<RawWeightedClusters>,
+});
+
+raw_struct!(RawValueMatch, "an object" {
+    name: String,
+    exact: Option<String>,
+    prefix: Option<String>,
+    suffix: Option<String>,
+    contains: Option<String>,
+    regex: Option<String>,
+    present: bool,
+    absent: bool,
+    range: Option<RawRange>,
+    ignore_case: bool,
+    invert: bool,
+    missing_as_empty: bool,
+});
+
+raw_struct!(RawRange, "an object" {
+    start: Option<i64>,
+    end: Option<i64>,
+});
+
+raw_struct!(RawWeightedClusters, "an object" {
+    clusters: Option<Vec<RawWeightedCluster>>,
+    cohort: Option<RawCohort>,
+    salt: String,
+});
+
+raw_struct!(RawWeightedCluster, "an object" {
+    name: String,
+    weight: Option<i64>,
+});
+
+raw_struct!(RawCohort, "an object" {
+    header: String,
+    cookie: String,
+    client_address: bool,
 });
 
 raw_struct!(RawCluster, "an object" {

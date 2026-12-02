@@ -34,7 +34,7 @@ target/release/edgefront proxy --check-config examples/steer/steer.json
 target/release/edgefront proxy --config examples/steer/steer.json   # listens on 127.0.0.1:18080
 ```
 
-The log is JSON on stdout (`EDGEFRONT_LOG` sets the filter, default `info`), one line per request with steer's fields, and SIGTERM drains in-flight requests before exiting. The request path behaves as steer's did: routing on host and longest prefix after path cleaning, `X-Forwarded-*` rewritten and trusted only from `trusted_proxies`, request IDs accepted or generated and returned, hop-by-hop headers removed both ways, each cluster's `max_requests` and `timeout`, and steer's JSON errors (`no_route`, `overloaded`, `no_healthy_upstream`, `bad_gateway`, `upstream_timeout`, `bad_request`, `method_not_allowed`). `crates/edgefront/tests/e2e_port_http1.rs` holds the binary to a transcript recorded from steer, header values byte for byte, and in CI it also runs steer itself on the same 30 requests.
+The log is JSON on stdout (`EDGEFRONT_LOG` sets the filter, default `info`), one line per request with steer's fields, and SIGTERM drains in-flight requests before exiting. The request path behaves as steer's did: routing on host and longest prefix after path cleaning (and on the matchers below when a route has them), `X-Forwarded-*` rewritten and trusted only from `trusted_proxies`, request IDs accepted or generated and returned, hop-by-hop headers removed both ways, each cluster's `max_requests` and `timeout`, and steer's JSON errors (`no_route`, `overloaded`, `no_healthy_upstream`, `bad_gateway`, `upstream_timeout`, `bad_request`, `method_not_allowed`). `crates/edgefront/tests/e2e_port_http1.rs` holds the binary to a transcript recorded from steer, header values byte for byte, and in CI it also runs steer itself on the same 30 requests.
 
 Each cluster balances as steer did: its `policy` is `round_robin` (smooth weighted, the default), `least_loaded` (power of two choices on in-flight requests times peak-EWMA latency) or `maglev` (consistent hashing on `hash_header`). Endpoints are grouped by `priority`; a level takes traffic in proportion to its share of available endpoints with an overprovisioning factor of 1.4, the rest spills to the next level, and below `panic_threshold_percent` (default 50) of total health every endpoint takes traffic. `crates/edgefront/tests/e2e_port_balancer.rs` sends 20,000 requests per policy over three priority levels with a manual clock and checks every pick against steer's balancer. [docs/DESIGN.md](docs/DESIGN.md#balancing) describes the balancers.
 
@@ -55,6 +55,30 @@ Health checks, outlier detection and retries run as steer's did, and steer's adm
 | `EDGEFRONT_SHUTDOWN_TIMEOUT` | how long requests in flight then get to finish (default `30s`, at most `1h`) |
 
 SIGHUP reloads like `POST /reload`. A reload keeps each endpoint's health, ejection and latency state by cluster name and address, and `listen` and `admin_listen` cannot change. SIGTERM or SIGINT drains: `/readyz` turns 503 and every response closes its connection for the drain period, then both listeners stop accepting. `crates/edgefront/tests/e2e_proxy_admin.rs` runs all of this against the binary.
+
+### Routes, matchers and canaries
+
+A route may ask for more than a host and a prefix, and may share its traffic between clusters. Steer's routes are unchanged, and the new fields serialize only when set:
+
+```json
+{"routes": [
+  {"host": "api.example.com", "path_prefix": "/v1/",
+   "headers": [{"name": "x-beta", "exact": "yes", "ignore_case": true}],
+   "cluster": "api-next"},
+  {"host": "api.example.com", "path_prefix": "/v1/",
+   "weighted_clusters": {"clusters": [{"name": "api", "weight": 95}, {"name": "api-next", "weight": 5}],
+                         "cohort": {"cookie": "session"}, "salt": "v1-rollout"}},
+  {"path_regex": "/admin/[a-z]+", "methods": ["POST", "DELETE"], "cluster": "admin"},
+  {"path": "/healthz", "query": [{"name": "deep", "absent": true}], "cluster": "web"},
+  {"cluster": "web"}
+]}
+```
+
+- **Path:** one of `path_prefix` (`/` when none is given), `path` (the whole path) or `path_regex` (the whole path matches; programs over 256 KiB are refused), with `ignore_case` for ASCII case. Paths are matched after cleaning, as steer's prefixes were.
+- **`methods`**, compared case-sensitively.
+- **`headers` and `query`:** up to 32 conditions each, every one with a `name` and exactly one of `exact`, `prefix`, `suffix`, `contains`, `regex`, `present: true`, `absent: true` or `range: {"start": a, "end": b}` (an integer in `a..b`), plus `ignore_case`, `invert` and `missing_as_empty`. Header names are case-insensitive, and a repeated header is matched on its values joined with `,`. Query names are compared after percent-decoding, and a repeated parameter is matched on its first value.
+- **Order:** the most specific path is tried first: the longest literal start (a prefix, an exact path, or the literal text a regex begins with), and at equal length an exact path, then a prefix, then a regex. Routes that tie keep their order in the file. For steer's routes this is its longest-prefix rule, so a file routes the same however its routes are listed. Two routes with the same host and conditions are refused, because the second could never match.
+- **`weighted_clusters`** takes the place of `cluster`. Each cluster owns a share of buckets in list order. A weight may be 0, up to 1,000,000, but the weights may not all be 0. With a `cohort` (`header`, `cookie` or `client_address`, the address the forwarding headers resolve), a client's bucket is a hash of that value with the `salt`, so the client stays on its cluster on every node. Raising the weight of the last cluster only moves clients into it, never out, so a canary listed last can go from 1% to 50% without bouncing anyone. Without a cohort, or when a request lacks the key, the bucket is drawn at random. `crates/edgefront-proxy/tests/routing.rs` serves such a split and checks its share and its cohorts through a reload.
 
 ### Failover drill
 

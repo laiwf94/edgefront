@@ -51,6 +51,18 @@ pub mod limits {
     pub const MAX_RETRIES: u32 = 5;
     pub const MAX_RETRY_BODY_BYTES: u64 = 16 << 20;
     pub const MAX_PATH_PREFIX_LEN: usize = 1024;
+    /// Per route: methods, header conditions and query conditions each.
+    pub const MAX_ROUTE_CONDITIONS: usize = 32;
+    /// A header or query parameter name, a value pattern, or a path regex.
+    pub const MAX_PATTERN_LEN: usize = 1024;
+    /// The largest compiled regex program, in bytes: far above any route
+    /// pattern and far below what would hurt a node.
+    pub const MAX_REGEX_PROGRAM_BYTES: usize = 256 * 1024;
+    /// Per weighted split.
+    pub const MAX_WEIGHTED_CLUSTERS: usize = 256;
+    /// One cluster's weight in a split: fine enough for a 0.0001% canary.
+    pub const MAX_SPLIT_WEIGHT: u32 = 1_000_000;
+    pub const MAX_SALT_LEN: usize = 256;
     /// Validation stops listing problems after this many.
     pub const MAX_ERRORS: usize = 20;
     pub const MAX_CERTIFICATES: usize = 256;
@@ -361,13 +373,186 @@ pub struct Certificate {
     pub server_names: Option<Vec<String>>,
 }
 
-/// Sends requests for `host` whose path starts with `path_prefix` to
-/// `cluster`. `host` is `*`, an exact lower-case name, or `*.suffix`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// Sends requests for `host` whose path matches, and that meet every other
+/// condition, to `cluster` or to one of `weighted_clusters`. `host` is `*`,
+/// an exact lower-case name, or `*.suffix`.
+///
+/// The path condition is exactly one of `path_prefix` (`/` when none is
+/// given), `path` (the whole path) and `path_regex` (the whole path matches
+/// the regex); the other two are empty. A steer route has only `host`,
+/// `path_prefix` and `cluster`, and the other fields serialize only when
+/// set, so steer's files print back unchanged.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Route {
     pub host: String,
     pub path_prefix: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub path: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub path_regex: String,
+    /// Compare the path ignoring ASCII case.
+    #[serde(skip_serializing_if = "is_false")]
+    pub ignore_case: bool,
+    /// Request methods, compared case-sensitively; empty allows any.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub methods: Vec<String>,
+    /// Conditions on request headers; header names are lower case.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub headers: Vec<ValueMatch>,
+    /// Conditions on query parameters, by their percent-decoded names.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub query: Vec<ValueMatch>,
+    /// Empty exactly when `weighted_clusters` is set.
     pub cluster: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub weighted_clusters: Option<WeightedClusters>,
+}
+
+impl Route {
+    /// Whether the route has a condition beyond its host and path prefix.
+    pub fn has_conditions(&self) -> bool {
+        !self.path.is_empty()
+            || !self.path_regex.is_empty()
+            || self.ignore_case
+            || !self.methods.is_empty()
+            || !self.headers.is_empty()
+            || !self.query.is_empty()
+    }
+
+    /// The clusters the route may send a request to, with their weights:
+    /// `cluster` with weight 1, or every one of `weighted_clusters`.
+    pub fn targets(&self) -> Vec<(&str, u32)> {
+        match &self.weighted_clusters {
+            Some(w) => w
+                .clusters
+                .iter()
+                .map(|c| (c.name.as_str(), c.weight))
+                .collect(),
+            None => vec![(self.cluster.as_str(), 1)],
+        }
+    }
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+/// A condition on one request header or query parameter.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ValueMatch {
+    pub name: String,
+    pub test: ValueTest,
+    /// Fold ASCII case when comparing the value (string tests only).
+    pub ignore_case: bool,
+    /// Pass exactly when the test fails. A value or range test on a
+    /// missing header or parameter still fails, unless
+    /// `missing_as_empty` is set.
+    pub invert: bool,
+    /// Test a missing header or parameter as if it were sent empty.
+    pub missing_as_empty: bool,
+}
+
+/// What a [`ValueMatch`] asks of its value.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ValueTest {
+    Exact(String),
+    Prefix(String),
+    Suffix(String),
+    Contains(String),
+    /// The whole value matches the regex.
+    Regex(String),
+    /// The header or parameter is there, whatever its value.
+    Present,
+    /// The header or parameter is not there.
+    Absent,
+    /// The value is a decimal integer in `start..end`.
+    Range {
+        start: i64,
+        end: i64,
+    },
+}
+
+impl Serialize for ValueMatch {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        #[derive(Serialize)]
+        struct Range {
+            start: i64,
+            end: i64,
+        }
+        let mut m = s.serialize_map(None)?;
+        m.serialize_entry("name", &self.name)?;
+        match &self.test {
+            ValueTest::Exact(v) => m.serialize_entry("exact", v)?,
+            ValueTest::Prefix(v) => m.serialize_entry("prefix", v)?,
+            ValueTest::Suffix(v) => m.serialize_entry("suffix", v)?,
+            ValueTest::Contains(v) => m.serialize_entry("contains", v)?,
+            ValueTest::Regex(v) => m.serialize_entry("regex", v)?,
+            ValueTest::Present => m.serialize_entry("present", &true)?,
+            ValueTest::Absent => m.serialize_entry("absent", &true)?,
+            &ValueTest::Range { start, end } => {
+                m.serialize_entry("range", &Range { start, end })?;
+            }
+        }
+        for (key, set) in [
+            ("ignore_case", self.ignore_case),
+            ("invert", self.invert),
+            ("missing_as_empty", self.missing_as_empty),
+        ] {
+            if set {
+                m.serialize_entry(key, &true)?;
+            }
+        }
+        m.end()
+    }
+}
+
+/// A route's traffic shared between clusters by weight, as a canary
+/// rollout does. Each cluster owns a share of buckets in list order; with
+/// a `cohort` key a request's bucket is a salted hash of the key's value,
+/// so a client stays on its cluster, and without one (or when a request
+/// lacks the key) the bucket is drawn at random.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WeightedClusters {
+    pub clusters: Vec<WeightedCluster>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cohort: Option<Cohort>,
+    /// Mixed into the cohort hash, so splits with different salts draw
+    /// independent cohorts.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub salt: String,
+}
+
+/// One cluster of a [`WeightedClusters`]; a weight may be zero (a canary
+/// not started yet), but not every weight of a split.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WeightedCluster {
+    pub name: String,
+    pub weight: u32,
+}
+
+/// What keeps a client in its canary cohort.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Cohort {
+    /// The first value of a request header, by its lower-case name.
+    Header(String),
+    /// The value of a cookie, by its case-sensitive name.
+    Cookie(String),
+    /// The client's address, as the forwarding headers resolve it.
+    ClientAddress,
+}
+
+impl Serialize for Cohort {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut m = s.serialize_map(Some(1))?;
+        match self {
+            Cohort::Header(h) => m.serialize_entry("header", h)?,
+            Cohort::Cookie(c) => m.serialize_entry("cookie", c)?,
+            Cohort::ClientAddress => m.serialize_entry("client_address", &true)?,
+        }
+        m.end()
+    }
 }
 
 /// A load-balancing policy.
