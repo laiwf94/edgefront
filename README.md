@@ -546,6 +546,29 @@ dictionary_max_ttl_secs = 2592000
 
 `examples/compression.sh` runs the release binary in front of the example origin. It loads a 160 KiB JavaScript bundle, then its next release twice, and prints the bytes on the wire: 163,532 as identity, 24,934 as br and 24,378 as gzip without the dictionary, then 892 as dcb and 965 as dcz with it, 96% under brotli. `/metrics` reports per coding the bytes in and out, the time spent per MiB (in a release build here about 9 to 13 ms for br, 15 ms for gzip, 1.5 to 2 ms for zstd, 2 ms for dcb and 1.4 ms for dcz), a compression ratio histogram, and the compressions skipped because the queue was full. In `tests/compression.rs`, the 103 reaches the client 0.2 to 1.0 ms after the request, while the page's revalidation takes 300 ms at the origin. Routes that do not compress keep cachet 0.1's raw Vary matching. See [docs/DESIGN.md](docs/DESIGN.md#compressed-variants-shared-dictionaries-and-early-hints).
 
+## Eviction and disk admission
+
+The memory tier evicts with S3-FIFO by default, or SIEVE or W-TinyLFU (`[cache] eviction`, and `PUT /eviction` switches it while the node serves, keeping every object). The disk tier writes every miss, or with `[cache.disk] admission = "second-hit"` only an object asked for a second time within a window, which keeps one-hit objects off the disk. [docs/benchmarks/eviction.md](docs/benchmarks/eviction.md) compares the policies and the filter on three public CDN traces of 45 to 208 million requests: S3-FIFO leads on Wikimedia's by 4.3 to 7.4 points of hit ratio over LRU, and second-hit cuts writes by 42 to 83% for under a point of byte hit ratio from 0.3% of the footprint up.
+
+`cache_sim` replays a trace in libCacheSim's oracleGeneral format or in CSV through every policy at several cache sizes and prints hit ratio, byte hit ratio and writes per policy and size (`cache_sim --help`). `examples/cache-sim.sh` downloads two small public traces from libCacheSim's repository, pinned to a commit and checked by SHA-256 (2.7 MB of CloudPhysics block I/O and the first 8 MiB of Twitter's cache cluster 52), prints the policy table for each at 0.1 to 10% of the footprint, and checks that S3-FIFO beats LRU at every size on the Twitter trace and that second-hit cuts writes everywhere. It takes about 2 seconds once built; CI runs it. `examples/cache-sim.sh TRACE [cache_sim options]` runs the same tables on a trace of your own. Part of a run:
+
+```
+== 3. The policy table: Twitter cluster 52 (CSV) at 0.1%,0.3%,1%,3%,10% of the footprint
+footprint: 39346 objects, 7.8 MiB in 200000 requests
+policy    admission  size     cache  hit ratio  byte hit ratio  writes   written
+s3fifo    all        1%    80.0 KiB     0.5949          0.5536   81017  17.5 MiB
+s3fifo    all        10%    800 KiB     0.7371          0.7276   52570  10.7 MiB
+lru       all        1%    80.0 KiB     0.5876          0.5610   82483  17.2 MiB
+lru       all        10%    800 KiB     0.7195          0.7040   56102  11.6 MiB
+sieve     all        1%    80.0 KiB     0.5944          0.5557   81124  17.4 MiB
+sieve     all        10%    800 KiB     0.7310          0.7206   53792  10.9 MiB
+wtinylfu  all        1%    80.0 KiB     0.5600          0.5165   84569  15.0 MiB
+wtinylfu  all        10%    800 KiB     0.7263          0.7116   54735  11.3 MiB
+   ok: S3-FIFO, the memory tier's default, has a higher hit ratio than LRU at every size
+```
+
+On those two traces second-hit cuts writes by 50 to 58% (CloudPhysics) and 29 to 52% (Twitter). The Twitter slice is only 200,000 requests, so the first request of each object, which the filter never stores, is a large share of it: there the byte hit ratio falls by up to 5.7 points at 10% of the footprint, against at most 0.5 on Wikimedia's 207.6 million requests. See [docs/DESIGN.md](docs/DESIGN.md#simulating-eviction-on-traces).
+
 ## How fast the hit path is
 
 On an Apple Silicon laptop (16 cores) that was also running other work (load average around 70), so read these as lower bounds. Reproduce with `cargo bench` and `examples/load.sh`.
