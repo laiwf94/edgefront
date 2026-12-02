@@ -1,0 +1,86 @@
+# Envoy for examples/rls_envoy.sh: one listener whose global rate limit
+# filter asks edgefront rls (the `rls` cluster) about every request.
+# The script fills in the @...@ ports; Envoy runs on the host's network.
+admin:
+  address:
+    socket_address: { address: 127.0.0.1, port_value: @ADMIN@ }
+static_resources:
+  listeners:
+    - name: edge
+      address:
+        socket_address: { address: 127.0.0.1, port_value: @PROXY@ }
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                stat_prefix: edge
+                route_config:
+                  virtual_hosts:
+                    - name: app
+                      domains: ["*"]
+                      routes:
+                        - match: { prefix: /search }
+                          route:
+                            cluster: app
+                            rate_limits:
+                              - actions:
+                                  - request_headers:
+                                      header_name: x-api-key
+                                      descriptor_key: api_key
+                              - actions:
+                                  - generic_key:
+                                      descriptor_value: search
+                        - match: { prefix: / }
+                          route:
+                            cluster: app
+                            rate_limits:
+                              - actions:
+                                  - request_headers:
+                                      header_name: x-api-key
+                                      descriptor_key: api_key
+                http_filters:
+                  - name: envoy.filters.http.ratelimit
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.ratelimit.v3.RateLimit
+                      domain: demo
+                      # Answer from the decision service's quota, as the
+                      # draft RateLimit headers.
+                      enable_x_ratelimit_headers: DRAFT_VERSION_03
+                      # When the service cannot be reached, let requests
+                      # through (Envoy's default), and count them.
+                      failure_mode_deny: false
+                      timeout: 0.25s
+                      rate_limit_service:
+                        transport_api_version: V3
+                        grpc_service:
+                          envoy_grpc: { cluster_name: rls }
+                  - name: envoy.filters.http.router
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+  clusters:
+    - name: app
+      type: STATIC
+      connect_timeout: 1s
+      load_assignment:
+        cluster_name: app
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address: { address: 127.0.0.1, port_value: @UPSTREAM@ }
+    - name: rls
+      type: STATIC
+      connect_timeout: 1s
+      typed_extension_protocol_options:
+        envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+          "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+          explicit_http_config:
+            http2_protocol_options: {}
+      load_assignment:
+        cluster_name: rls
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address: { address: 127.0.0.1, port_value: @RLS@ }

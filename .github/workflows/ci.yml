@@ -190,6 +190,8 @@ jobs:
         run: examples/penalty_box.sh
       - name: Shadow mode and policy replay demo
         run: examples/shadow_replay.sh
+      - name: Envoy calling edgefront rls for global limits demo
+        run: examples/rls_envoy.sh
       - name: Tiered caching demo (five edges and a shield)
         run: examples/tiered.sh
       - name: Compression demo (variants and a shared dictionary)

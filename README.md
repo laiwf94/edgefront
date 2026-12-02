@@ -349,6 +349,20 @@ Week 7 adds the pieces a real policy needs, all in edgefront-limiter:
 
 `edgefront rls` serves the decision service from an envoyproxy/ratelimit deployment's own files and environment variables (`RUNTIME_ROOT` and the rest, `GRPC_PORT`, default 8081), answering Envoy's `ShouldRateLimit` over gRPC with its counters in the process. `crates/edgefront-bench/scenarios/rls.toml` loads it and envoyproxy/ratelimit with Redis directly with those calls at 64 concurrent streams (`edgefront-bench run --scenario crates/edgefront-bench/scenarios/rls.toml --targets edgefront-rls,ratelimit-redis --target-cpus 2`; the bench workflow's `rls` job runs it on every push to main). On a 4-core Linux container, each service on two CPUs, edgefront answered 57,900 to 59,100 decisions a second at a 2.1 to 2.2 ms p99, against 13,600 to 13,700 at 12.5 to 12.7 ms for envoyproxy/ratelimit with Redis, with the load generator nearly saturating its own two CPUs ([docs/DESIGN.md](docs/DESIGN.md), "Serving it, and how fast it decides").
 
+On the bench workflow's 4-core hosted runner, where the load generator has one CPU, two runs gave edgefront 66,984 and 42,600 decisions a second at a 1.58 and 2.66 ms p99, against 27,752 and 12,273 at 5.86 and 12.07 ms for envoyproxy/ratelimit with Redis: 2.4 and 3.5 times the decisions, short of the roadmap's 5 times at a p99 under 1 ms, with the generator the bottleneck in both places. edgefront's peak RSS there was 168 to 210 MiB, mostly the counter table allocated up front, against 36 to 56 MiB for the service and Redis.
+
+Every decision front end shares one listener (`edgefront_limiter::service::DecisionServer`): HTTP/2 with prior knowledge beside HTTP/1.1, or h2 and HTTP/1.1 over TLS, with `GET /healthcheck` (503 once shutdown begins) and `GET /metrics` on the same port. A request's body is read whole first (1 MiB within 10 s), then at most `--max-in-flight` decisions run (1,024), `--max-queued` more wait (4,096) up to `--queue-timeout` (100 ms) or the call's `grpc-timeout`, and the rest are refused at once with `UNAVAILABLE` (503 for HTTP). TLS and client certificates come from envoyproxy/ratelimit's `GRPC_SERVER_USE_TLS`, `GRPC_SERVER_TLS_CERT`, `GRPC_SERVER_TLS_KEY`, `GRPC_CLIENT_TLS_CACERT` and `GRPC_CLIENT_TLS_SAN`. `/metrics` counts `edgefront_decision_requests_total` by front end and outcome (`ok`, `over_limit`, `invalid`, `error`, `refused`, `denied`), with a duration histogram, in-flight and queued gauges and connection and handshake counters.
+
+`examples/rls_envoy.sh` runs it under Envoy (Linux, Docker, python3, curl): `edgefront rls` on an envoyproxy/ratelimit config (`examples/rls_envoy/config/demo.yaml`, 3 requests a minute per API key, the partner's key `unlimited`, a `shadow_mode` limit on `/search`) and Envoy 1.39.6 with its global rate limit filter (`examples/rls_envoy/envoy.yaml`). Through Envoy a key gets three 200s and then 429s, the draft RateLimit headers come from the answer's quota with `duration_until_reset` ending the minute, the shadow limit refuses nothing, edgefront's `/metrics` and Envoy's `ratelimit.ok` and `over_limit` counters agree, and with edgefront stopped Envoy fails open (`failure_mode_deny: false`) until it is back. CI runs it, and `crates/edgefront/tests/e2e_rls_envoy.rs` runs it under `make test`.
+
+```sh
+examples/rls_envoy.sh
+# or the service alone, on the same config:
+RUNTIME_ROOT=examples/rls_envoy RUNTIME_SUBDIRECTORY= LIMIT_RESPONSE_HEADERS_ENABLED=true \
+  target/release/edgefront rls --listen 127.0.0.1:8081
+curl -s 127.0.0.1:8081/healthcheck; curl -s 127.0.0.1:8081/metrics | grep decision_requests
+```
+
 ### Penalty box, bans and overload mode
 
 - **Penalty box** (`penalty`): an HTTP rule with `[http_limits.penalty]` (`windows`, `window`, `timeout`, `max_timeout`, `forget`) boxes a key refused in that many windows running. A boxed key is refused before its limit's table is looked at, in 16 to 23 ns at p50 and 23 to 56 ns at p99. A repeat offence doubles the timeout, and `ban_after` with `ban_for` bans a key boxed that many times.

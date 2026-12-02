@@ -1,0 +1,22 @@
+# The demo's limits, in envoyproxy/ratelimit's format: edgefront rls
+# loads this file as that service would, unchanged.
+domain: demo
+descriptors:
+  # Every API key: 3 requests a minute.
+  - key: api_key
+    rate_limit:
+      unit: minute
+      requests_per_unit: 3
+  # The partner's key is never limited.
+  - key: api_key
+    value: partner
+    rate_limit:
+      unlimited: true
+  # A limit on /search being tried out: counted and reported in the
+  # answer's statuses, never enforced.
+  - key: generic_key
+    value: search
+    shadow_mode: true
+    rate_limit:
+      unit: minute
+      requests_per_unit: 2
