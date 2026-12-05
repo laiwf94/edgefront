@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 590cb24f84688af9353f6b032c042849629cf17f33c51828c725ebeaa9f698ff # shrinks to cluster_timeout = 0, cluster_retry = None, route_timeout = None, max_retries = Some(0), per_try = None, base = Some(270), max = Some(1), has_retry = true
+cc 0e05e1c2de2cc47036f6dda7aff3a7ba4d2e2688115e82d3dd91f54416026b4f # shrinks to cluster_timeout = 115, cluster_retry = Some((0, 0, 1, 1)), route_timeout = None, max_retries = None, per_try = None, base = Some(278), max = Some(1), has_retry = true

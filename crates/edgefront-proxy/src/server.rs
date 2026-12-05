@@ -56,6 +56,19 @@
 //! balancer picks, in a task of its own with its own deadline; nothing it
 //! does reaches the client or holds back the primary's body.
 //!
+//! A route with a policy ([`crate::route::policy`]) changes what its
+//! cluster would do. The configuration's routes are resolved over the
+//! clusters they send to when it loads, and a request takes its route's
+//! settings for the cluster it was routed to: the route's `timeout` in
+//! place of the cluster's, and its retries, per-try timeout and body
+//! buffering in place of the cluster's, drawing on the cluster's retry
+//! budget (a cluster without retries has one when a route to it turns
+//! them on). The request edits and a literal or header host rewrite run
+//! right after the forwarding headers, before the mirror's tee, so a copy
+//! carries them; an endpoint host rewrite is set on each attempt to the
+//! endpoint it goes to. The response edits run on every answer the route
+//! gives: the upstream's, a filter's and the proxy's own errors.
+//!
 //! Errors the proxy writes itself have steer's shape,
 //! `{"error":{"code":...,"message":...,"request_id":...}}`, and steer's
 //! headers. Each request is logged once, as steer's access log was.
@@ -107,7 +120,10 @@ use bytes::{Bytes, BytesMut};
 use edgefront_core::admin::{BalancerState, ClusterState, EndpointState, ProxyState};
 use edgefront_core::body::{self, Body, BoxError};
 use edgefront_core::clock::{Clock, MonotonicClock};
-use edgefront_core::config::{Cluster as ClusterConfig, Config, IpPrefix, Route, limits};
+use edgefront_core::config::{
+    Budget as BudgetConfig, Cluster as ClusterConfig, Config, IpPrefix, Retry as RetryConfig,
+    Route, limits,
+};
 use edgefront_core::filter::{Decision, Delivery, Exchange, RequestHead, RouteFilters, Upstream};
 use edgefront_core::http1::{ClientLimits, TlsTo};
 use edgefront_core::listener::Handler;
@@ -140,6 +156,7 @@ use crate::protocol::{ResponseBody, Upstream as Way};
 use crate::reqid;
 use crate::retry::{self, Budget, Outcome, Policy};
 use crate::route::matcher::RequestView;
+use crate::route::policy::{HostRewrite, RoutePolicy};
 use crate::route::table::RouteTable;
 use edgefront_core::chunked::Chunked;
 
@@ -214,7 +231,127 @@ struct Runtime {
     clusters: Vec<Arc<Cluster>>,
     /// Each route's mirror, by the route's position, when it has one.
     mirrors: Vec<Option<RouteMirror>>,
+    /// Each route's policy, by the route's position.
+    policies: Arc<[RoutePlans]>,
     trusted: Arc<[IpPrefix]>,
+}
+
+/// What one route changes about the requests it sends: its header edits
+/// and host rewrite, and the timeout and retries in force on each cluster
+/// it sends to.
+struct RoutePlans {
+    /// `None` when the route edits nothing.
+    edits: Option<Arc<RoutePolicy>>,
+    /// The cluster's position and the route's settings on it; a cluster
+    /// not listed keeps its own ([`Cluster::plan`]).
+    plans: Vec<(usize, Arc<Plan>)>,
+}
+
+/// The whole exchange's timeout and the retries a request is sent with:
+/// a cluster's own, or a route's laid over them.
+#[derive(Debug)]
+struct Plan {
+    timeout: Option<Duration>,
+    retry: Option<Policy>,
+}
+
+impl Plan {
+    /// A cluster's settings, or a route's over them, with `timeout` zero
+    /// for none.
+    fn new(timeout: Duration, retry: Option<&RetryConfig>) -> Plan {
+        Plan {
+            timeout: Some(timeout).filter(|t| !t.is_zero()),
+            retry: retry.map(Policy::new),
+        }
+    }
+
+    /// How much of a body of `length` to buffer for replay, if any.
+    fn buffer_limit(&self, length: Option<u64>) -> Option<u64> {
+        self.retry.as_ref()?.buffer_limit(length)
+    }
+}
+
+/// What a request takes from its route for the cluster it goes to.
+#[derive(Clone)]
+struct Leg {
+    plan: Arc<Plan>,
+    edits: Option<Arc<RoutePolicy>>,
+}
+
+impl Leg {
+    /// The route's host rewrite (unless it is to the endpoint, which each
+    /// attempt sets) and request header edits, after the forwarding
+    /// headers.
+    fn prepare(&self, headers: &mut HeaderMap) {
+        if let Some(e) = &self.edits {
+            e.prepare_request(headers);
+        }
+    }
+
+    /// Whether each attempt sends its endpoint's address as `Host`.
+    fn endpoint_host(&self) -> bool {
+        self.edits
+            .as_ref()
+            .is_some_and(|e| e.rewrites_to_endpoint())
+    }
+
+    /// The route's response header edits.
+    fn respond(&self, resp: &mut Response<Body>) {
+        if let Some(e) = &self.edits {
+            e.apply_response(resp.headers_mut());
+        }
+    }
+}
+
+impl RoutePlans {
+    /// The plans of every route in `cfg`, already validated, over its
+    /// clusters, and which clusters (by position) a route turns retries
+    /// on for.
+    fn build(cfg: &Config) -> (Vec<RoutePlans>, HashSet<usize>) {
+        let mut retrying = HashSet::new();
+        let plans = cfg
+            .routes
+            .iter()
+            .map(|r| {
+                if !r.has_policy() {
+                    return RoutePlans {
+                        edits: None,
+                        plans: Vec::new(),
+                    };
+                }
+                let policy = RoutePolicy::from_config(r)
+                    .expect("config validation refuses every route policy RoutePolicy refuses");
+                let mut plans = Vec::new();
+                if r.timeout.is_some() || r.retry.is_some() {
+                    for (name, _) in r.targets() {
+                        let Some(ci) = cfg.clusters.iter().position(|c| c.name == name) else {
+                            continue;
+                        };
+                        if plans.iter().any(|(i, _)| *i == ci) {
+                            continue;
+                        }
+                        let e = policy.resolve(&cfg.clusters[ci]).expect(
+                            "config validation refuses a route policy that does not fit its cluster",
+                        );
+                        if e.retry.is_some() {
+                            retrying.insert(ci);
+                        }
+                        let plan = Plan {
+                            timeout: e.timeout,
+                            retry: e.retry_policy(),
+                        };
+                        plans.push((ci, Arc::new(plan)));
+                    }
+                }
+                let edits = (!policy.request_headers.is_empty()
+                    || !policy.response_headers.is_empty()
+                    || policy.host_rewrite.is_some())
+                .then(|| Arc::new(policy));
+                RoutePlans { edits, plans }
+            })
+            .collect();
+        (plans, retrying)
+    }
 }
 
 /// A route's mirror: the route it was built for, the shadow cluster's
@@ -230,12 +367,19 @@ impl Runtime {
     /// The runtime for `cfg`, carrying state over from `old` by cluster
     /// name and endpoint address.
     fn build(cfg: &Config, old: Option<&Runtime>, version: u64, src: &Sources<'_>) -> Runtime {
+        let (policies, retrying) = RoutePlans::build(cfg);
         let clusters: Vec<Arc<Cluster>> = cfg
             .clusters
             .iter()
-            .map(|c| {
+            .enumerate()
+            .map(|(i, c)| {
                 let prev = old.and_then(|o| o.clusters.iter().find(|p| p.config.name == c.name));
-                Arc::new(Cluster::new(c, prev.map(|p| &**p), src))
+                Arc::new(Cluster::new(
+                    c,
+                    prev.map(|p| &**p),
+                    retrying.contains(&i),
+                    src,
+                ))
             })
             .collect();
         let table = RouteTable::new(&cfg.routes, |name| {
@@ -256,12 +400,25 @@ impl Runtime {
             table: Arc::new(table),
             clusters,
             mirrors,
+            policies: policies.into(),
             trusted: cfg.trusted_proxies.clone().into(),
         }
     }
 
     fn cluster(&self, name: &str) -> Option<&Arc<Cluster>> {
         self.clusters.iter().find(|c| c.config.name == name)
+    }
+
+    /// What a request on route `ri` going to cluster `ci` is sent with.
+    fn leg(&self, ri: usize, ci: usize) -> Leg {
+        let route = self.policies.get(ri);
+        let plan = route
+            .and_then(|r| r.plans.iter().find(|(i, _)| *i == ci))
+            .map_or(&self.clusters[ci].plan, |(_, p)| p);
+        Leg {
+            plan: Arc::clone(plan),
+            edits: route.and_then(|r| r.edits.clone()),
+        }
     }
 
     /// The same runtime with the cluster at `index` replaced, as discovery
@@ -291,6 +448,7 @@ impl Runtime {
             table: Arc::clone(&self.table),
             clusters,
             mirrors,
+            policies: Arc::clone(&self.policies),
             trusted: Arc::clone(&self.trusted),
         }
     }
@@ -378,13 +536,16 @@ struct Cluster {
     clock: Arc<dyn Clock>,
     /// The way to the endpoints: HTTP/1.1, HTTP/2 or either.
     client: Arc<Way>,
-    timeout: Option<Duration>,
+    /// The timeout and retries of requests on routes that keep the
+    /// cluster's.
+    plan: Arc<Plan>,
     /// Requests holding a permit; shared with the cluster of the same name
     /// in the next runtime, so a reload keeps the count right.
     in_flight: Arc<AtomicU32>,
     max_requests: u32,
-    /// The retry policy and budget, when the cluster retries.
-    retry: Option<Retrying>,
+    /// The budget retries draw on, when the cluster or a route to it
+    /// retries.
+    budget: Option<RetryBudget>,
     /// Outlier detection, when configured.
     detector: Option<Arc<Detector>>,
     /// Active health checks, when configured.
@@ -461,11 +622,12 @@ fn options(cfg: &ClusterConfig, src: &Sources<'_>) -> Options {
         .rng(Arc::clone(src.rng))
 }
 
-/// A cluster's retry settings and the budget its retries draw on.
-struct Retrying {
-    policy: Policy,
-    /// Shared with the next runtime when a reload keeps the budget's
-    /// settings.
+/// The budget a cluster's retries draw on, whichever route they came
+/// through, and its settings: the cluster's `retry.budget`, or the
+/// defaults when only its routes retry.
+struct RetryBudget {
+    settings: BudgetConfig,
+    /// Shared with the next runtime when a reload keeps the settings.
     budget: Arc<Budget>,
 }
 
@@ -475,13 +637,19 @@ impl Cluster {
     /// endpoints that keep their address keep their health, ejection and
     /// latency state; the in-flight count is shared; the connection pool
     /// is kept while `connect_timeout` is unchanged; and the retry budget
-    /// is kept while its settings are. An endpoint nothing will probe is
+    /// is kept while its settings are. `route_retries` gives the cluster
+    /// a budget when only a route to it turns retries on. An endpoint nothing will probe is
     /// made healthy again, and one nothing will eject is let back in.
     ///
     /// A cluster with discovery balances over the ready endpoints its
     /// sources last gave, or over its listed endpoints until they first
     /// answer.
-    fn new(cfg: &ClusterConfig, prev: Option<&Cluster>, src: &Sources<'_>) -> Self {
+    fn new(
+        cfg: &ClusterConfig,
+        prev: Option<&Cluster>,
+        route_retries: bool,
+        src: &Sources<'_>,
+    ) -> Self {
         let clock = src.clock;
         let epoch = clock.now();
         let listed = || -> Vec<Wanted<'_>> {
@@ -517,14 +685,18 @@ impl Cluster {
                 .map(|b| b.endpoints().clone())
                 .unwrap_or_default()
         };
-        let retry = cfg.retry.as_ref().map(|r| {
-            let kept = prev.and_then(|p| match (&p.config.retry, &p.retry) {
-                (Some(old), Some(rt)) if old.budget == r.budget => Some(Arc::clone(&rt.budget)),
-                _ => None,
-            });
-            Retrying {
-                policy: Policy::new(r),
-                budget: kept.unwrap_or_else(|| Arc::new(Budget::new(&r.budget, Arc::clone(clock)))),
+        let budget = (cfg.retry.is_some() || route_retries).then(|| {
+            let settings = cfg
+                .retry
+                .as_ref()
+                .map_or_else(|| RetryConfig::defaults().budget, |r| r.budget.clone());
+            let kept = prev
+                .and_then(|p| p.budget.as_ref())
+                .filter(|b| b.settings == settings)
+                .map(|b| Arc::clone(&b.budget));
+            RetryBudget {
+                budget: kept.unwrap_or_else(|| Arc::new(Budget::new(&settings, Arc::clone(clock)))),
+                settings,
             }
         });
         let name = cfg.name.clone();
@@ -614,11 +786,11 @@ impl Cluster {
                 .and_then(|h| HeaderName::from_bytes(h.as_bytes()).ok()),
             clock: Arc::clone(clock),
             client: Arc::new(client),
-            timeout: Some(cfg.timeout).filter(|t| !t.is_zero()),
+            plan: Arc::new(Plan::new(cfg.timeout, cfg.retry.as_ref())),
             in_flight: prev
                 .map_or_else(|| Arc::new(AtomicU32::new(0)), |p| Arc::clone(&p.in_flight)),
             max_requests: cfg.max_requests,
-            retry,
+            budget,
             detector,
             checker,
             jitter: SplitMix64::from_entropy(),
@@ -758,12 +930,12 @@ impl Cluster {
             hash_header: self.hash_header.clone(),
             clock: Arc::clone(&self.clock),
             client: Arc::clone(&self.client),
-            timeout: self.timeout,
+            plan: Arc::clone(&self.plan),
             in_flight: Arc::clone(&self.in_flight),
             max_requests: self.max_requests,
-            retry: self.retry.as_ref().map(|r| Retrying {
-                policy: r.policy.clone(),
-                budget: Arc::clone(&r.budget),
+            budget: self.budget.as_ref().map(|b| RetryBudget {
+                settings: b.settings.clone(),
+                budget: Arc::clone(&b.budget),
             }),
             detector: self.detector.clone(),
             checker: self.checker.clone(),
@@ -834,11 +1006,6 @@ impl Cluster {
         })
     }
 
-    /// How much of a body of `length` to buffer for replay, if any.
-    fn buffer_limit(&self, length: Option<u64>) -> Option<u64> {
-        self.retry.as_ref()?.policy.buffer_limit(length)
-    }
-
     /// The request's hash key: steer's `HashKey` of the first value of the
     /// hash header, when there is a non-empty one.
     fn key(&self, headers: &HeaderMap) -> Option<u64> {
@@ -870,7 +1037,7 @@ impl Cluster {
             policy: policy_name(self.config.policy).to_owned(),
             in_flight: i64::from(self.in_flight.load(Ordering::Acquire)),
             max_requests: u64::from(self.max_requests),
-            retry_budget_balance: self.retry.as_ref().map(|r| r.budget.balance()),
+            retry_budget_balance: self.budget.as_ref().map(|b| b.budget.balance()),
             balancer: BalancerState {
                 healthy_per_priority: widen(&b.healthy),
                 total_per_priority: widen(&b.total),
@@ -1276,7 +1443,7 @@ impl Proxy {
     pub fn retry_budget_balance(&self, name: &str) -> Option<f64> {
         let rt = self.runtime();
         let c = rt.cluster(name)?;
-        c.retry.as_ref().map(|r| r.budget.balance())
+        c.budget.as_ref().map(|b| b.budget.balance())
     }
 
     /// A copy of the discovered sets, for building a runtime.
@@ -1583,177 +1750,190 @@ impl Proxy {
         };
         let ri = matched.route;
         let (ci, _) = matched.pick(&parts.headers, access.client_ip, &*self.rng);
-        let cluster = &rt.clusters[ci];
-        let record = Record::new(cluster, started);
-        let access = access.cluster(&cluster.config.name);
-        let tls = parts.extensions.get::<Arc<TlsInfo>>().cloned();
-        let client = tls.as_ref().and_then(|t| t.client.as_ref());
-        if let Some(allowed) = &cluster.config.allowed_clients
-            && !client.is_some_and(|c| admits(allowed, c))
-        {
-            let resp = error(
-                &id,
-                StatusCode::FORBIDDEN,
-                "client_not_allowed",
-                "this client certificate may not reach this route",
-            );
-            log(&access, started, &resp, "client_not_allowed");
-            return record.attach(resp);
-        }
-        let fwd = Forwarding {
-            trusted: Arc::clone(&rt.trusted),
-            peer: access.peer,
-            host: host.clone(),
-            id: id.clone(),
-            absolute: parts.uri.authority().is_some(),
-            tls: tls.is_some(),
-            client_spiffe_id: client
-                .and_then(|c| c.spiffe_id.as_deref())
-                .and_then(|s| HeaderValue::from_str(s).ok()),
-        };
-        // The request phase runs before the cluster's `max_requests`, so
-        // an answer from a filter, such as a cache hit, takes no place.
-        let mut exchange = None;
-        if let Some(filter) = self.filters.get(ri) {
-            let decision = filter
-                .request(RequestHead {
-                    route: ri,
-                    method: &parts.method,
-                    uri: &parts.uri,
-                    headers: &mut parts.headers,
-                    extensions: &parts.extensions,
-                })
-                .await;
-            let resp = match decision {
-                Decision::Forward(x) => {
-                    exchange = x;
-                    None
-                }
-                Decision::Respond(resp) => Some(resp),
-                Decision::Refresh(resp, x) => {
-                    let mut headers = parts.headers.clone();
-                    fwd.apply(&mut headers);
-                    let refresh = Refresh {
-                        cluster: Arc::clone(cluster),
-                        method: parts.method.clone(),
-                        key: cluster.key(&parts.headers),
-                        headers,
-                        target: target.upstream_target().into_owned(),
-                        fwd: fwd.clone(),
-                        exchange: x,
-                    };
-                    tokio::spawn(refresh.run());
-                    Some(resp)
-                }
-            };
-            if let Some(mut resp) = resp {
-                resp.headers_mut().insert(reqid::HEADER, id);
-                log(&access, started, &resp, "");
+        let leg = rt.leg(ri, ci);
+        // The route's response header edits reach every answer it gives
+        // from here on: the upstream's, a filter's and the proxy's own.
+        let mut resp = async {
+            let cluster = &rt.clusters[ci];
+            let record = Record::new(cluster, started);
+            let access = access.cluster(&cluster.config.name);
+            let tls = parts.extensions.get::<Arc<TlsInfo>>().cloned();
+            let client = tls.as_ref().and_then(|t| t.client.as_ref());
+            if let Some(allowed) = &cluster.config.allowed_clients
+                && !client.is_some_and(|c| admits(allowed, c))
+            {
+                let resp = error(
+                    &id,
+                    StatusCode::FORBIDDEN,
+                    "client_not_allowed",
+                    "this client certificate may not reach this route",
+                );
+                log(&access, started, &resp, "client_not_allowed");
                 return record.attach(resp);
             }
-        }
-        let Some(permit) = cluster.acquire() else {
-            let mut resp = error(
-                &id,
-                StatusCode::SERVICE_UNAVAILABLE,
-                "overloaded",
-                "too many concurrent requests to this service",
-            );
-            resp.headers_mut().insert(
-                OVERFLOW_HEADER,
-                HeaderValue::from_static("cluster_max_requests"),
-            );
-            let resp = deliver_generated(exchange, resp, "overloaded", &id);
-            log(&access, started, &resp, "overflow");
-            return record.attach(resp);
-        };
-        let key = cluster.key(&parts.headers);
-        let mut headers = parts.headers;
-        let length = request_length(&headers, &incoming, parts.version);
-        fwd.apply(&mut headers);
-        let upstream_target = target.upstream_target();
-        let incoming = match rt.mirrors.get(ri).and_then(Option::as_ref) {
-            Some(m) => tee(
-                &m.mirror,
-                &parts.method,
-                &upstream_target,
-                &host,
-                &mut headers,
-                incoming,
-            ),
-            None => Tee::passthrough(incoming),
-        };
-
-        // A gRPC call's own deadline bounds it too, and the endpoint is
-        // told the time left.
-        let call_deadline = grpc::timeout(&headers).map(|t| started + t);
-        let deadline = match (cluster.timeout.map(|t| started + t), call_deadline) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
-        if call_deadline.is_some()
-            && let Some(at) = deadline
-        {
-            grpc::set_timeout(&mut headers, at.saturating_duration_since(Instant::now()));
-        }
-        let mut tried = Vec::new();
-        let exchange_fut = async {
-            // steer reads a body it may replay before it picks.
-            let Ok(body) = upstream_body(incoming, length, cluster.buffer_limit(length)).await
-            else {
-                return Err(Failure::ClientBody);
+            let fwd = Forwarding {
+                trusted: Arc::clone(&rt.trusted),
+                peer: access.peer,
+                host: host.clone(),
+                id: id.clone(),
+                absolute: parts.uri.authority().is_some(),
+                tls: tls.is_some(),
+                client_spiffe_id: client
+                    .and_then(|c| c.spiffe_id.as_deref())
+                    .and_then(|s| HeaderValue::from_str(s).ok()),
             };
-            cluster
-                .forward(
-                    &parts.method,
-                    headers,
-                    &upstream_target,
-                    body,
-                    length,
-                    key,
-                    &mut tried,
-                )
-                .await
-        };
-        let result = match deadline {
-            Some(at) => tokio::time::timeout_at(at, exchange_fut)
-                .await
-                .unwrap_or(Err(Failure::Timeout)),
-            None => exchange_fut.await,
-        };
-        let access = access.tried(cluster.endpoints(), &tried);
-
-        let failure = match result {
-            Ok((resp, in_flight)) => {
-                let Some(mut x) = exchange else {
-                    // The common case records in the body it already has.
-                    let mut resp = proxied(resp, deadline, permit, in_flight, Some(record));
+            // The request phase runs before the cluster's `max_requests`, so
+            // an answer from a filter, such as a cache hit, takes no place.
+            let mut exchange = None;
+            if let Some(filter) = self.filters.get(ri) {
+                let decision = filter
+                    .request(RequestHead {
+                        route: ri,
+                        method: &parts.method,
+                        uri: &parts.uri,
+                        headers: &mut parts.headers,
+                        extensions: &parts.extensions,
+                    })
+                    .await;
+                let resp = match decision {
+                    Decision::Forward(x) => {
+                        exchange = x;
+                        None
+                    }
+                    Decision::Respond(resp) => Some(resp),
+                    Decision::Refresh(resp, x) => {
+                        let mut headers = parts.headers.clone();
+                        fwd.apply(&mut headers);
+                        leg.prepare(&mut headers);
+                        let refresh = Refresh {
+                            cluster: Arc::clone(cluster),
+                            leg: leg.clone(),
+                            method: parts.method.clone(),
+                            key: cluster.key(&parts.headers),
+                            headers,
+                            target: target.upstream_target().into_owned(),
+                            fwd: fwd.clone(),
+                            exchange: x,
+                        };
+                        tokio::spawn(refresh.run());
+                        Some(resp)
+                    }
+                };
+                if let Some(mut resp) = resp {
                     resp.headers_mut().insert(reqid::HEADER, id);
                     log(&access, started, &resp, "");
-                    return resp;
-                };
-                let resp = proxied(resp, deadline, permit, in_flight, None);
-                let next = x.upstream_response(resp).await;
-                let again = Again {
-                    cluster,
-                    method: &parts.method,
-                    target: &upstream_target,
-                    key,
-                    fwd: &fwd,
-                    deadline,
-                };
-                let mut resp = again.finish(x, next).await;
-                resp.headers_mut().insert(reqid::HEADER, id);
-                log(&access, started, &resp, "");
-                return record.attach(resp);
+                    return record.attach(resp);
+                }
             }
-            Err(f) => f,
-        };
-        let (status, code, message, logged) = failure.describe();
-        let resp = error(&id, status, code, message);
-        let resp = deliver_generated(exchange, resp, code, &id);
-        log(&access, started, &resp, logged);
-        record.attach(resp)
+            let Some(permit) = cluster.acquire() else {
+                let mut resp = error(
+                    &id,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "overloaded",
+                    "too many concurrent requests to this service",
+                );
+                resp.headers_mut().insert(
+                    OVERFLOW_HEADER,
+                    HeaderValue::from_static("cluster_max_requests"),
+                );
+                let resp = deliver_generated(exchange, resp, "overloaded", &id);
+                log(&access, started, &resp, "overflow");
+                return record.attach(resp);
+            };
+            let key = cluster.key(&parts.headers);
+            let mut headers = parts.headers;
+            let length = request_length(&headers, &incoming, parts.version);
+            fwd.apply(&mut headers);
+            leg.prepare(&mut headers);
+            let upstream_target = target.upstream_target();
+            let incoming = match rt.mirrors.get(ri).and_then(Option::as_ref) {
+                Some(m) => tee(
+                    &m.mirror,
+                    &parts.method,
+                    &upstream_target,
+                    &host,
+                    &mut headers,
+                    incoming,
+                ),
+                None => Tee::passthrough(incoming),
+            };
+
+            // A gRPC call's own deadline bounds it too, and the endpoint is
+            // told the time left.
+            let call_deadline = grpc::timeout(&headers).map(|t| started + t);
+            let deadline = match (leg.plan.timeout.map(|t| started + t), call_deadline) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            if call_deadline.is_some()
+                && let Some(at) = deadline
+            {
+                grpc::set_timeout(&mut headers, at.saturating_duration_since(Instant::now()));
+            }
+            let mut tried = Vec::new();
+            let exchange_fut = async {
+                // steer reads a body it may replay before it picks.
+                let Ok(body) = upstream_body(incoming, length, leg.plan.buffer_limit(length)).await
+                else {
+                    return Err(Failure::ClientBody);
+                };
+                cluster
+                    .forward(
+                        &leg,
+                        &parts.method,
+                        headers,
+                        &upstream_target,
+                        body,
+                        length,
+                        key,
+                        &mut tried,
+                    )
+                    .await
+            };
+            let result = match deadline {
+                Some(at) => tokio::time::timeout_at(at, exchange_fut)
+                    .await
+                    .unwrap_or(Err(Failure::Timeout)),
+                None => exchange_fut.await,
+            };
+            let access = access.tried(cluster.endpoints(), &tried);
+
+            let failure = match result {
+                Ok((resp, in_flight)) => {
+                    let Some(mut x) = exchange else {
+                        // The common case records in the body it already has.
+                        let mut resp = proxied(resp, deadline, permit, in_flight, Some(record));
+                        resp.headers_mut().insert(reqid::HEADER, id);
+                        log(&access, started, &resp, "");
+                        return resp;
+                    };
+                    let resp = proxied(resp, deadline, permit, in_flight, None);
+                    let next = x.upstream_response(resp).await;
+                    let again = Again {
+                        cluster,
+                        leg: &leg,
+                        method: &parts.method,
+                        target: &upstream_target,
+                        key,
+                        fwd: &fwd,
+                        deadline,
+                    };
+                    let mut resp = again.finish(x, next).await;
+                    resp.headers_mut().insert(reqid::HEADER, id);
+                    log(&access, started, &resp, "");
+                    return record.attach(resp);
+                }
+                Err(f) => f,
+            };
+            let (status, code, message, logged) = failure.describe();
+            let resp = error(&id, status, code, message);
+            let resp = deliver_generated(exchange, resp, code, &id);
+            log(&access, started, &resp, logged);
+            record.attach(resp)
+        }
+        .await;
+        leg.respond(&mut resp);
+        resp
     }
 }
 
@@ -1856,6 +2036,7 @@ impl Forwarding {
 /// hash key and forwarding, and the deadline its first try was held to.
 struct Again<'a> {
     cluster: &'a Cluster,
+    leg: &'a Leg,
     method: &'a Method,
     target: &'a [u8],
     key: Option<u64>,
@@ -1874,6 +2055,7 @@ impl Again<'_> {
             Upstream::Resend(headers) => headers,
         };
         self.fwd.apply(&mut headers);
+        self.leg.prepare(&mut headers);
         let id = &self.fwd.id;
         let Some(permit) = self.cluster.acquire() else {
             let resp = error(
@@ -1886,6 +2068,7 @@ impl Again<'_> {
         };
         let mut tried = Vec::new();
         let send = self.cluster.forward(
+            self.leg,
             self.method,
             headers,
             self.target,
@@ -1932,10 +2115,14 @@ impl Cluster {
     /// detector and observed as latency (at least [`FAILURE_PENALTY`] when
     /// it failed or answered 5xx). An attempt cancelled by the cluster
     /// timeout observes nothing, as steer skipped requests whose context
-    /// ended.
+    /// ended. The retries are the ones `leg` gives the request's route on
+    /// this cluster, drawing on the cluster's budget, and each attempt
+    /// carries its endpoint's address as `Host` when the route rewrites
+    /// the host to the endpoint.
     #[allow(clippy::too_many_arguments)]
     async fn forward(
         &self,
+        leg: &Leg,
         method: &Method,
         mut headers: HeaderMap,
         target: &[u8],
@@ -1951,13 +2138,15 @@ impl Cluster {
             ))
             .map_err(|_| Failure::Proxy)
         };
-        if let Some(r) = &self.retry {
-            r.budget.deposit();
+        if let Some(b) = &self.budget {
+            b.budget.deposit();
         }
+        let retry = leg.plan.retry.as_ref();
+        let endpoint_host = leg.endpoint_host();
         let safe = retry::idempotent(method, &headers);
         let replayable = body.replayable();
         set_framing(&mut headers, method, length);
-        let per_try = self.retry.as_ref().and_then(|r| r.policy.per_try_timeout());
+        let per_try = retry.and_then(Policy::per_try_timeout);
         let mut stream = Some(body);
 
         let Some(mut i) = self.balancer.as_ref().and_then(|b| b.pick(key, tried)) else {
@@ -1982,6 +2171,9 @@ impl Cluster {
             *out.uri_mut() = uri_for(&endpoint.address)?;
             *out.version_mut() = Version::HTTP_11;
             *out.headers_mut() = headers.clone();
+            if endpoint_host {
+                HostRewrite::Endpoint.apply(out.headers_mut(), &endpoint.address);
+            }
             let began = self.clock.now();
             let result = match retry::per_try(&*self.clock, per_try, self.client.send(out)).await {
                 Ok(r) => r.map(|(resp, _)| resp).map_err(Outcome::of_error),
@@ -2004,20 +2196,20 @@ impl Cluster {
             };
             endpoint.state.observe_latency(sample, now);
 
-            let next = self.retry.as_ref().and_then(|r| {
-                if !r.policy.retryable(attempt, replayable, safe, outcome) {
+            let next = retry.and_then(|policy| {
+                if !policy.retryable(attempt, replayable, safe, outcome) {
                     return None;
                 }
                 let next = self.balancer.as_ref()?.pick(key, tried)?;
-                if !r.budget.try_withdraw() {
+                // Every cluster a route retries on has a budget.
+                if !self.budget.as_ref()?.budget.try_withdraw() {
                     self.metrics.budget_exhausted();
                     tracing::debug!(cluster = self.config.name, "retry budget exhausted");
                     return None;
                 }
                 Some((
                     next,
-                    r.policy
-                        .backoff(attempt, health::unit(self.jitter.next_u64())),
+                    policy.backoff(attempt, health::unit(self.jitter.next_u64())),
                 ))
             });
             let Some((next, wait)) = next else {
@@ -2147,6 +2339,7 @@ fn deliver_generated(
 /// delivers is dropped.
 struct Refresh {
     cluster: Arc<Cluster>,
+    leg: Leg,
     method: Method,
     key: Option<u64>,
     headers: HeaderMap,
@@ -2159,6 +2352,7 @@ impl Refresh {
     async fn run(self) {
         let Refresh {
             cluster,
+            leg,
             method,
             key,
             headers,
@@ -2177,9 +2371,10 @@ impl Refresh {
             drop(exchange.deliver(resp, Delivery::Generated("overloaded")));
             return;
         };
-        let deadline = cluster.timeout.map(|t| Instant::now() + t);
+        let deadline = leg.plan.timeout.map(|t| Instant::now() + t);
         let mut tried = Vec::new();
         let send = cluster.forward(
+            &leg,
             &method,
             headers,
             &target,
@@ -2200,6 +2395,7 @@ impl Refresh {
                 let next = exchange.upstream_response(resp).await;
                 let again = Again {
                     cluster: &cluster,
+                    leg: &leg,
                     method: &method,
                     target: &target,
                     key,

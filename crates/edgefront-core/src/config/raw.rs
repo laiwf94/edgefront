@@ -306,6 +306,37 @@ raw_struct!(RawRoute, "an object" {
     cluster: String,
     weighted_clusters: Option<RawWeightedClusters>,
     mirror: Option<RawMirror>,
+    timeout: Option<Duration>,
+    retry: Option<RawRouteRetry>,
+    request_headers: Option<RawHeaderEdits>,
+    response_headers: Option<RawHeaderEdits>,
+    host_rewrite: Option<RawHostRewrite>,
+});
+
+raw_struct!(RawRouteRetry, "an object" {
+    max_retries: Option<i64>,
+    retry_on: Option<Vec<i64>>,
+    per_try_timeout: Option<Duration>,
+    backoff_base: Option<Duration>,
+    backoff_max: Option<Duration>,
+    max_body_bytes: Option<i64>,
+});
+
+raw_struct!(RawHeaderEdits, "an object" {
+    remove: Option<Vec<String>>,
+    add: Option<Vec<RawHeaderAdd>>,
+});
+
+raw_struct!(RawHeaderAdd, "an object" {
+    name: String,
+    value: String,
+    action: String,
+});
+
+raw_struct!(RawHostRewrite, "an object" {
+    literal: String,
+    header: String,
+    endpoint: bool,
 });
 
 raw_struct!(RawMirror, "an object" {

@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use edgefront_core::config::{
-    Cohort, Config, ConfigError, Format, Mirror, Policy, TlsVersion, ValueMatch, ValueTest,
-    WeightedCluster, defaults, limits,
+    Cohort, Config, ConfigError, Format, HeaderAction, HeaderAdd, HeaderEdits, HostRewrite, Mirror,
+    Policy, Retry, RetryOverride, TlsVersion, ValueMatch, ValueTest, WeightedCluster, defaults,
+    limits,
 };
 use proptest::prelude::*;
 
@@ -560,6 +561,361 @@ timeout = "2s"
             .to_string()
             .contains("duplicate route")
     );
+}
+
+/// A route's timeout, retry override, header edits and host rewrite, in
+/// JSON and in TOML, printed back unchanged.
+#[test]
+fn parses_route_policy() {
+    let doc = r#"{"listen":":80","clusters":[
+        {"name":"a","endpoints":[{"address":"h:1"}],"timeout":"10s",
+         "retry":{"max_retries":2,"per_try_timeout":"2s","backoff_base":"50ms","backoff_max":"100ms"}},
+        {"name":"b","endpoints":[{"address":"h:2"}]}],
+      "routes":[
+        {"path_prefix":"/a","cluster":"a","timeout":"3s",
+         "retry":{"max_retries":0}},
+        {"path_prefix":"/b","cluster":"b","timeout":"0s",
+         "retry":{"retry_on":[502,503],"per_try_timeout":"500ms","backoff_base":"200ms","max_body_bytes":0},
+         "request_headers":{"remove":["X-Secret"],
+           "add":[{"name":"X-Route","value":"b"},{"name":"x-env","value":"prod","action":"overwrite"},
+                  {"name":"x-a","value":"","action":"add_if_absent"},
+                  {"name":"x-b","value":"1","action":"overwrite_if_present"},
+                  {"name":"x-c","value":"2","action":"append"}]},
+         "response_headers":{"remove":["x-internal"]},
+         "host_rewrite":{"literal":"backend.internal:8080"}},
+        {"path_prefix":"/c","cluster":"a","host_rewrite":{"header":"X-Upstream-Host"}},
+        {"path_prefix":"/d","cluster":"a","host_rewrite":{"endpoint":true},
+         "retry":{"backoff_base":"300ms"}},
+        {"cluster":"a"}]}"#;
+    let c = parse(doc).unwrap();
+    let [a, b, cr, d, plain] = &c.routes[..] else {
+        panic!("five routes")
+    };
+    assert_eq!(a.timeout, Some(ms(3000)));
+    assert_eq!(
+        a.retry,
+        Some(RetryOverride {
+            max_retries: Some(0),
+            ..RetryOverride::default()
+        })
+    );
+    assert!(a.has_policy() && !a.has_conditions());
+    // Retries turned off on a cluster with a 2 s per-try timeout: the
+    // route's own 3 s timeout fits either way.
+    assert_eq!(
+        a.retry.as_ref().unwrap().over(c.clusters[0].retry.as_ref()),
+        None
+    );
+
+    assert_eq!(b.timeout, Some(Duration::ZERO));
+    let o = b.retry.as_ref().unwrap();
+    assert_eq!(o.retry_on, Some(vec![502, 503]));
+    assert_eq!(o.max_body_bytes, Some(0));
+    // On a cluster without retries the route's fields lie over the
+    // defaults, and a base above the default cap raises the cap.
+    let merged = o.over(None).unwrap();
+    assert_eq!(
+        merged,
+        Retry {
+            retry_on: vec![502, 503],
+            per_try_timeout: ms(500),
+            backoff_base: ms(200),
+            backoff_max: ms(250),
+            max_body_bytes: 0,
+            ..Retry::defaults()
+        }
+    );
+    assert_eq!(Retry::defaults().max_retries, defaults::MAX_RETRIES);
+    assert_eq!(
+        b.request_headers,
+        HeaderEdits {
+            remove: vec!["x-secret".into()],
+            add: vec![
+                HeaderAdd {
+                    name: "x-route".into(),
+                    value: "b".into(),
+                    action: HeaderAction::Append,
+                },
+                HeaderAdd {
+                    name: "x-env".into(),
+                    value: "prod".into(),
+                    action: HeaderAction::Overwrite,
+                },
+                HeaderAdd {
+                    name: "x-a".into(),
+                    value: String::new(),
+                    action: HeaderAction::AddIfAbsent,
+                },
+                HeaderAdd {
+                    name: "x-b".into(),
+                    value: "1".into(),
+                    action: HeaderAction::OverwriteIfPresent,
+                },
+                HeaderAdd {
+                    name: "x-c".into(),
+                    value: "2".into(),
+                    action: HeaderAction::Append,
+                },
+            ],
+        }
+    );
+    assert_eq!(b.response_headers.remove, ["x-internal"]);
+    assert_eq!(
+        b.host_rewrite,
+        Some(HostRewrite::Literal("backend.internal:8080".into()))
+    );
+    assert_eq!(
+        cr.host_rewrite,
+        Some(HostRewrite::Header("x-upstream-host".into()))
+    );
+    assert_eq!(d.host_rewrite, Some(HostRewrite::Endpoint));
+    // A base above the cluster's cap raises it, as in a cluster's block.
+    let dr = d
+        .retry
+        .as_ref()
+        .unwrap()
+        .over(c.clusters[0].retry.as_ref())
+        .unwrap();
+    assert_eq!(
+        (dr.backoff_base, dr.backoff_max, dr.max_retries),
+        (ms(300), ms(300), 2)
+    );
+    assert!(!plain.has_policy());
+
+    let json = serde_json::to_value(&c).unwrap();
+    assert_eq!(
+        json["routes"][1]["retry"],
+        serde_json::json!({"retry_on":[502,503],"per_try_timeout":"500ms",
+                           "backoff_base":"200ms","max_body_bytes":0})
+    );
+    assert_eq!(json["routes"][1]["timeout"], "0s");
+    assert_eq!(
+        json["routes"][1]["request_headers"]["add"][2],
+        serde_json::json!({"name":"x-a","value":"","action":"add_if_absent"})
+    );
+    assert_eq!(
+        json["routes"][1]["response_headers"],
+        serde_json::json!({"remove":["x-internal"]})
+    );
+    assert_eq!(
+        json["routes"][2]["host_rewrite"],
+        serde_json::json!({"header":"x-upstream-host"})
+    );
+    assert_eq!(
+        json["routes"][3]["host_rewrite"],
+        serde_json::json!({"endpoint":true})
+    );
+    for key in [
+        "timeout",
+        "retry",
+        "request_headers",
+        "response_headers",
+        "host_rewrite",
+    ] {
+        assert!(json["routes"][4].get(key).is_none(), "{key}");
+    }
+    assert_eq!(parse(&json.to_string()).unwrap(), c);
+
+    let toml = r#"listen = ":80"
+[[clusters]]
+name = "a"
+endpoints = [{address = "h:1"}]
+[[routes]]
+cluster = "a"
+timeout = "250ms"
+retry = {max_retries = 1, retry_on = [503]}
+host_rewrite = {literal = "api.internal"}
+[routes.request_headers]
+add = [{name = "x-route", value = "t", action = "overwrite"}]
+"#;
+    let c = Config::parse(toml.as_bytes(), Format::Toml).unwrap();
+    let r = &c.routes[0];
+    assert_eq!(r.timeout, Some(ms(250)));
+    assert_eq!(r.retry.as_ref().unwrap().max_retries, Some(1));
+    assert_eq!(r.request_headers.add[0].action, HeaderAction::Overwrite);
+    assert_eq!(
+        r.host_rewrite,
+        Some(HostRewrite::Literal("api.internal".into()))
+    );
+}
+
+#[test]
+fn rejects_bad_route_policy() {
+    let route = |r: &str| {
+        format!(
+            r#"{{"listen":":80","clusters":[
+                {{"name":"a","endpoints":[{{"address":"h:1"}}],"timeout":"1s"}},
+                {{"name":"r","endpoints":[{{"address":"h:2"}}],"timeout":"10s",
+                  "retry":{{"per_try_timeout":"2s","backoff_base":"100ms"}}}}],
+              "routes":[{r}]}}"#
+        )
+    };
+    let cases = [
+        (
+            r#"{"cluster":"a","timeout":"2h"}"#,
+            "routes[0].timeout: must be between 0s and 1h0m0s",
+        ),
+        (
+            r#"{"cluster":"a","timeout":"-1s"}"#,
+            "routes[0].timeout: must be between",
+        ),
+        (r#"{"cluster":"a","timeout":5}"#, "routes[0].timeout"),
+        (
+            r#"{"cluster":"a","retry":{"max_retries":6}}"#,
+            "routes[0].retry.max_retries: must be between 0 and 5",
+        ),
+        (
+            r#"{"cluster":"a","retry":{"retry_on":[404]}}"#,
+            "routes[0].retry.retry_on[0]: must be a 5xx status",
+        ),
+        (
+            r#"{"cluster":"a","retry":{"retry_on":[503,503]}}"#,
+            "routes[0].retry.retry_on[1]: duplicate status 503",
+        ),
+        (
+            r#"{"cluster":"a","retry":{"per_try_timeout":"2h"}}"#,
+            "routes[0].retry.per_try_timeout: must be between 0s and 1h0m0s",
+        ),
+        (
+            r#"{"cluster":"a","retry":{"backoff_base":"0s"}}"#,
+            "routes[0].retry.backoff_base: must be between 1ms and 1m0s",
+        ),
+        (
+            r#"{"cluster":"a","retry":{"backoff_max":"2m"}}"#,
+            "routes[0].retry.backoff_max: must be between 1ms and 1m0s",
+        ),
+        (
+            r#"{"cluster":"a","retry":{"max_body_bytes":-1}}"#,
+            "routes[0].retry.max_body_bytes: must be between 0 and 16777216",
+        ),
+        (
+            r#"{"cluster":"a","retry":{"budget":{"ratio":1}}}"#,
+            "unknown field \"budget\"",
+        ),
+        // Laid over the cluster: a cap below the cluster's base, a per-try
+        // timeout above the route's or the cluster's timeout.
+        (
+            r#"{"cluster":"r","retry":{"backoff_max":"50ms"}}"#,
+            "routes[0].retry.backoff_max: must not be less than backoff_base (100ms on cluster \"r\")",
+        ),
+        (
+            r#"{"cluster":"a","retry":{"backoff_base":"20ms","backoff_max":"10ms"}}"#,
+            "routes[0].retry.backoff_max: must not be less than backoff_base (20ms on cluster \"a\")",
+        ),
+        (
+            r#"{"cluster":"a","retry":{"per_try_timeout":"2s"}}"#,
+            "routes[0].retry.per_try_timeout: must not exceed the timeout (1s on cluster \"a\")",
+        ),
+        (
+            r#"{"cluster":"r","timeout":"1s"}"#,
+            "routes[0].timeout: must not be less than cluster \"r\"'s retry.per_try_timeout (2s)",
+        ),
+        (
+            r#"{"weighted_clusters":{"clusters":[{"name":"a","weight":1},{"name":"r","weight":1}]},"timeout":"1500ms"}"#,
+            "routes[0].timeout: must not be less than cluster \"r\"'s retry.per_try_timeout (2s)",
+        ),
+        (
+            r#"{"cluster":"a","request_headers":{"remove":["Host"]}}"#,
+            "routes[0].request_headers.remove[0]: host cannot be edited by a route",
+        ),
+        (
+            r#"{"cluster":"a","request_headers":{"remove":[""]}}"#,
+            "routes[0].request_headers.remove[0]: is required",
+        ),
+        (
+            r#"{"cluster":"a","request_headers":{"add":[{"name":"transfer-encoding","value":"x"}]}}"#,
+            "routes[0].request_headers.add[0].name: transfer-encoding cannot be edited by a route",
+        ),
+        (
+            r#"{"cluster":"a","response_headers":{"add":[{"name":"bad name","value":"x"}]}}"#,
+            "routes[0].response_headers.add[0].name: \"bad name\" is not a header name",
+        ),
+        (
+            r#"{"cluster":"a","response_headers":{"add":[{"name":"x-a","value":"a\nb"}]}}"#,
+            "routes[0].response_headers.add[0].value: is not a valid header value",
+        ),
+        (
+            r#"{"cluster":"a","response_headers":{"add":[{"name":"x-a","value":"1","action":"prepend"}]}}"#,
+            "routes[0].response_headers.add[0].action: unknown action \"prepend\"",
+        ),
+        (
+            r#"{"cluster":"a","response_headers":{"add":[{"name":"x-a"}],"other":1}}"#,
+            "unknown field",
+        ),
+        (
+            r#"{"cluster":"a","host_rewrite":{}}"#,
+            "routes[0].host_rewrite: set exactly one of literal, header and endpoint",
+        ),
+        (
+            r#"{"cluster":"a","host_rewrite":{"literal":"a","endpoint":true}}"#,
+            "routes[0].host_rewrite: set exactly one",
+        ),
+        (
+            r#"{"cluster":"a","host_rewrite":{"literal":"user@a"}}"#,
+            "routes[0].host_rewrite.literal: \"user@a\" is not a host or host:port",
+        ),
+        (
+            r#"{"cluster":"a","host_rewrite":{"literal":"a/b"}}"#,
+            "routes[0].host_rewrite.literal",
+        ),
+        (
+            r#"{"cluster":"a","host_rewrite":{"header":"host"}}"#,
+            "routes[0].host_rewrite.header: host cannot name the new host",
+        ),
+        (
+            r#"{"cluster":"a","host_rewrite":{"header":"a b"}}"#,
+            "routes[0].host_rewrite.header: \"a b\" is not a header name",
+        ),
+        (
+            r#"{"cluster":"a","host_rewrite":"endpoint"}"#,
+            "routes[0].host_rewrite: expected an object",
+        ),
+    ];
+    for (r, want) in cases {
+        match parse(&route(r)) {
+            Ok(_) => panic!("{r}: accepted, want {want}"),
+            Err(e) => assert!(e.to_string().contains(want), "{r}: {e}"),
+        }
+    }
+    let long = "v".repeat(limits::MAX_HEADER_VALUE_LEN + 1);
+    let err = parse(&route(&format!(
+        r#"{{"cluster":"a","request_headers":{{"add":[{{"name":"x","value":"{long}"}}]}}}}"#
+    )))
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("routes[0].request_headers.add[0].value: longer than 8192 bytes")
+    );
+    let many: Vec<String> = (0..=limits::MAX_HEADER_EDITS)
+        .map(|i| format!("\"x-{i}\""))
+        .collect();
+    let err = parse(&route(&format!(
+        r#"{{"cluster":"a","response_headers":{{"remove":[{}]}}}}"#,
+        many.join(",")
+    )))
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("routes[0].response_headers: at most 64 edits")
+    );
+    // Two routes that differ only in policy are still duplicates.
+    let dup = route(r#"{"cluster":"a"},{"cluster":"a","timeout":"1s"}"#);
+    assert!(
+        parse(&dup)
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate route")
+    );
+    // What fits: a route timeout of zero lifts the limit above any per-try
+    // timeout, and retries off need none.
+    for ok in [
+        r#"{"cluster":"r","timeout":"0s"}"#,
+        r#"{"cluster":"r","timeout":"1s","retry":{"max_retries":0}}"#,
+        r#"{"cluster":"r","timeout":"1s","retry":{"per_try_timeout":"1s"}}"#,
+        r#"{"cluster":"a","retry":{"backoff_base":"2s"}}"#,
+    ] {
+        parse(&route(ok)).unwrap_or_else(|e| panic!("{ok}: {e}"));
+    }
 }
 
 #[test]
@@ -1528,6 +1884,7 @@ fn route(i: usize) -> BoxedStrategy<String> {
                 format!(r#""weighted_clusters":{{"clusters":[{{"name":"a","weight":{w}}}]{cohort},"salt":"s{w}"}}"#)
             }),
         ],
+        opt(route_policy()),
         opt(prop_oneof![
             mostly(Just(r#""mirror":{"cluster":"a"}"#.to_owned()), Just(r#""mirror":{"cluster":"missing"}"#.to_owned())),
             (0u32..=1_000_001, 0u64..=70_000, 0u32..3).prop_map(|(sample, body, flight)| {
@@ -1535,8 +1892,67 @@ fn route(i: usize) -> BoxedStrategy<String> {
             }),
         ]),
     )
-        .prop_map(|(host, path, conditions, cluster, mirror)| {
-            object(vec![field("host", &host), Some(path), conditions, Some(cluster), mirror])
+        .prop_map(|(host, path, conditions, cluster, policy, mirror)| {
+            object(vec![field("host", &host), Some(path), conditions, Some(cluster), policy, mirror])
+        })
+        .boxed()
+}
+
+/// A route's timeout, retry override, header edits and host rewrite, some
+/// of them out of range or naming headers a route may not touch.
+fn route_policy() -> BoxedStrategy<String> {
+    (
+        opt(duration(0, 3_600_000)),
+        opt((
+            opt(int(0, 5)),
+            opt(mostly(Just("[503,502]"), Just("[404]"))),
+            opt(duration(0, 20_000)),
+            opt(duration(1, 60_000)),
+            opt(duration(1, 60_000)),
+            opt(int(0, 16 << 20)),
+        )),
+        opt(prop_oneof![
+            Just(r#"{"remove":["X-Secret"],"add":[{"name":"x-route","value":"r"},{"name":"x-env","value":"prod","action":"overwrite"}]}"#),
+            Just(r#"{"add":[{"name":"x-a","value":"1","action":"add_if_absent"},{"name":"x-b","value":"","action":"overwrite_if_present"}]}"#),
+            Just(r#"{"remove":["host"]}"#),
+            Just(r#"{"add":[{"name":"x-a","value":"1","action":"prepend"}]}"#),
+        ]),
+        opt(prop_oneof![
+            Just(r#"{"remove":["x-internal"]}"#),
+            Just(r#"{"add":[{"name":"Content-Length","value":"0"}]}"#),
+        ]),
+        opt(prop_oneof![
+            Just(r#"{"literal":"backend.internal:8080"}"#),
+            Just(r#"{"header":"X-Upstream-Host"}"#),
+            Just(r#"{"endpoint":true}"#),
+            Just(r#"{"literal":"a@b"}"#),
+            Just(r#"{}"#),
+        ]),
+    )
+        .prop_map(|(timeout, retry, req, resp, host)| {
+            let retry = retry.map(|(n, on, per_try, base, max, body)| {
+                object(vec![
+                    field("max_retries", &n),
+                    on.map(|on| format!("\"retry_on\":{on}")),
+                    field("per_try_timeout", &per_try),
+                    field("backoff_base", &base),
+                    field("backoff_max", &max),
+                    field("max_body_bytes", &body),
+                ])
+            });
+            let parts = vec![
+                field("timeout", &timeout),
+                retry.map(|r| format!("\"retry\":{r}")),
+                req.map(|e| format!("\"request_headers\":{e}")),
+                resp.map(|e| format!("\"response_headers\":{e}")),
+                host.map(|h| format!("\"host_rewrite\":{h}")),
+            ];
+            let joined: Vec<String> = parts.into_iter().flatten().collect();
+            if joined.is_empty() {
+                "\"timeout\":\"0s\"".to_owned()
+            } else {
+                joined.join(",")
+            }
         })
         .boxed()
 }
@@ -1657,6 +2073,34 @@ proptest! {
             prop_assert!(r.path.is_empty() || r.path.starts_with('/'));
             for h in &r.headers {
                 prop_assert_eq!(&h.name, &h.name.to_lowercase());
+            }
+            if let Some(t) = r.timeout {
+                prop_assert!(t <= limits::MAX_ROUTE_TIMEOUT);
+            }
+            for e in [&r.request_headers, &r.response_headers] {
+                prop_assert!(e.remove.len() + e.add.len() <= limits::MAX_HEADER_EDITS);
+                let names = e.remove.iter().chain(e.add.iter().map(|a| &a.name));
+                for n in names {
+                    prop_assert_eq!(n, &n.to_lowercase());
+                    prop_assert!(!limits::PROTECTED_HEADERS.contains(&n.as_str()));
+                }
+            }
+            // A route's retries over each of its clusters are retries a
+            // cluster could have been given itself.
+            for (name, _) in r.targets() {
+                let cl = c.clusters.iter().find(|c| c.name == name).unwrap();
+                let timeout = r.timeout.unwrap_or(cl.timeout);
+                let retry = match &r.retry {
+                    Some(o) => o.over(cl.retry.as_ref()),
+                    None => cl.retry.clone(),
+                };
+                if let Some(rt) = retry {
+                    prop_assert!(rt.max_retries <= limits::MAX_RETRIES);
+                    prop_assert!(rt.backoff_max >= rt.backoff_base);
+                    prop_assert!(rt.backoff_base >= limits::MIN_BACKOFF);
+                    prop_assert!(timeout.is_zero() || rt.per_try_timeout <= timeout);
+                    prop_assert!(rt.retry_on.iter().all(|s| (500..=599).contains(s)));
+                }
             }
             if let Some(m) = &r.mirror {
                 prop_assert!(names.contains(&m.cluster.as_str()));

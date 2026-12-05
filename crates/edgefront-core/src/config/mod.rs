@@ -69,6 +69,35 @@ pub mod limits {
     pub const MAX_MIRROR_IN_FLIGHT: u32 = 65_536;
     /// The longest a mirror's copy may take.
     pub const MAX_MIRROR_TIMEOUT: Duration = Duration::from_secs(60);
+    /// The longest route `timeout`, as for a cluster's.
+    pub const MAX_ROUTE_TIMEOUT: Duration = Duration::from_secs(3600);
+    /// The longest per-try timeout, for a cluster or a route.
+    pub const MAX_PER_TRY_TIMEOUT: Duration = Duration::from_secs(3600);
+    /// The shortest and longest retry backoff, for a cluster or a route.
+    pub const MIN_BACKOFF: Duration = Duration::from_millis(1);
+    pub const MAX_BACKOFF: Duration = Duration::from_secs(60);
+    /// The most edits in one of a route's `request_headers` or
+    /// `response_headers`, removals and additions together.
+    pub const MAX_HEADER_EDITS: usize = 64;
+    /// The longest value a route adds to a header.
+    pub const MAX_HEADER_VALUE_LEN: usize = 8192;
+    /// The headers a route may not edit: the hop-by-hop ones, `Host`
+    /// (rewritten with `host_rewrite` instead) and `Content-Length`, so a
+    /// route can neither break the message framing nor smuggle a second
+    /// meaning past the next hop.
+    pub const PROTECTED_HEADERS: [&str; 11] = [
+        "connection",
+        "proxy-connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+        "host",
+        "content-length",
+    ];
     /// Validation stops listing problems after this many.
     pub const MAX_ERRORS: usize = 20;
     pub const MAX_CERTIFICATES: usize = 256;
@@ -423,6 +452,25 @@ pub struct Route {
     /// A copy of each sampled request goes to a shadow cluster too.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mirror: Option<Mirror>,
+    /// The whole exchange's limit for this route, replacing its cluster's;
+    /// zero means none.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "opt_go_duration"
+    )]
+    pub timeout: Option<Duration>,
+    /// Retry fields that replace the cluster's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry: Option<RetryOverride>,
+    /// Edits to the request sent upstream.
+    #[serde(skip_serializing_if = "HeaderEdits::is_empty")]
+    pub request_headers: HeaderEdits,
+    /// Edits to the response sent to the client.
+    #[serde(skip_serializing_if = "HeaderEdits::is_empty")]
+    pub response_headers: HeaderEdits,
+    /// What the `Host` sent upstream becomes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_rewrite: Option<HostRewrite>,
 }
 
 impl Route {
@@ -434,6 +482,16 @@ impl Route {
             || !self.methods.is_empty()
             || !self.headers.is_empty()
             || !self.query.is_empty()
+    }
+
+    /// Whether the route sets any policy of its own: a timeout, retries,
+    /// header edits or a host rewrite.
+    pub fn has_policy(&self) -> bool {
+        self.timeout.is_some()
+            || self.retry.is_some()
+            || !self.request_headers.is_empty()
+            || !self.response_headers.is_empty()
+            || self.host_rewrite.is_some()
     }
 
     /// The clusters the route may send a request to, with their weights:
@@ -572,6 +630,119 @@ pub struct Mirror {
     pub max_in_flight: u32,
     /// Append `-shadow` to the copy's host name, as Envoy does.
     pub shadow_host_suffix: bool,
+}
+
+/// The retry fields a route replaces, as Envoy's route-level
+/// `retry_policy`. `None` keeps the cluster's value, or the default a
+/// cluster's empty `retry` block takes when the cluster has no retries.
+/// The retry budget is always the cluster's.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct RetryOverride {
+    /// Zero turns retries off for the route.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_retries: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_on: Option<Vec<u16>>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "opt_go_duration"
+    )]
+    pub per_try_timeout: Option<Duration>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "opt_go_duration"
+    )]
+    pub backoff_base: Option<Duration>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "opt_go_duration"
+    )]
+    pub backoff_max: Option<Duration>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_body_bytes: Option<u64>,
+}
+
+/// Headers a route removes and then adds, in order, as Envoy evaluates
+/// `*_headers_to_remove` and `*_headers_to_add`. Names are lower case.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct HeaderEdits {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub remove: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub add: Vec<HeaderAdd>,
+}
+
+impl HeaderEdits {
+    /// Whether the edits change nothing.
+    pub fn is_empty(&self) -> bool {
+        self.remove.is_empty() && self.add.is_empty()
+    }
+}
+
+/// One header a route adds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HeaderAdd {
+    pub name: String,
+    pub value: String,
+    pub action: HeaderAction,
+}
+
+/// How an added header meets values already there, as Envoy's
+/// `append_action`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HeaderAction {
+    /// After any values already there.
+    #[default]
+    Append,
+    /// In place of every value already there, or added.
+    Overwrite,
+    /// Only when the header is absent.
+    AddIfAbsent,
+    /// In place of the values, only when the header is present.
+    OverwriteIfPresent,
+}
+
+impl HeaderAction {
+    /// The action the configuration names, as its `action` field spells
+    /// it.
+    pub fn from_name(name: &str) -> Option<HeaderAction> {
+        Some(match name {
+            "append" => HeaderAction::Append,
+            "overwrite" => HeaderAction::Overwrite,
+            "add_if_absent" => HeaderAction::AddIfAbsent,
+            "overwrite_if_present" => HeaderAction::OverwriteIfPresent,
+            _ => return None,
+        })
+    }
+}
+
+/// What the `Host` a route sends upstream becomes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostRewrite {
+    /// A fixed authority (`host` or `host:port`), as Envoy's
+    /// `host_rewrite_literal`.
+    Literal(String),
+    /// The value of a request header, by its lower-case name, when the
+    /// request carries exactly one that is an authority, as Envoy's
+    /// `host_rewrite_header`.
+    Header(String),
+    /// The address of the endpoint the request goes to, as Envoy's
+    /// `auto_host_rewrite`.
+    Endpoint,
+}
+
+impl Serialize for HostRewrite {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut m = s.serialize_map(Some(1))?;
+        match self {
+            HostRewrite::Literal(a) => m.serialize_entry("literal", a)?,
+            HostRewrite::Header(h) => m.serialize_entry("header", h)?,
+            HostRewrite::Endpoint => m.serialize_entry("endpoint", &true)?,
+        }
+        m.end()
+    }
 }
 
 /// What keeps a client in its canary cohort.
@@ -818,6 +989,66 @@ pub struct Retry {
     pub budget: Budget,
 }
 
+impl Retry {
+    /// The block a cluster gets when its config names `retry` with no
+    /// fields: what a route turning retries on starts from.
+    pub fn defaults() -> Retry {
+        Retry {
+            max_retries: defaults::MAX_RETRIES,
+            retry_on: defaults::RETRY_ON.to_vec(),
+            per_try_timeout: Duration::ZERO,
+            backoff_base: defaults::BACKOFF_BASE,
+            backoff_max: defaults::BACKOFF_MAX.max(defaults::BACKOFF_BASE),
+            max_body_bytes: defaults::RETRY_BODY_BYTES,
+            budget: Budget {
+                ratio: defaults::BUDGET_RATIO,
+                min_per_second: defaults::BUDGET_MIN_PER_SECOND,
+                window: defaults::BUDGET_WINDOW,
+            },
+        }
+    }
+}
+
+impl RetryOverride {
+    /// `base` (a cluster's retries, or [`Retry::defaults`] for a cluster
+    /// without) with these fields laid over it, or `None` when they turn
+    /// retries off. A `backoff_base` with no `backoff_max` raises the cap
+    /// to at least the base, as a cluster's block does. Ranges are not
+    /// checked here: validation checks them field by field.
+    pub fn over(&self, base: Option<&Retry>) -> Option<Retry> {
+        let r = self.laid_over(base);
+        (r.max_retries > 0).then_some(r)
+    }
+
+    /// [`RetryOverride::over`] before retries turned off are dropped:
+    /// with `max_retries` zero, the settings turning them back on gives.
+    pub fn laid_over(&self, base: Option<&Retry>) -> Retry {
+        let mut r = base.cloned().unwrap_or_else(Retry::defaults);
+        if let Some(n) = self.max_retries {
+            r.max_retries = n;
+        }
+        if let Some(statuses) = &self.retry_on {
+            r.retry_on.clone_from(statuses);
+        }
+        if let Some(d) = self.per_try_timeout {
+            r.per_try_timeout = d;
+        }
+        if let Some(d) = self.backoff_base {
+            r.backoff_base = d;
+            if self.backoff_max.is_none() {
+                r.backoff_max = r.backoff_max.max(d);
+            }
+        }
+        if let Some(d) = self.backoff_max {
+            r.backoff_max = d;
+        }
+        if let Some(n) = self.max_body_bytes {
+            r.max_body_bytes = n;
+        }
+        r
+    }
+}
+
 /// Limits retries to `ratio` of requests plus `min_per_second`, over
 /// `window`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -832,6 +1063,13 @@ fn go_duration<S: Serializer>(d: &Duration, s: S) -> Result<S::Ok, S::Error> {
     // Validated durations are at most a day, far inside i64 nanoseconds.
     let nanos = i64::try_from(d.as_nanos()).unwrap_or(i64::MAX);
     s.serialize_str(&go::format_duration(nanos))
+}
+
+fn opt_go_duration<S: Serializer>(d: &Option<Duration>, s: S) -> Result<S::Ok, S::Error> {
+    match d {
+        Some(d) => go_duration(d, s),
+        None => s.serialize_none(),
+    }
 }
 
 /// The syntax of a configuration file.

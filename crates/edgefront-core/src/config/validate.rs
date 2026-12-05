@@ -7,15 +7,15 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use super::raw::{
-    self, RawCluster, RawConfig, RawHttp2, RawMirror, RawRoute, RawTls, RawValueMatch,
-    RawWeightedClusters,
+    self, RawCluster, RawConfig, RawHeaderEdits, RawHostRewrite, RawHttp2, RawMirror, RawRoute,
+    RawRouteRetry, RawTls, RawValueMatch, RawWeightedClusters,
 };
 use super::{
     Acme, AcmeChallenge, Budget, Certificate, CipherSuite, ClientAuth, Cluster, Cohort, Config,
-    ConfigError, DeltaSource, Discovery, DiscoverySource, Endpoint, FieldError, HealthCheck, Http2,
-    IpPrefix, KubernetesSource, Mirror, Ocsp, OutlierDetection, Policy, Retry, Route, Tls,
-    TlsVersion, UpstreamProtocol, UpstreamTls, ValueMatch, ValueTest, WeightedCluster,
-    WeightedClusters, defaults, go, limits,
+    ConfigError, DeltaSource, Discovery, DiscoverySource, Endpoint, FieldError, HeaderAction,
+    HeaderAdd, HeaderEdits, HealthCheck, HostRewrite, Http2, IpPrefix, KubernetesSource, Mirror,
+    Ocsp, OutlierDetection, Policy, Retry, RetryOverride, Route, Tls, TlsVersion, UpstreamProtocol,
+    UpstreamTls, ValueMatch, ValueTest, WeightedCluster, WeightedClusters, defaults, go, limits,
 };
 
 const MS: i64 = 1_000_000;
@@ -233,6 +233,7 @@ impl Validator {
         for (i, rr) in routes.iter().enumerate() {
             let path = format!("routes[{i}]");
             let r = self.route(&path, rr, &names);
+            self.policy_fits(&path, &r, &cfg.clusters);
             if r.has_conditions() {
                 let key = ConditionKey::of(&r);
                 if let Some((j, _)) = seen_conditions.iter().find(|(_, k)| *k == key) {
@@ -342,7 +343,264 @@ impl Validator {
         if let Some(m) = &rr.mirror {
             r.mirror = Some(self.mirror(&format!("{path}.mirror"), m, clusters));
         }
+        if rr.timeout.is_some() {
+            let t = self.dur_in(
+                &format!("{path}.timeout"),
+                rr.timeout,
+                0,
+                0,
+                nanos(limits::MAX_ROUTE_TIMEOUT),
+            );
+            r.timeout = Some(to_std(t));
+        }
+        if let Some(o) = &rr.retry {
+            r.retry = Some(self.retry_override(&format!("{path}.retry"), o));
+        }
+        if let Some(e) = &rr.request_headers {
+            r.request_headers = self.header_edits(&format!("{path}.request_headers"), e);
+        }
+        if let Some(e) = &rr.response_headers {
+            r.response_headers = self.header_edits(&format!("{path}.response_headers"), e);
+        }
+        if let Some(h) = &rr.host_rewrite {
+            r.host_rewrite = self.host_rewrite(&format!("{path}.host_rewrite"), h);
+        }
         r
+    }
+
+    /// A route's `retry`: each field it sets, in the range a cluster's
+    /// `retry` allows. There is no `budget`: a route's retries draw on
+    /// its cluster's.
+    fn retry_override(&mut self, path: &str, o: &RawRouteRetry) -> RetryOverride {
+        let mut out = RetryOverride::default();
+        if o.max_retries.is_some() {
+            let n = self.int_in(
+                &format!("{path}.max_retries"),
+                o.max_retries,
+                0,
+                0,
+                limits::MAX_RETRIES.into(),
+            );
+            out.max_retries = Some(narrow(n));
+        }
+        if let Some(statuses) = &o.retry_on {
+            let mut seen = HashSet::new();
+            let mut list = Vec::with_capacity(statuses.len());
+            for (i, &s) in statuses.iter().enumerate() {
+                if !(500..=599).contains(&s) {
+                    self.add(format!("{path}.retry_on[{i}]"), "must be a 5xx status");
+                }
+                if !seen.insert(s) {
+                    self.add(
+                        format!("{path}.retry_on[{i}]"),
+                        format!("duplicate status {s}"),
+                    );
+                }
+                list.push(narrow(s));
+            }
+            out.retry_on = Some(list);
+        }
+        if o.per_try_timeout.is_some() {
+            let d = self.dur_in(
+                &format!("{path}.per_try_timeout"),
+                o.per_try_timeout,
+                0,
+                0,
+                nanos(limits::MAX_PER_TRY_TIMEOUT),
+            );
+            out.per_try_timeout = Some(to_std(d));
+        }
+        let (lo, hi) = (nanos(limits::MIN_BACKOFF), nanos(limits::MAX_BACKOFF));
+        if o.backoff_base.is_some() {
+            let d = self.dur_in(&format!("{path}.backoff_base"), o.backoff_base, 0, lo, hi);
+            out.backoff_base = Some(to_std(d));
+        }
+        if o.backoff_max.is_some() {
+            let d = self.dur_in(&format!("{path}.backoff_max"), o.backoff_max, 0, lo, hi);
+            out.backoff_max = Some(to_std(d));
+        }
+        if let Some(b) = o.max_body_bytes {
+            if b < 0 || b > limits::MAX_RETRY_BODY_BYTES as i64 {
+                self.add(
+                    format!("{path}.max_body_bytes"),
+                    format!("must be between 0 and {}", limits::MAX_RETRY_BODY_BYTES),
+                );
+            }
+            out.max_body_bytes = Some(u64::try_from(b).unwrap_or(0));
+        }
+        out
+    }
+
+    /// A route's `request_headers` or `response_headers`: valid names
+    /// outside [`limits::PROTECTED_HEADERS`], valid values and known
+    /// actions, at most [`limits::MAX_HEADER_EDITS`] in all.
+    fn header_edits(&mut self, path: &str, e: &RawHeaderEdits) -> HeaderEdits {
+        let remove = e.remove.as_deref().unwrap_or_default();
+        let add = e.add.as_deref().unwrap_or_default();
+        if remove.len() + add.len() > limits::MAX_HEADER_EDITS {
+            self.add(path, format!("at most {} edits", limits::MAX_HEADER_EDITS));
+        }
+        let mut out = HeaderEdits::default();
+        for (i, name) in remove.iter().enumerate() {
+            if let Some(n) = self.edited_name(&format!("{path}.remove[{i}]"), name) {
+                out.remove.push(n);
+            }
+        }
+        for (i, a) in add.iter().enumerate() {
+            let at = format!("{path}.add[{i}]");
+            let name = self.edited_name(&format!("{at}.name"), &a.name);
+            if a.value.len() > limits::MAX_HEADER_VALUE_LEN {
+                self.add(
+                    format!("{at}.value"),
+                    format!("longer than {} bytes", limits::MAX_HEADER_VALUE_LEN),
+                );
+            } else if http::HeaderValue::from_str(&a.value).is_err() {
+                self.add(format!("{at}.value"), "is not a valid header value");
+            }
+            let action = if a.action.is_empty() {
+                HeaderAction::Append
+            } else if let Some(act) = HeaderAction::from_name(&a.action) {
+                act
+            } else {
+                self.add(
+                    format!("{at}.action"),
+                    format!(
+                        "unknown action {}; want append, overwrite, add_if_absent or overwrite_if_present",
+                        go::quote(&a.action)
+                    ),
+                );
+                HeaderAction::Append
+            };
+            if let Some(name) = name {
+                out.add.push(HeaderAdd {
+                    name,
+                    value: a.value.clone(),
+                    action,
+                });
+            }
+        }
+        out
+    }
+
+    /// A header name a route edits, lower-cased, or `None` after adding
+    /// the error.
+    fn edited_name(&mut self, path: &str, name: &str) -> Option<String> {
+        if name.is_empty() {
+            self.add(path, "is required");
+            return None;
+        }
+        let Ok(n) = http::HeaderName::from_bytes(name.as_bytes()) else {
+            self.add(path, format!("{} is not a header name", go::quote(name)));
+            return None;
+        };
+        if limits::PROTECTED_HEADERS.contains(&n.as_str()) {
+            self.add(path, format!("{n} cannot be edited by a route"));
+            return None;
+        }
+        Some(n.as_str().to_owned())
+    }
+
+    /// A route's `host_rewrite`: exactly one of `literal` (an authority),
+    /// `header` (a name a route may read) and `endpoint`.
+    fn host_rewrite(&mut self, path: &str, h: &RawHostRewrite) -> Option<HostRewrite> {
+        let set = [!h.literal.is_empty(), !h.header.is_empty(), h.endpoint]
+            .iter()
+            .filter(|s| **s)
+            .count();
+        if set != 1 {
+            self.add(path, "set exactly one of literal, header and endpoint");
+            return None;
+        }
+        if !h.literal.is_empty() {
+            let ok = !h.literal.contains('@')
+                && h.literal.parse::<http::uri::Authority>().is_ok()
+                && http::HeaderValue::from_str(&h.literal).is_ok();
+            if !ok {
+                self.add(
+                    format!("{path}.literal"),
+                    format!("{} is not a host or host:port", go::quote(&h.literal)),
+                );
+                return None;
+            }
+            return Some(HostRewrite::Literal(h.literal.clone()));
+        }
+        if !h.header.is_empty() {
+            let at = format!("{path}.header");
+            let Ok(n) = http::HeaderName::from_bytes(h.header.as_bytes()) else {
+                self.add(at, format!("{} is not a header name", go::quote(&h.header)));
+                return None;
+            };
+            if limits::PROTECTED_HEADERS.contains(&n.as_str()) {
+                self.add(at, format!("{n} cannot name the new host"));
+                return None;
+            }
+            return Some(HostRewrite::Header(n.as_str().to_owned()));
+        }
+        Some(HostRewrite::Endpoint)
+    }
+
+    /// Whether a route's timeout and retries, laid over each cluster it
+    /// sends to, give settings a cluster could have been given itself:
+    /// a backoff cap no less than its base, and a per-try timeout no
+    /// longer than the whole exchange's.
+    fn policy_fits(&mut self, path: &str, r: &Route, clusters: &[Cluster]) {
+        if r.timeout.is_none() && r.retry.is_none() {
+            return;
+        }
+        for (name, _) in r.targets() {
+            let Some(c) = clusters.iter().find(|c| c.name == name) else {
+                continue;
+            };
+            let timeout = r.timeout.unwrap_or(c.timeout);
+            let retry = match &r.retry {
+                None => c.retry.clone(),
+                Some(o) => {
+                    // The backoff pair must hold even when the route turns
+                    // retries off, so turning them back on is safe.
+                    let m = o.laid_over(c.retry.as_ref());
+                    if o.backoff_max.is_some() && m.backoff_max < m.backoff_base {
+                        self.add(
+                            format!("{path}.retry.backoff_max"),
+                            format!(
+                                "must not be less than backoff_base ({} on cluster {})",
+                                go::format_duration(nanos(m.backoff_base)),
+                                go::quote(name)
+                            ),
+                        );
+                    }
+                    o.over(c.retry.as_ref())
+                }
+            };
+            if let Some(rt) = &retry
+                && !timeout.is_zero()
+                && rt.per_try_timeout > timeout
+            {
+                let own = r
+                    .retry
+                    .as_ref()
+                    .is_some_and(|o| o.per_try_timeout.is_some());
+                let (field, message) = if own {
+                    (
+                        "retry.per_try_timeout",
+                        format!(
+                            "must not exceed the timeout ({} on cluster {})",
+                            go::format_duration(nanos(timeout)),
+                            go::quote(name)
+                        ),
+                    )
+                } else {
+                    (
+                        "timeout",
+                        format!(
+                            "must not be less than cluster {}'s retry.per_try_timeout ({})",
+                            go::quote(name),
+                            go::format_duration(nanos(rt.per_try_timeout))
+                        ),
+                    )
+                };
+                self.add(format!("{path}.{field}"), message);
+            }
+        }
     }
 
     /// A route's `mirror`: a known shadow cluster and the copy's limits.

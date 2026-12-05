@@ -37,39 +37,27 @@
 use std::fmt;
 use std::time::Duration;
 
-use edgefront_core::config::{self, defaults, limits};
+use edgefront_core::config::{self, limits};
 use http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use http::uri::Authority;
 
 use crate::retry;
 
 /// The longest route timeout, an hour, the cluster timeout's limit.
-pub const MAX_TIMEOUT: Duration = Duration::from_secs(3600);
+pub const MAX_TIMEOUT: Duration = limits::MAX_ROUTE_TIMEOUT;
 
 /// The longest per-try timeout, an hour.
-pub const MAX_PER_TRY_TIMEOUT: Duration = Duration::from_secs(3600);
+pub const MAX_PER_TRY_TIMEOUT: Duration = limits::MAX_PER_TRY_TIMEOUT;
 
 /// The shortest and longest backoff, as for a cluster.
-pub const BACKOFF_RANGE: (Duration, Duration) = (Duration::from_millis(1), Duration::from_secs(60));
+pub const BACKOFF_RANGE: (Duration, Duration) = (limits::MIN_BACKOFF, limits::MAX_BACKOFF);
 
 /// The most edits in one [`HeaderEdits`], removals and additions together.
-pub const MAX_HEADER_EDITS: usize = 64;
+pub const MAX_HEADER_EDITS: usize = limits::MAX_HEADER_EDITS;
 
 /// The headers no edit may name: the hop-by-hop ones, `Host` and
-/// `Content-Length`.
-const PROTECTED: [&str; 11] = [
-    "connection",
-    "proxy-connection",
-    "keep-alive",
-    "proxy-authenticate",
-    "proxy-authorization",
-    "te",
-    "trailer",
-    "transfer-encoding",
-    "upgrade",
-    "host",
-    "content-length",
-];
+/// `Content-Length`. Config validation refuses the same ones.
+const PROTECTED: [&str; 11] = limits::PROTECTED_HEADERS;
 
 /// A route policy that cannot be used with its cluster, with the field it
 /// is about, such as `retry.per_try_timeout`.
@@ -159,6 +147,34 @@ pub struct HeaderEdits {
 }
 
 impl HeaderEdits {
+    /// The edits a validated route's config names, under `field`.
+    pub fn from_config(e: &config::HeaderEdits, field: &str) -> Result<HeaderEdits, PolicyError> {
+        let name = |n: &str, at: String| {
+            HeaderName::from_bytes(n.as_bytes())
+                .map_err(|_| PolicyError::new(at, "not a header name"))
+        };
+        let mut out = HeaderEdits::default();
+        for (i, n) in e.remove.iter().enumerate() {
+            out.remove.push(name(n, format!("{field}.remove[{i}]"))?);
+        }
+        for (i, a) in e.add.iter().enumerate() {
+            out.add.push(HeaderAdd {
+                name: name(&a.name, format!("{field}.add[{i}].name"))?,
+                value: HeaderValue::from_str(&a.value).map_err(|_| {
+                    PolicyError::new(format!("{field}.add[{i}].value"), "not a header value")
+                })?,
+                action: match a.action {
+                    config::HeaderAction::Append => HeaderAction::Append,
+                    config::HeaderAction::Overwrite => HeaderAction::Overwrite,
+                    config::HeaderAction::AddIfAbsent => HeaderAction::AddIfAbsent,
+                    config::HeaderAction::OverwriteIfPresent => HeaderAction::OverwriteIfPresent,
+                },
+            });
+        }
+        out.validate(field)?;
+        Ok(out)
+    }
+
     /// Whether the edits change nothing.
     pub fn is_empty(&self) -> bool {
         self.remove.is_empty() && self.add.is_empty()
@@ -294,22 +310,47 @@ impl Effective {
 /// The retry block a cluster gets when its config names `retry` with no
 /// fields: what a route turning retries on starts from.
 pub fn default_retry() -> config::Retry {
-    config::Retry {
-        max_retries: defaults::MAX_RETRIES,
-        retry_on: defaults::RETRY_ON.to_vec(),
-        per_try_timeout: Duration::ZERO,
-        backoff_base: defaults::BACKOFF_BASE,
-        backoff_max: defaults::BACKOFF_MAX.max(defaults::BACKOFF_BASE),
-        max_body_bytes: defaults::RETRY_BODY_BYTES,
-        budget: config::Budget {
-            ratio: defaults::BUDGET_RATIO,
-            min_per_second: defaults::BUDGET_MIN_PER_SECOND,
-            window: defaults::BUDGET_WINDOW,
-        },
-    }
+    config::Retry::defaults()
 }
 
 impl RoutePolicy {
+    /// The policy a validated route's config gives: its `timeout`,
+    /// `retry`, `request_headers`, `response_headers` and `host_rewrite`.
+    /// A name or value config validation would have refused is an error
+    /// naming its field.
+    pub fn from_config(r: &config::Route) -> Result<RoutePolicy, PolicyError> {
+        Ok(RoutePolicy {
+            timeout: r.timeout,
+            retry: r.retry.as_ref().map(|o| RetryOverride {
+                max_retries: o.max_retries,
+                retry_on: o.retry_on.clone(),
+                per_try_timeout: o.per_try_timeout,
+                backoff_base: o.backoff_base,
+                backoff_max: o.backoff_max,
+                max_body_bytes: o.max_body_bytes,
+            }),
+            request_headers: HeaderEdits::from_config(&r.request_headers, "request_headers")?,
+            response_headers: HeaderEdits::from_config(&r.response_headers, "response_headers")?,
+            host_rewrite: match &r.host_rewrite {
+                None => None,
+                Some(config::HostRewrite::Literal(a)) => Some(HostRewrite::Literal(
+                    Authority::try_from(a.as_str())
+                        .ok()
+                        .filter(|_| !a.contains('@'))
+                        .ok_or_else(|| {
+                            PolicyError::new("host_rewrite.literal", "not a host or host:port")
+                        })?,
+                )),
+                Some(config::HostRewrite::Header(h)) => Some(HostRewrite::Header(
+                    HeaderName::from_bytes(h.as_bytes()).map_err(|_| {
+                        PolicyError::new("host_rewrite.header", "not a header name")
+                    })?,
+                )),
+                Some(config::HostRewrite::Endpoint) => Some(HostRewrite::Endpoint),
+            },
+        })
+    }
+
     /// Whether the policy changes nothing, so the cluster's settings hold.
     pub fn is_empty(&self) -> bool {
         *self == RoutePolicy::default()
@@ -353,6 +394,28 @@ impl RoutePolicy {
             timeout: Some(timeout).filter(|t| !t.is_zero()),
             retry,
         })
+    }
+
+    /// Whether the `Host` sent upstream is the endpoint's address, which
+    /// only the attempt knows: [`RoutePolicy::prepare_request`] leaves it
+    /// to [`HostRewrite::apply`] on each attempt.
+    pub fn rewrites_to_endpoint(&self) -> bool {
+        self.host_rewrite == Some(HostRewrite::Endpoint)
+    }
+
+    /// Prepares a request before an endpoint is picked: a literal or
+    /// header host rewrite, then the request header edits. An endpoint
+    /// rewrite is left for each attempt; since no edit may touch `Host`,
+    /// the result is what [`RoutePolicy::apply_request`] gives. Call it
+    /// after the forwarding headers are set.
+    pub fn prepare_request(&self, headers: &mut HeaderMap) {
+        match &self.host_rewrite {
+            Some(HostRewrite::Endpoint) | None => {}
+            Some(rewrite) => {
+                rewrite.apply(headers, "");
+            }
+        }
+        self.request_headers.apply(headers);
     }
 
     /// Prepares a request going to `endpoint`: the host rewrite, then the
@@ -453,7 +516,7 @@ fn resolve_retry(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use edgefront_core::config::Config;
+    use edgefront_core::config::{Config, defaults};
 
     const MS: Duration = Duration::from_millis(1);
 
@@ -1037,5 +1100,221 @@ mod tests {
     fn default_retry_matches_an_empty_cluster_retry_block() {
         let c = cluster(r#","retry":{}"#);
         assert_eq!(c.retry, Some(default_retry()));
+    }
+
+    /// A route's config becomes the policy it names, field for field.
+    #[test]
+    fn from_config_carries_every_field() {
+        let text = r#"{"listen":"127.0.0.1:0","clusters":[{"name":"c","endpoints":[{"address":"127.0.0.1:9000"}]}],
+            "routes":[
+              {"path_prefix":"/a","cluster":"c","timeout":"2s",
+               "retry":{"max_retries":1,"retry_on":[503],"per_try_timeout":"1s","backoff_base":"5ms","backoff_max":"9ms","max_body_bytes":10},
+               "request_headers":{"remove":["X-Secret"],"add":[{"name":"x-r","value":"1","action":"overwrite"}]},
+               "response_headers":{"add":[{"name":"x-s","value":"2","action":"add_if_absent"},{"name":"x-t","value":"3","action":"overwrite_if_present"},{"name":"x-u","value":"4"}]},
+               "host_rewrite":{"literal":"api.internal:81"}},
+              {"path_prefix":"/b","cluster":"c","host_rewrite":{"header":"X-Up"}},
+              {"path_prefix":"/c","cluster":"c","host_rewrite":{"endpoint":true}},
+              {"cluster":"c"}]}"#;
+        let cfg = Config::from_json(text.as_bytes()).unwrap();
+        let p = RoutePolicy::from_config(&cfg.routes[0]).unwrap();
+        assert_eq!(p.timeout, Some(Duration::from_secs(2)));
+        assert_eq!(
+            p.retry,
+            Some(RetryOverride {
+                max_retries: Some(1),
+                retry_on: Some(vec![503]),
+                per_try_timeout: Some(Duration::from_secs(1)),
+                backoff_base: Some(5 * MS),
+                backoff_max: Some(9 * MS),
+                max_body_bytes: Some(10),
+            })
+        );
+        assert_eq!(p.request_headers.remove, [name("x-secret")]);
+        assert_eq!(
+            p.request_headers.add,
+            [HeaderAdd {
+                name: name("x-r"),
+                value: value("1"),
+                action: HeaderAction::Overwrite
+            }]
+        );
+        let actions: Vec<_> = p.response_headers.add.iter().map(|a| a.action).collect();
+        assert_eq!(
+            actions,
+            [
+                HeaderAction::AddIfAbsent,
+                HeaderAction::OverwriteIfPresent,
+                HeaderAction::Append
+            ]
+        );
+        assert_eq!(
+            p.host_rewrite,
+            Some(HostRewrite::Literal(Authority::from_static(
+                "api.internal:81"
+            )))
+        );
+        assert!(!p.rewrites_to_endpoint());
+        let p = RoutePolicy::from_config(&cfg.routes[1]).unwrap();
+        assert_eq!(p.host_rewrite, Some(HostRewrite::Header(name("x-up"))));
+        let p = RoutePolicy::from_config(&cfg.routes[2]).unwrap();
+        assert!(p.rewrites_to_endpoint());
+        assert!(RoutePolicy::from_config(&cfg.routes[3]).unwrap().is_empty());
+
+        // A route built in code, unvalidated, is refused with its field.
+        let mut bad = cfg.routes[3].clone();
+        bad.host_rewrite = Some(config::HostRewrite::Literal("u@h".into()));
+        let err = RoutePolicy::from_config(&bad).unwrap_err();
+        assert_eq!(err.field, "host_rewrite.literal");
+        bad.host_rewrite = Some(config::HostRewrite::Header("a b".into()));
+        assert_eq!(
+            RoutePolicy::from_config(&bad).unwrap_err().field,
+            "host_rewrite.header"
+        );
+        bad.host_rewrite = None;
+        bad.request_headers.remove = vec!["a b".into()];
+        assert_eq!(
+            RoutePolicy::from_config(&bad).unwrap_err().field,
+            "request_headers.remove[0]"
+        );
+        bad.request_headers.remove = vec!["connection".into()];
+        assert_eq!(
+            RoutePolicy::from_config(&bad).unwrap_err().field,
+            "request_headers.remove[0]"
+        );
+        bad.request_headers.remove.clear();
+        bad.response_headers.add = vec![config::HeaderAdd {
+            name: "x".into(),
+            value: "a\nb".into(),
+            action: config::HeaderAction::Append,
+        }];
+        assert_eq!(
+            RoutePolicy::from_config(&bad).unwrap_err().field,
+            "response_headers.add[0].value"
+        );
+        bad.response_headers.add[0].name = "a b".into();
+        assert_eq!(
+            RoutePolicy::from_config(&bad).unwrap_err().field,
+            "response_headers.add[0].name"
+        );
+    }
+
+    /// Prepared before the pick, a request is what `apply_request` makes
+    /// of it, except an endpoint rewrite, which each attempt applies.
+    #[test]
+    fn prepare_request_leaves_only_the_endpoint_rewrite() {
+        let edits = HeaderEdits {
+            remove: vec![name("x-up")],
+            add: vec![HeaderAdd {
+                name: name("x-r"),
+                value: value("1"),
+                action: HeaderAction::Append,
+            }],
+        };
+        for rewrite in [
+            None,
+            Some(HostRewrite::Literal(Authority::from_static("lit:1"))),
+            Some(HostRewrite::Header(name("x-up"))),
+            Some(HostRewrite::Endpoint),
+        ] {
+            let p = RoutePolicy {
+                host_rewrite: rewrite.clone(),
+                request_headers: edits.clone(),
+                ..Default::default()
+            };
+            let mut base = HeaderMap::new();
+            base.insert(header::HOST, value("client"));
+            base.insert("x-up", value("up:2"));
+            let mut whole = base.clone();
+            p.apply_request(&mut whole, "10.0.0.9:80");
+            let mut prepared = base.clone();
+            p.prepare_request(&mut prepared);
+            if p.rewrites_to_endpoint() {
+                assert_eq!(values(&prepared, "host"), ["client"]);
+                HostRewrite::Endpoint.apply(&mut prepared, "10.0.0.9:80");
+            }
+            assert_eq!(prepared, whole, "{rewrite:?}");
+        }
+    }
+
+    use proptest::prelude::*;
+
+    fn dur(max_ms: u64) -> impl Strategy<Value = Option<u64>> {
+        prop::option::of(0..=max_ms)
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(512))]
+
+        /// Config validation accepts a route's timeout and retries over its
+        /// cluster exactly when `resolve` does, and then they agree on
+        /// the retries in force.
+        #[test]
+        fn validation_agrees_with_resolve(
+            cluster_timeout in 0u64..=3_000,
+            cluster_retry in prop::option::of((0u32..=5, 0u64..=3_000, 1u64..=300, 1u64..=300)),
+            route_timeout in dur(3_000),
+            max_retries in prop::option::of(0u32..=5),
+            per_try in dur(3_000),
+            base in prop::option::of(1u64..=300),
+            max in prop::option::of(1u64..=300),
+            has_retry in any::<bool>(),
+        ) {
+            let cluster_retry = cluster_retry
+                .filter(|&(_, per_try, _, _)| cluster_timeout == 0 || per_try <= cluster_timeout)
+                .map(|(n, per_try, base, max)| (n, per_try, base, base.max(max)));
+            let retry_json = cluster_retry.map_or(String::new(), |(n, p, b, m)| {
+                format!(r#","retry":{{"max_retries":{n},"per_try_timeout":"{p}ms","backoff_base":"{b}ms","backoff_max":"{m}ms"}}"#)
+            });
+            let cluster_json = format!(r#","timeout":"{cluster_timeout}ms"{retry_json}"#);
+            let c = cluster(&cluster_json);
+
+            let ms_field = |k: &str, v: Option<u64>| v.map(|v| format!(r#""{k}":"{v}ms""#));
+            let o = RetryOverride {
+                max_retries,
+                per_try_timeout: per_try.map(Duration::from_millis),
+                backoff_base: base.map(Duration::from_millis),
+                backoff_max: max.map(Duration::from_millis),
+                ..Default::default()
+            };
+            let mut fields: Vec<String> = Vec::new();
+            fields.extend(ms_field("timeout", route_timeout));
+            if has_retry {
+                let inner: Vec<String> = [
+                    max_retries.map(|n| format!(r#""max_retries":{n}"#)),
+                    ms_field("per_try_timeout", per_try),
+                    ms_field("backoff_base", base),
+                    ms_field("backoff_max", max),
+                ]
+                .into_iter()
+                .flatten()
+                .collect();
+                fields.push(format!(r#""retry":{{{}}}"#, inner.join(",")));
+            }
+            let extra = fields.iter().map(|f| format!(",{f}")).collect::<String>();
+            let text = format!(
+                r#"{{"listen":"127.0.0.1:0","routes":[{{"host":"*","path_prefix":"/","cluster":"c"{extra}}}],
+                    "clusters":[{{"name":"c","endpoints":[{{"address":"127.0.0.1:9000"}}]{cluster_json}}}]}}"#
+            );
+            let policy = RoutePolicy {
+                timeout: route_timeout.map(Duration::from_millis),
+                retry: has_retry.then_some(o),
+                ..Default::default()
+            };
+            let resolved = policy.resolve(&c);
+            match Config::from_json(text.as_bytes()) {
+                Ok(cfg) => {
+                    let e = resolved.map_err(|e| TestCaseError::fail(format!("{text}: {e}")))?;
+                    let from = RoutePolicy::from_config(&cfg.routes[0]).unwrap();
+                    prop_assert_eq!(&from, &policy);
+                    let r = &cfg.routes[0];
+                    let want = match &r.retry {
+                        Some(o) => o.over(c.retry.as_ref()),
+                        None => c.retry.clone(),
+                    };
+                    prop_assert_eq!(e.retry, want);
+                }
+                Err(err) => prop_assert!(resolved.is_err(), "{}: validation refused ({}) but resolve accepted", text, err),
+            }
+        }
     }
 }
