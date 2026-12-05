@@ -300,7 +300,7 @@ impl DescriptorConfig {
     /// by its key alone or by a wildcard (without `share_threshold`) puts
     /// the request's value in the name in place of the config's.
     pub fn get_limit(&self, domain: &str, entries: &[(&str, &str)]) -> Option<RateLimit> {
-        let (limit, _, keeps_metadata) = self.find(domain, entries)?;
+        let (limit, _, keeps_metadata) = self.find(domain, entries, &mut String::new())?;
         let mut limit = limit.clone();
         if !keeps_metadata {
             limit.metadata = None;
@@ -322,10 +322,13 @@ impl DescriptorConfig {
     /// `share_threshold` (whose pattern then keys the counter); and
     /// whether the service keeps the limit's metadata (see
     /// [`get_limit`](Self::get_limit)).
+    /// `scratch` is a buffer the lookup builds each level's `key_value` in,
+    /// so a decision allocates nothing to walk the tree.
     fn find(
         &self,
         domain: &str,
         entries: &[(&str, &str)],
+        scratch: &mut String,
     ) -> Option<(&RateLimit, Vec<Option<&str>>, bool)> {
         let mut node = self.domains.get(domain)?;
         let mut shared = Vec::with_capacity(entries.len());
@@ -334,7 +337,11 @@ impl DescriptorConfig {
         // path: a value where the tree has a key alone or a pattern.
         let mut renamed = false;
         for (i, (k, v)) in entries.iter().enumerate() {
-            let exact = node.children.get(&format!("{k}_{v}"));
+            scratch.clear();
+            scratch.push_str(k);
+            scratch.push('_');
+            scratch.push_str(v);
+            let exact = node.children.get(scratch.as_str());
             let (next, share, pattern) = match exact {
                 Some(n) => (n, None, None),
                 None => match node
@@ -483,10 +490,12 @@ fn load_level(tree: &mut Tree, list: &Node, parent: &str, file: &str) -> Result<
 
 /// One descriptor's answer.
 #[derive(Clone, Debug, PartialEq)]
-pub struct DescriptorStatus {
+pub struct DescriptorStatus<'a> {
     pub over_limit: bool,
-    /// The limit that applied, `None` when none did.
-    pub limit: Option<RateLimit>,
+    /// The limit that applied, `None` when none did: the configured one,
+    /// borrowed from the tree, or one built for this request (an
+    /// override, or a limit without its metadata).
+    pub limit: Option<Cow<'a, RateLimit>>,
     pub limit_remaining: u64,
     /// Seconds until the window ends.
     pub reset_secs: u64,
@@ -494,15 +503,100 @@ pub struct DescriptorStatus {
 
 /// A decision on every descriptor of a request.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Response {
+pub struct Response<'a> {
     pub over_limit: bool,
-    pub statuses: Vec<DescriptorStatus>,
+    pub statuses: Vec<DescriptorStatus<'a>>,
 }
 
-/// The fixed-window counters, sharded, bounded in entries.
+/// The fixed-window counters, sharded, bounded in keys.
+///
+/// A counter is the service's: one per descriptor key (the domain and
+/// every entry, as [`DescriptorLimiter::decide`] spells it) and window
+/// start, as envoyproxy/ratelimit's Redis keys are. The windows live in
+/// their key's [`Slot`] rather than in the key, so a key's next window
+/// takes over its spent one in place: a client asking every second costs
+/// one entry, not one per second waiting to be swept.
 struct Counters {
-    shards: Vec<Mutex<HashMap<String, (u64, u64)>>>,
+    shards: Vec<Mutex<HashMap<Box<str>, Slot>>>,
     per_shard: usize,
+}
+
+/// One fixed window's counter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Window {
+    start: u64,
+    expires: u64,
+    count: u64,
+}
+
+/// A key's windows: almost always one. Limits of different lengths on the
+/// same entries (an override beside the configured limit) can start
+/// windows at different times, and each start has its own counter, as it
+/// has its own Redis key in the service; those few go in `more`, which is
+/// empty, and allocates nothing, until one is needed. Two lengths whose
+/// windows start together share a counter, as they share the key there,
+/// and it lasts until the longer one ends.
+#[derive(Debug)]
+struct Slot {
+    first: Window,
+    more: Vec<Window>,
+}
+
+/// The most windows one key holds at once. Lengths are chosen by the
+/// caller's overrides, so they are bounded here: past this, the window
+/// that ends first gives way, which only ever lets a request through.
+const MAX_WINDOWS: usize = 4;
+
+impl Slot {
+    /// The counter for the window starting at `start` and running until
+    /// `expires` or later: the existing one, a spent window reused, or a
+    /// new one.
+    fn window(&mut self, start: u64, expires: u64, now: u64) -> &mut Window {
+        let running = |w: &Window| w.start == start && w.expires > now;
+        if running(&self.first) {
+            self.first.expires = self.first.expires.max(expires);
+            return &mut self.first;
+        }
+        if let Some(i) = self.more.iter().position(running) {
+            let w = &mut self.more[i];
+            w.expires = w.expires.max(expires);
+            return w;
+        }
+        let fresh = Window {
+            start,
+            expires,
+            count: 0,
+        };
+        // Spent windows past the first go, so a key that once had several
+        // goes back to one.
+        self.more.retain(|w| w.expires > now);
+        if self.first.expires <= now {
+            self.first = fresh;
+            return &mut self.first;
+        }
+        if self.more.len() + 1 < MAX_WINDOWS {
+            self.more.push(fresh);
+            return self.more.last_mut().expect("just pushed");
+        }
+        let soonest = self
+            .more
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, w)| w.expires)
+            .filter(|(_, w)| w.expires < self.first.expires)
+            .map(|(i, _)| i);
+        let w = match soonest {
+            Some(i) => &mut self.more[i],
+            None => &mut self.first,
+        };
+        *w = fresh;
+        w
+    }
+
+    /// Whether any window is still running at `now`.
+    fn live(&self, now: u64) -> bool {
+        self.first.expires > now || self.more.iter().any(|w| w.expires > now)
+    }
 }
 
 impl Counters {
@@ -514,36 +608,58 @@ impl Counters {
         }
     }
 
-    /// Adds `hits` to `key`'s counter for the window ending at `expires`,
+    /// Adds `hits` to `key`'s counter for the window `[start, expires)`,
     /// or takes them off it when `negative`, returning the new count.
-    fn add(&self, key: String, expires: u64, now: u64, hits: u64, negative: bool) -> u64 {
+    /// Only a key seen for the first time is copied.
+    fn add(&self, key: &str, start: u64, expires: u64, now: u64, hits: u64, negative: bool) -> u64 {
         use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
-        let h = BuildHasherDefault::<DefaultHasher>::default().hash_one(&key) as usize;
+        let h = BuildHasherDefault::<DefaultHasher>::default().hash_one(key) as usize;
         let mut s = self.shards[h % self.shards.len()]
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if s.len() >= self.per_shard && !s.contains_key(&key) {
-            s.retain(|_, (exp, _)| *exp > now);
-            if s.len() >= self.per_shard
-                && let Some(k) = s.keys().next().cloned()
-            {
-                // Full of live windows: the oldest key in iteration order
-                // goes, which only ever lets a request through.
-                s.remove(&k);
+        let slot = match s.get_mut(key) {
+            Some(slot) => slot,
+            None => {
+                if s.len() >= self.per_shard {
+                    s.retain(|_, slot| slot.live(now));
+                    if s.len() >= self.per_shard
+                        && let Some(k) = s.keys().next().cloned()
+                    {
+                        // Full of live windows: the first key in iteration
+                        // order goes, which only ever lets a request
+                        // through.
+                        s.remove(&k);
+                    }
+                }
+                let first = Window {
+                    start,
+                    expires,
+                    count: 0,
+                };
+                s.entry(Box::from(key)).or_insert(Slot {
+                    first,
+                    more: Vec::new(),
+                })
             }
-        }
-        let e = s.entry(key).or_insert((expires, 0));
-        if e.0 != expires {
-            *e = (expires, 0);
-        }
-        e.1 = if negative {
-            e.1.saturating_sub(hits)
-        } else {
-            e.1.saturating_add(hits)
         };
-        e.1
+        let w = slot.window(start, expires, now);
+        w.count = if negative {
+            w.count.saturating_sub(hits)
+        } else {
+            w.count.saturating_add(hits)
+        };
+        w.count
     }
 }
+
+thread_local! {
+    /// The buffer each thread builds tree lookups and counter keys in.
+    static SCRATCH: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// The most a thread's buffer keeps between decisions: a request with a
+/// longer key is served, and the buffer it grew is given back.
+const SCRATCH_KEEP: usize = 4096;
 
 /// The service: a config and its counters.
 pub struct DescriptorLimiter {
@@ -560,7 +676,10 @@ impl fmt::Debug for DescriptorLimiter {
 }
 
 impl DescriptorLimiter {
-    /// A limiter over `config` holding at most `max_counters` windows.
+    /// A limiter over `config` holding counters for at most
+    /// `max_counters` descriptor keys: a key seen when the table is full
+    /// first sweeps out keys whose windows have all ended, then evicts a
+    /// live one.
     pub fn new(config: DescriptorConfig, max_counters: usize) -> Self {
         DescriptorLimiter {
             config,
@@ -581,7 +700,7 @@ impl DescriptorLimiter {
         descriptors: &[&[(&str, &str)]],
         hits: u64,
         now_secs: u64,
-    ) -> Response {
+    ) -> Response<'_> {
         let queries: Vec<Query<'_>> = descriptors
             .iter()
             .map(|entries| Query {
@@ -603,7 +722,23 @@ impl DescriptorLimiter {
     /// whatever the tree says, and counted on the same counter as the tree
     /// limit for the same entries. Negative hits take from the counter,
     /// never below zero.
-    pub fn decide(&self, domain: &str, queries: &[Query<'_>], now_secs: u64) -> Response {
+    pub fn decide(&self, domain: &str, queries: &[Query<'_>], now_secs: u64) -> Response<'_> {
+        SCRATCH.with_borrow_mut(|scratch| {
+            let response = self.decide_in(domain, queries, now_secs, scratch);
+            if scratch.capacity() > SCRATCH_KEEP {
+                *scratch = String::new();
+            }
+            response
+        })
+    }
+
+    fn decide_in(
+        &self,
+        domain: &str,
+        queries: &[Query<'_>],
+        now_secs: u64,
+        key: &mut String,
+    ) -> Response<'_> {
         let found: Vec<Option<Found<'_>>> = queries
             .iter()
             .map(|q| match q.limit_override {
@@ -613,7 +748,7 @@ impl DescriptorLimiter {
                 )),
                 None => self
                     .config
-                    .find(domain, q.entries)
+                    .find(domain, q.entries, key)
                     .map(|(l, shared, keep)| {
                         let limit = if keep || l.metadata.is_none() {
                             Cow::Borrowed(l)
@@ -654,7 +789,7 @@ impl DescriptorLimiter {
             let Some(unit) = limit.unit.filter(|_| !limit.unlimited) else {
                 statuses.push(DescriptorStatus {
                     over_limit: false,
-                    limit: Some(limit.as_ref().clone()),
+                    limit: Some(limit.clone()),
                     limit_remaining: u64::MAX,
                     reset_secs: 0,
                 });
@@ -662,7 +797,7 @@ impl DescriptorLimiter {
             };
             let len = unit.secs() * u64::from(limit.unit_multiplier.max(1));
             let start = now_secs - now_secs % len;
-            let mut key = String::with_capacity(64);
+            key.clear();
             key.push_str(domain);
             for ((k, v), share) in q.entries.iter().zip(shared) {
                 key.push('_');
@@ -670,18 +805,16 @@ impl DescriptorLimiter {
                 key.push('_');
                 key.push_str(share.unwrap_or(v));
             }
-            key.push('_');
-            key.push_str(&start.to_string());
             let count = self
                 .counters
-                .add(key, start + len, now_secs, q.hits, q.negative);
+                .add(key, start, start + len, now_secs, q.hits, q.negative);
             let over = count > limit.requests_per_unit;
             if over && !limit.shadow_mode {
                 over_limit = true;
             }
             statuses.push(DescriptorStatus {
                 over_limit: over && !limit.shadow_mode,
-                limit: Some(limit.as_ref().clone()),
+                limit: Some(limit.clone()),
                 limit_remaining: limit.requests_per_unit.saturating_sub(count),
                 reset_secs: start + len - now_secs,
             });

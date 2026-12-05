@@ -355,6 +355,151 @@ fn counters_stay_within_their_bound() {
     assert!(held <= 64, "{held}");
 }
 
+fn keys_held(l: &DescriptorLimiter) -> usize {
+    l.counters
+        .shards
+        .iter()
+        .map(|s| s.lock().unwrap().len())
+        .sum()
+}
+
+#[test]
+fn a_key_keeps_one_counter_across_its_windows() {
+    // 5 a second: each second starts over, on the same entry.
+    let l = DescriptorLimiter::new(basic(), 64);
+    let d: &[(&str, &str)] = &[("key1", "value1"), ("subkey1", "x")];
+    let t = 1_700_000_000;
+    for second in 0..100 {
+        for i in 1..=7u64 {
+            let r = l.should_rate_limit("test-domain", &[d], 1, t + second);
+            assert_eq!(r.over_limit, i > 5, "second {second}, request {i}");
+            assert_eq!(r.statuses[0].limit_remaining, 5u64.saturating_sub(i));
+            assert_eq!(r.statuses[0].reset_secs, 1);
+        }
+        assert_eq!(keys_held(&l), 1, "second {second}");
+    }
+    // A request from an earlier second than the counter's (a clock
+    // stepping back) counts on a window of its own and leaves it be.
+    let r = l.should_rate_limit("test-domain", &[d], 1, t + 98);
+    assert_eq!(r.statuses[0].limit_remaining, 4);
+    let r = l.should_rate_limit("test-domain", &[d], 1, t + 99);
+    assert!(r.over_limit, "the second's 8th request");
+    assert_eq!(keys_held(&l), 1);
+}
+
+#[test]
+fn windows_of_different_lengths_count_as_the_service_counts_them() {
+    // key3 is 1 an hour. An override of 3 every 2 hours on the same
+    // entries shares its counter while both windows start together, as
+    // both are the same Redis key in the service, and has its own once
+    // the hour's next window starts.
+    let l = DescriptorLimiter::new(basic(), 64);
+    let key3: &[(&str, &str)] = &[("key3", "a")];
+    let tree = Query {
+        entries: key3,
+        hits: 1,
+        negative: false,
+        limit_override: None,
+    };
+    let two_hours = Query {
+        limit_override: Some(LimitOverride {
+            requests_per_unit: 3,
+            unit: Unit::Hour,
+            unit_multiplier: 2,
+        }),
+        ..tree
+    };
+    let t = 1_700_006_400; // a multiple of 7200
+    let remaining =
+        |q: Query<'_>, at: u64| l.decide("test-domain", &[q], at).statuses[0].limit_remaining;
+    assert_eq!(remaining(tree, t), 0);
+    assert_eq!(remaining(two_hours, t + 10), 1, "shared: 2 of 3");
+    // The hour's window ends at t + 3600; the shared counter runs on to
+    // the end of the 2-hour one.
+    assert_eq!(remaining(tree, t + 3600), 0, "a new hour, 1 of 1");
+    assert_eq!(remaining(two_hours, t + 3700), 0, "3 of 3, its own window");
+    assert_eq!(remaining(tree, t + 3700), 0);
+    let r = l.decide("test-domain", &[tree], t + 3800);
+    assert!(r.over_limit, "the hour's own counter is at 3");
+    assert_eq!(keys_held(&l), 1);
+    // After both end, the next window takes the key over.
+    assert_eq!(remaining(tree, t + 7200), 0);
+    assert_eq!(remaining(two_hours, t + 7300), 1);
+}
+
+#[test]
+fn a_key_holds_a_bounded_number_of_windows() {
+    // Overrides choose window lengths; however many a caller sends, one
+    // key holds at most MAX_WINDOWS, the one ending first giving way.
+    let l = DescriptorLimiter::new(basic(), 64);
+    let key3: &[(&str, &str)] = &[("key3", "a")];
+    let t = 1_700_000_001;
+    let lengths = [7u64, 11, 13, 17, 19, 23, 29, 31];
+    for m in lengths {
+        let q = Query {
+            entries: key3,
+            hits: 1,
+            negative: false,
+            limit_override: Some(LimitOverride {
+                requests_per_unit: 10,
+                unit: Unit::Second,
+                unit_multiplier: m as u32,
+            }),
+        };
+        let r = l.decide("test-domain", &[q], t);
+        assert_eq!(r.statuses[0].limit_remaining, 9, "{m} seconds");
+    }
+    let held = |l: &DescriptorLimiter| -> Vec<u64> {
+        let mut ends: Vec<u64> = l
+            .counters
+            .shards
+            .iter()
+            .flat_map(|s| {
+                s.lock()
+                    .unwrap()
+                    .values()
+                    .flat_map(|slot| std::iter::once(slot.first).chain(slot.more.clone()))
+                    .map(|w| w.expires)
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        ends.sort_unstable();
+        ends
+    };
+    // The survivors are the four windows that end last.
+    let mut ends: Vec<u64> = lengths.iter().map(|m| t - t % m + m).collect();
+    ends.sort_unstable();
+    assert_eq!(held(&l), ends[ends.len() - MAX_WINDOWS..]);
+    // Once they are spent, the key is back to one window.
+    let r = l.should_rate_limit("test-domain", &[key3], 1, t + 10_000);
+    assert_eq!(r.statuses[0].limit_remaining, 0);
+    assert_eq!(held(&l).len(), 1);
+}
+
+#[test]
+fn a_long_key_is_decided_and_its_buffer_given_back() {
+    let l = DescriptorLimiter::new(basic(), 64);
+    let long = "v".repeat(64 * 1024);
+    let d: &[(&str, &str)] = &[("key2", &long)];
+    let r = l.should_rate_limit("test-domain", &[d], 1, 1_700_000_000);
+    assert_eq!(r.statuses[0].limit_remaining, 19);
+    let r = l.should_rate_limit("test-domain", &[d], 1, 1_700_000_000);
+    assert_eq!(r.statuses[0].limit_remaining, 18, "the same counter");
+    assert!(SCRATCH.with_borrow(String::capacity) <= SCRATCH_KEEP);
+    // A short key after it still counts on its own.
+    let d: &[(&str, &str)] = &[("key2", "v")];
+    let r = l.should_rate_limit("test-domain", &[d], 1, 1_700_000_000);
+    assert_eq!(r.statuses[0].limit_remaining, 19);
+}
+
+#[test]
+fn statuses_borrow_the_configured_limit() {
+    let l = DescriptorLimiter::new(basic(), 64);
+    let d: &[(&str, &str)] = &[("key2", "value2")];
+    let r = l.should_rate_limit("test-domain", &[d], 1, 1_700_000_000);
+    assert!(matches!(r.statuses[0].limit, Some(Cow::Borrowed(_))));
+}
+
 #[test]
 fn decide_takes_per_descriptor_hits_and_overrides() {
     let l = DescriptorLimiter::new(basic(), 1024);

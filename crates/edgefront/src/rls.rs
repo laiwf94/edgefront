@@ -26,9 +26,9 @@
 //! the gRPC service. At most `--max-in-flight` decisions run at once
 //! (default 1,024), `--max-queued` more wait (default 4,096) for at most
 //! `--queue-timeout` (default `100ms`, a Go duration), and the rest are
-//! refused with `UNAVAILABLE`. Counters live in this process, at most
-//! `--counters` windows (default 1,048,576). The files are read once, at
-//! start.
+//! refused with `UNAVAILABLE`. Counters live in this process, for at most
+//! `--counters` descriptor keys (default 1,048,576), each holding its
+//! current window. The files are read once, at start.
 //!
 //! Exit codes follow the rest of the binary: 0 after SIGTERM or SIGINT, 2
 //! for bad usage, settings or config, 1 when it cannot listen. The log is

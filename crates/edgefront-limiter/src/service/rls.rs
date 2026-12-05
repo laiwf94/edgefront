@@ -488,7 +488,7 @@ impl RateLimitService {
     fn response(
         &self,
         req: &RateLimitRequest,
-        decision: &descriptor::Response,
+        decision: &descriptor::Response<'_>,
     ) -> RateLimitResponse {
         let statuses: Vec<DescriptorStatus> = decision
             .statuses
@@ -625,7 +625,7 @@ impl RateLimitService {
     fn dynamic_metadata(
         &self,
         req: &RateLimitRequest,
-        decision: &descriptor::Response,
+        decision: &descriptor::Response<'_>,
         available: &[usize],
         quota: bool,
     ) -> protobuf::Struct {

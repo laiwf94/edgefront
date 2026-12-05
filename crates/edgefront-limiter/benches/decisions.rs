@@ -4,12 +4,20 @@
 //! a 200,000-entry table under the evict policy. The quota rows have no C
 //! counterpart: libpacer had no quota built on its window.
 //!
+//! The descriptor rows are the decision service's counting
+//! (`DescriptorLimiter`, what `ShouldRateLimit` decides on): the bench
+//! targets' `ratelimit.yaml`, a per-second limit on `remote_address`, for
+//! 100,000 clients asking in turn, the clock moving one second every
+//! 100,000 decisions, so every window turns over as at the service's rate
+//! in `crates/edgefront-bench/scenarios/rls.toml`.
+//!
 //! Run with `cargo bench -p edgefront-limiter`; criterion reports time per
 //! iteration and, through `Throughput::Elements`, decisions per second.
 
 use std::hint::black_box;
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
+use edgefront_limiter::descriptor::{DescriptorConfig, DescriptorLimiter};
 use edgefront_limiter::{FullPolicy, Gcra, KeyHash, Quota, Rate, Table, TableConfig};
 
 const SEC: u64 = 1_000_000_000;
@@ -92,6 +100,33 @@ fn bench(c: &mut Criterion) {
             })
         });
     }
+
+    let config = DescriptorConfig::load(
+        &[(
+            "ratelimit.yaml",
+            include_str!("../../../bench/targets/edgefront-rls/ratelimit.yaml"),
+        )],
+        false,
+    )
+    .unwrap();
+    let limiter = DescriptorLimiter::new(config, 1 << 20);
+    const CLIENTS: u64 = 100_000;
+    let clients: Vec<String> = (0..CLIENTS).map(|i| format!("k{i}")).collect();
+    let mut i = 0u64;
+    group.bench_function("descriptor decide, 100k clients, per-second windows", |b| {
+        b.iter(|| {
+            let mut over = 0u64;
+            for _ in 0..BATCH {
+                let client = &clients[(i.wrapping_mul(2_654_435_761) % CLIENTS) as usize];
+                let d: &[(&str, &str)] = &[("remote_address", client)];
+                let now = 1_700_000_000 + i / CLIENTS;
+                let r = limiter.should_rate_limit(black_box("bench"), &[d], 1, now);
+                over += u64::from(r.over_limit);
+                i += 1;
+            }
+            over
+        })
+    });
     group.finish();
 }
 
