@@ -19,6 +19,7 @@ pub mod encoding;
 pub mod fill;
 pub mod headers;
 pub mod layer;
+pub mod media;
 pub mod object;
 pub mod policy;
 pub mod purge;
