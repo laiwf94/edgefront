@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use edgefront_core::config::{
-    Cohort, Config, ConfigError, Format, Policy, TlsVersion, ValueMatch, ValueTest,
+    Cohort, Config, ConfigError, Format, Mirror, Policy, TlsVersion, ValueMatch, ValueTest,
     WeightedCluster, defaults, limits,
 };
 use proptest::prelude::*;
@@ -483,6 +483,85 @@ cohort = {header = "x-user"}
     assert_eq!(c.routes[0].targets(), [("a", 3)]);
 }
 
+/// A route's mirror, with its defaults, in JSON and in TOML.
+#[test]
+fn parses_route_mirror() {
+    let doc = r#"{"listen":":80","clusters":[
+        {"name":"live","endpoints":[{"address":"h:1"}]},
+        {"name":"shadow","endpoints":[{"address":"h:2"}]}],
+      "routes":[
+        {"path_prefix":"/a","cluster":"live","mirror":{"cluster":"shadow"}},
+        {"path_prefix":"/b","cluster":"live",
+         "mirror":{"cluster":"shadow","sample_per_million":2500,"max_body_bytes":0,
+                   "timeout":"250ms","max_in_flight":8,"shadow_host_suffix":false}},
+        {"path_prefix":"/c","cluster":"live","mirror":{"cluster":"live","sample_per_million":0}},
+        {"cluster":"live"}]}"#;
+    let c = parse(doc).unwrap();
+    assert_eq!(
+        c.routes[0].mirror,
+        Some(Mirror {
+            cluster: "shadow".into(),
+            sample_per_million: defaults::MIRROR_SAMPLE_PER_MILLION,
+            max_body_bytes: defaults::MIRROR_BODY_BYTES,
+            timeout: defaults::MIRROR_TIMEOUT,
+            max_in_flight: defaults::MIRROR_MAX_IN_FLIGHT,
+            shadow_host_suffix: true,
+        })
+    );
+    assert_eq!(
+        c.routes[1].mirror,
+        Some(Mirror {
+            cluster: "shadow".into(),
+            sample_per_million: 2500,
+            max_body_bytes: 0,
+            timeout: ms(250),
+            max_in_flight: 8,
+            shadow_host_suffix: false,
+        })
+    );
+    // A route may mirror to its own cluster, and a zero sample is a
+    // mirror switched off without deleting it.
+    let m = c.routes[2].mirror.as_ref().unwrap();
+    assert_eq!((m.cluster.as_str(), m.sample_per_million), ("live", 0));
+    assert_eq!(c.routes[3].mirror, None);
+    // A mirror is no condition: two routes that differ only in it are
+    // still duplicates.
+    assert!(!c.routes[0].has_conditions());
+
+    let json = serde_json::to_value(&c).unwrap();
+    assert_eq!(
+        json["routes"][1]["mirror"],
+        serde_json::json!({"cluster":"shadow","sample_per_million":2500,"max_body_bytes":0,
+                           "timeout":"250ms","max_in_flight":8,"shadow_host_suffix":false})
+    );
+    assert!(json["routes"][3].get("mirror").is_none());
+    assert_eq!(parse(&json.to_string()).unwrap(), c);
+
+    let toml = r#"listen = ":80"
+[[clusters]]
+name = "a"
+endpoints = [{address = "h:1"}]
+[[routes]]
+cluster = "a"
+[routes.mirror]
+cluster = "a"
+sample_per_million = 10000
+timeout = "2s"
+"#;
+    let c = Config::parse(toml.as_bytes(), Format::Toml).unwrap();
+    let m = c.routes[0].mirror.as_ref().unwrap();
+    assert_eq!((m.sample_per_million, m.timeout), (10_000, ms(2000)));
+
+    let dup = r#"{"listen":":80","clusters":[{"name":"a","endpoints":[{"address":"h:1"}]}],
+      "routes":[{"cluster":"a"},{"cluster":"a","mirror":{"cluster":"a"}}]}"#;
+    assert!(
+        parse(dup)
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate route")
+    );
+}
+
 #[test]
 fn rejects_bad_route_conditions() {
     let route = |r: &str| {
@@ -666,6 +745,54 @@ fn rejects_bad_route_conditions() {
         (
             route(r#"{"cluster":"a","headers":[{"name":"x","exact":"1","other":1}]}"#),
             "unknown field",
+        ),
+        (
+            route(r#"{"cluster":"a","mirror":{}}"#),
+            "routes[0].mirror.cluster: is required",
+        ),
+        (
+            route(r#"{"cluster":"a","mirror":{"cluster":"z"}}"#),
+            "routes[0].mirror.cluster: unknown cluster \"z\"",
+        ),
+        (
+            route(r#"{"cluster":"a","mirror":{"cluster":"b","sample_per_million":1000001}}"#),
+            "routes[0].mirror.sample_per_million: must be between 0 and 1000000",
+        ),
+        (
+            route(r#"{"cluster":"a","mirror":{"cluster":"b","sample_per_million":-1}}"#),
+            "routes[0].mirror.sample_per_million: must be between 0 and 1000000",
+        ),
+        (
+            route(r#"{"cluster":"a","mirror":{"cluster":"b","max_body_bytes":16777217}}"#),
+            "routes[0].mirror.max_body_bytes: must be between 0 and 16777216",
+        ),
+        (
+            route(r#"{"cluster":"a","mirror":{"cluster":"b","timeout":"0s"}}"#),
+            "routes[0].mirror.timeout: must be between 1ms and 1m0s",
+        ),
+        (
+            route(r#"{"cluster":"a","mirror":{"cluster":"b","timeout":"2m"}}"#),
+            "routes[0].mirror.timeout: must be between 1ms and 1m0s",
+        ),
+        (
+            route(r#"{"cluster":"a","mirror":{"cluster":"b","timeout":5}}"#),
+            "routes[0].mirror.timeout",
+        ),
+        (
+            route(r#"{"cluster":"a","mirror":{"cluster":"b","max_in_flight":0}}"#),
+            "routes[0].mirror.max_in_flight: must be between 1 and 65536",
+        ),
+        (
+            route(r#"{"cluster":"a","mirror":{"cluster":"b","shadow_host_suffix":"yes"}}"#),
+            "routes[0].mirror.shadow_host_suffix",
+        ),
+        (
+            route(r#"{"cluster":"a","mirror":{"cluster":"b","percent":5}}"#),
+            "unknown field",
+        ),
+        (
+            route(r#"{"cluster":"a","mirror":"b"}"#),
+            "routes[0].mirror: expected an object",
         ),
     ];
     for (input, want) in cases {
@@ -1401,9 +1528,15 @@ fn route(i: usize) -> BoxedStrategy<String> {
                 format!(r#""weighted_clusters":{{"clusters":[{{"name":"a","weight":{w}}}]{cohort},"salt":"s{w}"}}"#)
             }),
         ],
+        opt(prop_oneof![
+            mostly(Just(r#""mirror":{"cluster":"a"}"#.to_owned()), Just(r#""mirror":{"cluster":"missing"}"#.to_owned())),
+            (0u32..=1_000_001, 0u64..=70_000, 0u32..3).prop_map(|(sample, body, flight)| {
+                format!(r#""mirror":{{"cluster":"a","sample_per_million":{sample},"max_body_bytes":{body},"timeout":"{}ms","max_in_flight":{flight},"shadow_host_suffix":{}}}"#, 1 + body % 2000, body % 2 == 0)
+            }),
+        ]),
     )
-        .prop_map(|(host, path, conditions, cluster)| {
-            object(vec![field("host", &host), Some(path), conditions, Some(cluster)])
+        .prop_map(|(host, path, conditions, cluster, mirror)| {
+            object(vec![field("host", &host), Some(path), conditions, Some(cluster), mirror])
         })
         .boxed()
 }
@@ -1524,6 +1657,13 @@ proptest! {
             prop_assert!(r.path.is_empty() || r.path.starts_with('/'));
             for h in &r.headers {
                 prop_assert_eq!(&h.name, &h.name.to_lowercase());
+            }
+            if let Some(m) = &r.mirror {
+                prop_assert!(names.contains(&m.cluster.as_str()));
+                prop_assert!(m.sample_per_million <= 1_000_000);
+                prop_assert!(m.max_body_bytes <= limits::MAX_MIRROR_BODY_BYTES);
+                prop_assert!(!m.timeout.is_zero() && m.timeout <= limits::MAX_MIRROR_TIMEOUT);
+                prop_assert!((1..=limits::MAX_MIRROR_IN_FLIGHT).contains(&m.max_in_flight));
             }
         }
     }

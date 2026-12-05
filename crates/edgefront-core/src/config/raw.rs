@@ -305,6 +305,16 @@ raw_struct!(RawRoute, "an object" {
     query: Option<Vec<RawValueMatch>>,
     cluster: String,
     weighted_clusters: Option<RawWeightedClusters>,
+    mirror: Option<RawMirror>,
+});
+
+raw_struct!(RawMirror, "an object" {
+    cluster: String,
+    sample_per_million: Option<i64>,
+    max_body_bytes: Option<i64>,
+    timeout: Option<Duration>,
+    max_in_flight: Option<i64>,
+    shadow_host_suffix: Option<bool>,
 });
 
 raw_struct!(RawValueMatch, "an object" {

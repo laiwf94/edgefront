@@ -7,14 +7,15 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use super::raw::{
-    self, RawCluster, RawConfig, RawHttp2, RawRoute, RawTls, RawValueMatch, RawWeightedClusters,
+    self, RawCluster, RawConfig, RawHttp2, RawMirror, RawRoute, RawTls, RawValueMatch,
+    RawWeightedClusters,
 };
 use super::{
     Acme, AcmeChallenge, Budget, Certificate, CipherSuite, ClientAuth, Cluster, Cohort, Config,
     ConfigError, DeltaSource, Discovery, DiscoverySource, Endpoint, FieldError, HealthCheck, Http2,
-    IpPrefix, KubernetesSource, Ocsp, OutlierDetection, Policy, Retry, Route, Tls, TlsVersion,
-    UpstreamProtocol, UpstreamTls, ValueMatch, ValueTest, WeightedCluster, WeightedClusters,
-    defaults, go, limits,
+    IpPrefix, KubernetesSource, Mirror, Ocsp, OutlierDetection, Policy, Retry, Route, Tls,
+    TlsVersion, UpstreamProtocol, UpstreamTls, ValueMatch, ValueTest, WeightedCluster,
+    WeightedClusters, defaults, go, limits,
 };
 
 const MS: i64 = 1_000_000;
@@ -338,7 +339,58 @@ impl Validator {
                 }
             }
         }
+        if let Some(m) = &rr.mirror {
+            r.mirror = Some(self.mirror(&format!("{path}.mirror"), m, clusters));
+        }
         r
+    }
+
+    /// A route's `mirror`: a known shadow cluster and the copy's limits.
+    fn mirror(&mut self, path: &str, rm: &RawMirror, clusters: &HashSet<String>) -> Mirror {
+        if rm.cluster.is_empty() {
+            self.add(format!("{path}.cluster"), "is required");
+        } else if !clusters.contains(&rm.cluster) {
+            self.add(
+                format!("{path}.cluster"),
+                format!("unknown cluster {}", go::quote(&rm.cluster)),
+            );
+        }
+        let sample = self.int_in(
+            &format!("{path}.sample_per_million"),
+            rm.sample_per_million,
+            defaults::MIRROR_SAMPLE_PER_MILLION.into(),
+            0,
+            limits::MAX_SPLIT_WEIGHT.into(),
+        );
+        let body = self.int_in(
+            &format!("{path}.max_body_bytes"),
+            rm.max_body_bytes,
+            defaults::MIRROR_BODY_BYTES as i64,
+            0,
+            limits::MAX_MIRROR_BODY_BYTES as i64,
+        );
+        let timeout = self.dur_in(
+            &format!("{path}.timeout"),
+            rm.timeout,
+            nanos(defaults::MIRROR_TIMEOUT),
+            MS,
+            nanos(limits::MAX_MIRROR_TIMEOUT),
+        );
+        let in_flight = self.int_in(
+            &format!("{path}.max_in_flight"),
+            rm.max_in_flight,
+            defaults::MIRROR_MAX_IN_FLIGHT.into(),
+            1,
+            limits::MAX_MIRROR_IN_FLIGHT.into(),
+        );
+        Mirror {
+            cluster: rm.cluster.clone(),
+            sample_per_million: narrow(sample),
+            max_body_bytes: narrow(body),
+            timeout: to_std(timeout),
+            max_in_flight: narrow(in_flight),
+            shadow_host_suffix: rm.shadow_host_suffix.unwrap_or(true),
+        }
     }
 
     /// Header (`headers` set) or query parameter conditions.

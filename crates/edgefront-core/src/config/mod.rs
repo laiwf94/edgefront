@@ -63,6 +63,12 @@ pub mod limits {
     /// One cluster's weight in a split: fine enough for a 0.0001% canary.
     pub const MAX_SPLIT_WEIGHT: u32 = 1_000_000;
     pub const MAX_SALT_LEN: usize = 256;
+    /// The largest request body a route's mirror copies.
+    pub const MAX_MIRROR_BODY_BYTES: u64 = 16 << 20;
+    /// The most copies one route's mirror sends at once.
+    pub const MAX_MIRROR_IN_FLIGHT: u32 = 65_536;
+    /// The longest a mirror's copy may take.
+    pub const MAX_MIRROR_TIMEOUT: Duration = Duration::from_secs(60);
     /// Validation stops listing problems after this many.
     pub const MAX_ERRORS: usize = 20;
     pub const MAX_CERTIFICATES: usize = 256;
@@ -110,6 +116,14 @@ pub mod defaults {
     pub const BACKOFF_BASE: Duration = Duration::from_millis(25);
     pub const BACKOFF_MAX: Duration = Duration::from_millis(250);
     pub const RETRY_BODY_BYTES: u64 = 64 << 10;
+
+    /// A mirror copies every request whose body is at most 64 KiB, gives
+    /// each copy a second, runs at most 256 copies at once and marks the
+    /// copy's host with `-shadow`.
+    pub const MIRROR_SAMPLE_PER_MILLION: u32 = 1_000_000;
+    pub const MIRROR_BODY_BYTES: u64 = 64 << 10;
+    pub const MIRROR_TIMEOUT: Duration = Duration::from_secs(1);
+    pub const MIRROR_MAX_IN_FLIGHT: u32 = 256;
     pub const BUDGET_RATIO: f64 = 0.2;
     pub const BUDGET_MIN_PER_SECOND: u32 = 10;
     pub const BUDGET_WINDOW: Duration = Duration::from_secs(10);
@@ -406,6 +420,9 @@ pub struct Route {
     pub cluster: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub weighted_clusters: Option<WeightedClusters>,
+    /// A copy of each sampled request goes to a shadow cluster too.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mirror: Option<Mirror>,
 }
 
 impl Route {
@@ -529,6 +546,32 @@ pub struct WeightedClusters {
 pub struct WeightedCluster {
     pub name: String,
     pub weight: u32,
+}
+
+/// A route's traffic mirrored to a shadow cluster, as Envoy's
+/// `request_mirror_policies` does: a sampled share of the route's requests
+/// is copied, body included up to `max_body_bytes`, and sent to an
+/// endpoint the shadow cluster's balancer picks, while the request itself
+/// goes on to its own cluster. The copy's answer is read and thrown away,
+/// and nothing it does, however slow or broken, reaches the client.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Mirror {
+    /// The shadow cluster.
+    pub cluster: String,
+    /// The share of requests copied, in millionths: 1,000,000 copies
+    /// every one.
+    pub sample_per_million: u32,
+    /// A request whose body is longer is not copied, or has its copy
+    /// abandoned once the body passes it.
+    pub max_body_bytes: u64,
+    /// How long one copy may take, to the end of the shadow's answer.
+    #[serde(serialize_with = "go_duration")]
+    pub timeout: Duration,
+    /// The most copies sent at once; a request that finds them all
+    /// running is not copied.
+    pub max_in_flight: u32,
+    /// Append `-shadow` to the copy's host name, as Envoy does.
+    pub shadow_host_suffix: bool,
 }
 
 /// What keeps a client in its canary cohort.

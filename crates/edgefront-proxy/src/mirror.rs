@@ -264,6 +264,21 @@ impl Mirror {
         })
     }
 
+    /// The same mirroring sending its copies to `target` instead. The
+    /// policy, the generator, the mirrors running and the counters are
+    /// shared with `self`, so a route whose shadow cluster is rebuilt, by
+    /// a reload or a discovery change, keeps one `max_in_flight` and one
+    /// set of counts across the change.
+    pub fn retarget(&self, target: Arc<dyn MirrorTarget>) -> Mirror {
+        Mirror {
+            policy: self.policy.clone(),
+            target,
+            rng: Arc::clone(&self.rng),
+            in_flight: Arc::clone(&self.in_flight),
+            stats: Arc::clone(&self.stats),
+        }
+    }
+
     /// The policy.
     pub fn policy(&self) -> &MirrorPolicy {
         &self.policy
@@ -1175,6 +1190,50 @@ mod tests {
         assert_eq!(m.in_flight(), 1);
         let c = m.stats().counts();
         assert_eq!((c.started, c.overflow, c.timed_out), (3, 3, 2));
+    }
+
+    #[tokio::test]
+    async fn a_retargeted_mirror_shares_its_places_and_counts() {
+        let stalled = Recording::new(Behaviour::Stall);
+        let m = mirror(
+            MirrorPolicy {
+                max_in_flight: 2,
+                timeout: Duration::from_secs(5),
+                ..MirrorPolicy::default()
+            },
+            Arc::clone(&stalled),
+        );
+        let _ = read(m.tee(get("a.com")).into_body()).await;
+        let answering = Recording::new(Behaviour::Answer);
+        let moved = m.retarget(Arc::new(Arc::clone(&answering)));
+        assert_eq!(moved.policy(), m.policy());
+        // The stalled copy still holds one of the two places.
+        assert_eq!(moved.in_flight(), 1);
+        let _ = read(moved.tee(get("b.com")).into_body()).await;
+        answering.done.notified().await;
+        settled_to(&moved, 1).await;
+        // The new copy went to the new target; the counts are one set.
+        {
+            let seen = answering.seen.lock().unwrap();
+            assert_eq!(seen.len(), 1);
+            assert_eq!(seen[0].headers[header::HOST], "b.com-shadow");
+        }
+        let c = m.stats().counts();
+        assert_eq!((c.started, c.answered), (2, 1));
+        assert_eq!(moved.stats().counts(), c);
+        let _ = read(moved.tee(get("c.com")).into_body()).await;
+        let _ = read(m.tee(get("d.com")).into_body()).await;
+        assert_eq!(m.stats().counts().overflow, 1);
+    }
+
+    async fn settled_to(m: &Mirror, n: usize) {
+        for _ in 0..10_000 {
+            if m.in_flight() == n {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("mirrors still running: {m:?}");
     }
 
     #[tokio::test]

@@ -49,6 +49,13 @@
 //! background refresh a filter asks for takes a place under
 //! `max_requests` and the cluster's `timeout` like any other request.
 //!
+//! A route with a `mirror` tees each sampled request through
+//! [`crate::mirror`] once it holds its place under `max_requests`, so a
+//! filter's answer or a refusal is never copied. The copy has the
+//! forwarded headers and goes to the endpoint the shadow cluster's
+//! balancer picks, in a task of its own with its own deadline; nothing it
+//! does reaches the client or holds back the primary's body.
+//!
 //! Errors the proxy writes itself have steer's shape,
 //! `{"error":{"code":...,"message":...,"request_id":...}}`, and steer's
 //! headers. Each request is logged once, as steer's access log was.
@@ -100,7 +107,7 @@ use bytes::{Bytes, BytesMut};
 use edgefront_core::admin::{BalancerState, ClusterState, EndpointState, ProxyState};
 use edgefront_core::body::{self, Body, BoxError};
 use edgefront_core::clock::{Clock, MonotonicClock};
-use edgefront_core::config::{Cluster as ClusterConfig, Config, IpPrefix, limits};
+use edgefront_core::config::{Cluster as ClusterConfig, Config, IpPrefix, Route, limits};
 use edgefront_core::filter::{Decision, Delivery, Exchange, RequestHead, RouteFilters, Upstream};
 use edgefront_core::http1::{ClientLimits, TlsTo};
 use edgefront_core::listener::Handler;
@@ -126,6 +133,7 @@ use crate::endpoint::{Endpoint, InFlight};
 use crate::forwarded;
 use crate::grpc;
 use crate::health::{self, Checker};
+use crate::mirror::{Mirror, MirrorCounts, MirrorFuture, MirrorPolicy, MirrorTarget, Tee};
 use crate::outlier::Detector;
 use crate::path::RequestTarget;
 use crate::protocol::{ResponseBody, Upstream as Way};
@@ -204,7 +212,18 @@ struct Runtime {
     /// cluster's, or the split that picks one.
     table: Arc<RouteTable>,
     clusters: Vec<Arc<Cluster>>,
+    /// Each route's mirror, by the route's position, when it has one.
+    mirrors: Vec<Option<RouteMirror>>,
     trusted: Arc<[IpPrefix]>,
+}
+
+/// A route's mirror: the route it was built for, the shadow cluster's
+/// position, and the [`Mirror`] that copies the route's requests to it.
+#[derive(Clone)]
+struct RouteMirror {
+    route: Route,
+    shadow: usize,
+    mirror: Arc<Mirror>,
 }
 
 impl Runtime {
@@ -223,6 +242,11 @@ impl Runtime {
             clusters.iter().position(|c| c.config.name == name)
         })
         .expect("config validation refuses every route the table cannot compile");
+        let mirrors = cfg
+            .routes
+            .iter()
+            .map(|r| RouteMirror::build(r, &clusters, old, src))
+            .collect();
         Runtime {
             version,
             loaded_at: SystemTime::now(),
@@ -231,6 +255,7 @@ impl Runtime {
             routes: cfg.routes.len(),
             table: Arc::new(table),
             clusters,
+            mirrors,
             trusted: cfg.trusted_proxies.clone().into(),
         }
     }
@@ -242,6 +267,19 @@ impl Runtime {
     /// The same runtime with the cluster at `index` replaced, as discovery
     /// does: same version, routes and every other cluster.
     fn with_cluster(&self, index: usize, cluster: Arc<Cluster>) -> Runtime {
+        // A mirror to the cluster sends to the new one from now on, still
+        // under the same `max_in_flight` and counts.
+        let mirrors = self
+            .mirrors
+            .iter()
+            .map(|m| {
+                let mut m = m.clone()?;
+                if m.shadow == index {
+                    m.mirror = Arc::new(m.mirror.retarget(ShadowCluster::to(&cluster)));
+                }
+                Some(m)
+            })
+            .collect();
         let mut clusters = self.clusters.clone();
         clusters[index] = cluster;
         Runtime {
@@ -252,8 +290,72 @@ impl Runtime {
             routes: self.routes,
             table: Arc::clone(&self.table),
             clusters,
+            mirrors,
             trusted: Arc::clone(&self.trusted),
         }
+    }
+}
+
+impl RouteMirror {
+    /// The mirror of route `r`, when it has one, copying to its shadow
+    /// among `clusters`. The same route in `old` with the same mirror
+    /// hands over its running mirrors and counts, so a reload neither
+    /// resets them nor lets a second `max_in_flight` start beside copies
+    /// still running.
+    fn build(
+        r: &Route,
+        clusters: &[Arc<Cluster>],
+        old: Option<&Runtime>,
+        src: &Sources<'_>,
+    ) -> Option<RouteMirror> {
+        let m = r.mirror.as_ref()?;
+        let shadow = clusters
+            .iter()
+            .position(|c| c.config.name == m.cluster)
+            .expect("config validation refuses a mirror to an unknown cluster");
+        let target = ShadowCluster::to(&clusters[shadow]);
+        let carried = old
+            .into_iter()
+            .flat_map(|o| o.mirrors.iter().flatten())
+            .find(|prev| prev.route == *r);
+        let mirror = match carried {
+            Some(prev) => prev.mirror.retarget(target),
+            None => Mirror::new(mirror_policy(m), target, Arc::clone(src.rng))
+                .expect("config validation refuses every mirror policy Mirror refuses"),
+        };
+        Some(RouteMirror {
+            route: r.clone(),
+            shadow,
+            mirror: Arc::new(mirror),
+        })
+    }
+}
+
+/// The [`MirrorPolicy`] of a route's validated `mirror`.
+fn mirror_policy(m: &edgefront_core::config::Mirror) -> MirrorPolicy {
+    MirrorPolicy {
+        sample_per_million: m.sample_per_million,
+        max_body_bytes: usize::try_from(m.max_body_bytes).unwrap_or(usize::MAX),
+        timeout: m.timeout,
+        max_in_flight: m.max_in_flight as usize,
+        shadow_host_suffix: m.shadow_host_suffix,
+    }
+}
+
+/// A mirror's shadow cluster: each copy goes to the endpoint the cluster's
+/// balancer picks, over the cluster's own connections.
+struct ShadowCluster(Arc<Cluster>);
+
+impl ShadowCluster {
+    fn to(cluster: &Arc<Cluster>) -> Arc<dyn MirrorTarget> {
+        Arc::new(ShadowCluster(Arc::clone(cluster)))
+    }
+}
+
+impl MirrorTarget for ShadowCluster {
+    fn send(&self, req: Request<Body>) -> MirrorFuture {
+        let cluster = Arc::clone(&self.0);
+        Box::pin(async move { cluster.shadow(req).await })
     }
 }
 
@@ -1403,6 +1505,22 @@ impl Proxy {
         rt.cluster(name)
             .map(|c| c.balancer.as_ref().map_or(0, Balancer::levels))
     }
+
+    /// What the mirror of the route at `route` (its position in the
+    /// configuration in force) has done, when the route mirrors. The
+    /// counts carry over a reload that keeps the route and its mirror.
+    pub fn mirror_counts(&self, route: usize) -> Option<MirrorCounts> {
+        let rt = self.runtime();
+        let m = rt.mirrors.get(route)?.as_ref()?;
+        Some(m.mirror.stats().counts())
+    }
+
+    /// The copies the mirror of the route at `route` is sending now.
+    pub fn mirrors_in_flight(&self, route: usize) -> Option<usize> {
+        let rt = self.runtime();
+        Some(rt.mirrors.get(route)?.as_ref()?.mirror.in_flight())
+    }
+
     /// Answers one request from `peer`.
     pub async fn handle(&self, req: Request<Incoming>, peer: SocketAddr) -> Response<Body> {
         let started = Instant::now();
@@ -1553,6 +1671,18 @@ impl Proxy {
         let mut headers = parts.headers;
         let length = request_length(&headers, &incoming, parts.version);
         fwd.apply(&mut headers);
+        let upstream_target = target.upstream_target();
+        let incoming = match rt.mirrors.get(ri).and_then(Option::as_ref) {
+            Some(m) => tee(
+                &m.mirror,
+                &parts.method,
+                &upstream_target,
+                &host,
+                &mut headers,
+                incoming,
+            ),
+            None => Tee::passthrough(incoming),
+        };
 
         // A gRPC call's own deadline bounds it too, and the endpoint is
         // told the time left.
@@ -1567,7 +1697,6 @@ impl Proxy {
             grpc::set_timeout(&mut headers, at.saturating_duration_since(Instant::now()));
         }
         let mut tried = Vec::new();
-        let upstream_target = target.upstream_target();
         let exchange_fut = async {
             // steer reads a body it may replay before it picks.
             let Ok(body) = upstream_body(incoming, length, cluster.buffer_limit(length)).await
@@ -1626,6 +1755,38 @@ impl Proxy {
         log(&access, started, &resp, logged);
         record.attach(resp)
     }
+}
+
+/// Starts the mirror of a request that is about to be forwarded, and
+/// returns its body to read for the primary. The copy has the primary's
+/// method, target and forwarded headers, with the request's host as its
+/// `Host` when it came without one (an HTTP/2 request), so the shadow
+/// suffix has a name to go on.
+fn tee(
+    mirror: &Mirror,
+    method: &Method,
+    target: &[u8],
+    host: &str,
+    headers: &mut HeaderMap,
+    body: Incoming,
+) -> Tee<Incoming> {
+    let Ok(uri) = Uri::try_from(target) else {
+        return Tee::passthrough(body);
+    };
+    let added = !headers.contains_key(header::HOST);
+    if added && let Ok(v) = HeaderValue::from_str(host) {
+        headers.insert(header::HOST, v);
+    }
+    let mut req = Request::new(body);
+    *req.method_mut() = method.clone();
+    *req.uri_mut() = uri;
+    *req.headers_mut() = std::mem::take(headers);
+    let (parts, body) = mirror.tee(req).into_parts();
+    *headers = parts.headers;
+    if added {
+        headers.remove(header::HOST);
+    }
+    body
 }
 
 /// The verified client's SPIFFE ID, as the upstream sees it.
@@ -1876,6 +2037,48 @@ impl Cluster {
             i = next;
         }
         unreachable!("the attempt counter ends the loop long before it wraps")
+    }
+}
+
+impl Cluster {
+    /// Sends a mirror's copy to the endpoint the balancer picks, framed as
+    /// the primary was, and answers once the response head arrives. The
+    /// endpoint counts the copy in flight until its response body is done,
+    /// so the least-loaded policy sees shadow traffic; the copy is never
+    /// retried, observed as latency or reported to the outlier detector,
+    /// and takes no place under `max_requests`: the mirror's own deadline
+    /// and `max_in_flight` bound it.
+    async fn shadow(&self, req: Request<Body>) -> Result<Response<Body>, BoxError> {
+        let (mut parts, body) = req.into_parts();
+        let key = self.key(&parts.headers);
+        let i = self
+            .balancer
+            .as_ref()
+            .and_then(|b| b.pick(key, &[]))
+            .ok_or("the shadow cluster has no available endpoint")?;
+        let endpoint = &self.endpoints()[i];
+        let length = if body.is_end_stream() {
+            Some(0)
+        } else {
+            parts
+                .headers
+                .get(header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse().ok())
+        };
+        set_framing(&mut parts.headers, &parts.method, length);
+        let target = parts.uri.path_and_query().map_or("/", |p| p.as_str());
+        parts.uri = Uri::try_from(format!("http://{}{target}", endpoint.address))?;
+        parts.version = Version::HTTP_11;
+        let in_flight = endpoint.state.track();
+        let (resp, _) = self.client.send(Request::from_parts(parts, body)).await?;
+        Ok(resp.map(move |b| {
+            b.map_frame(move |f| {
+                let _held = &in_flight;
+                f
+            })
+            .boxed()
+        }))
     }
 }
 
@@ -2499,18 +2702,20 @@ impl UpstreamBody {
 /// many bytes is read first, as steer buffered the bodies it might retry;
 /// a longer one is sent as read so far followed by the rest. `Err` means
 /// the client's body failed.
-async fn upstream_body(
-    mut incoming: Incoming,
+async fn upstream_body<B>(
+    mut incoming: B,
     length: Option<u64>,
     replay_limit: Option<u64>,
-) -> Result<UpstreamBody, ()> {
+) -> Result<UpstreamBody, ()>
+where
+    B: HttpBody<Data = Bytes> + Unpin + Send + Sync + 'static,
+    B::Error: Into<BoxError>,
+{
     if length == Some(0) {
         return Ok(UpstreamBody::Empty);
     }
     let Some(limit) = replay_limit else {
-        return Ok(UpstreamBody::Stream(
-            incoming.map_err(BoxError::from).boxed(),
-        ));
+        return Ok(UpstreamBody::Stream(incoming.map_err(Into::into).boxed()));
     };
     let mut buf = BytesMut::new();
     while (buf.len() as u64) <= limit {
@@ -2532,12 +2737,16 @@ async fn upstream_body(
 }
 
 /// A body that was partly read: the bytes read, then the rest.
-struct Prefixed {
+struct Prefixed<B> {
     prefix: Option<Bytes>,
-    rest: Incoming,
+    rest: B,
 }
 
-impl HttpBody for Prefixed {
+impl<B> HttpBody for Prefixed<B>
+where
+    B: HttpBody<Data = Bytes> + Unpin,
+    B::Error: Into<BoxError>,
+{
     type Data = Bytes;
     type Error = BoxError;
 
@@ -2548,9 +2757,7 @@ impl HttpBody for Prefixed {
         if let Some(prefix) = self.prefix.take() {
             return Poll::Ready(Some(Ok(Frame::data(prefix))));
         }
-        Pin::new(&mut self.rest)
-            .poll_frame(cx)
-            .map_err(BoxError::from)
+        Pin::new(&mut self.rest).poll_frame(cx).map_err(Into::into)
     }
 
     fn is_end_stream(&self) -> bool {
