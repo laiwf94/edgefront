@@ -481,13 +481,19 @@ impl Pipeline {
 
     /// Takes a place in the pool, or `None` when it is full.
     fn admit(&self) -> Option<Place> {
-        self.inner
-            .admitted
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                (n < self.inner.capacity).then_some(n + 1)
-            })
-            .ok()
-            .map(|_| Place(self.inner.clone()))
+        // A compare-exchange loop: fetch_update is deprecated on newer
+        // toolchains, and its replacement is newer than the MSRV.
+        let admitted = &self.inner.admitted;
+        let mut n = admitted.load(Ordering::Acquire);
+        loop {
+            if n >= self.inner.capacity {
+                return None;
+            }
+            match admitted.compare_exchange_weak(n, n + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Some(Place(self.inner.clone())),
+                Err(now) => n = now,
+            }
+        }
     }
 
     /// Decodes `source`, resizes it as `options` ask and orients it, on a
