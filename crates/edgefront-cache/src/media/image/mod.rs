@@ -4,6 +4,9 @@
 //! own key.
 //!
 //! [`options`] reads and validates what a request asks for, from its query
-//! parameters and client hint headers.
+//! parameters and client hint headers. [`pipeline`] decodes and resizes
+//! the source on a bounded worker pool, within a CPU and pixel budget.
 
 pub mod options;
+#[cfg(feature = "images")]
+pub mod pipeline;

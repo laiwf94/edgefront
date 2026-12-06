@@ -9,11 +9,15 @@ publish.workspace = true
 repository.workspace = true
 
 [features]
-default = ["compression"]
+default = ["compression", "images"]
 # gzip, brotli and zstd variants of stored responses, and RFC 9842's
 # dictionary-compressed dcb and dcz. Without it every response is stored and
 # served as the origin sent it.
 compression = ["dep:brotli", "dep:flate2", "dep:zstd"]
+# The image pipeline: decoding, resizing and (later) encoding of cached
+# images. Without it image options are still parsed, but every image is
+# served as the origin sent it.
+images = ["dep:image", "dep:fast_image_resize"]
 
 [dependencies]
 edgefront-core.workspace = true
@@ -21,6 +25,8 @@ edgefront-core.workspace = true
 brotli = { workspace = true, optional = true }
 flate2 = { workspace = true, optional = true }
 zstd = { workspace = true, optional = true }
+fast_image_resize = { workspace = true, optional = true }
+image = { workspace = true, optional = true }
 
 bytes.workspace = true
 hmac.workspace = true
@@ -44,6 +50,11 @@ toml.workspace = true
 [[bench]]
 name = "eviction"
 harness = false
+
+[[bench]]
+name = "image_pipeline"
+harness = false
+required-features = ["images"]
 
 [lints]
 workspace = true
