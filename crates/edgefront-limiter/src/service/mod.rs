@@ -41,7 +41,13 @@
 //! A request is read whole first, up to
 //! [`ServiceOptions::max_request_bytes`] and within
 //! [`ServiceOptions::body_timeout`], so a slow client holds only its own
-//! stream and never a decision slot. Then it must be admitted:
+//! stream and never a decision slot. A body still on its way is timed on
+//! one coarse clock the server shares, ticking a tenth of the timeout
+//! (at most once a second), rather than on a timer of its own: arming a
+//! timer per call took the runtime's timer lock twice and often woke a
+//! parked thread, for a body that arrives microseconds later. So a body
+//! gets at least the timeout and at most a tenth more. Then it must be
+//! admitted:
 //!
 //! - at most [`Admission::max_in_flight`] decisions run at once;
 //! - past that, at most [`Admission::max_queued`] wait for a slot, each
@@ -80,7 +86,9 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Weak;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -93,14 +101,99 @@ use edgefront_core::listener::{Handler, ServeReport, ServerLimits, serve, serve_
 use edgefront_core::telemetry::metrics::{CONTENT_TYPE, Counter, Histogram, Registry, labels};
 use edgefront_core::tls::{Acceptor, HandshakeResult, Shared, Snapshot, Store, TlsInfo};
 use http::{HeaderValue, Method, Request, Response, StatusCode, header};
-use http_body_util::{BodyExt, Full, Limited};
-use hyper::body::Incoming;
+use http_body_util::{BodyExt, Limited};
+use hyper::body::{Frame, Incoming, SizeHint};
 use tokio::net::TcpListener;
-use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio::sync::{Notify, Semaphore, SemaphorePermit};
 use tonic::Status;
 
-/// The body every response of the decision service carries.
-pub type Body = tonic::body::Body;
+/// The body every response of the decision service carries: nothing,
+/// whole bytes ([`full`]), one gRPC message answered `OK`
+/// ([`Body::grpc_ok`]), or any body tonic answers with. The first three
+/// are written without boxing, which a front end answering every call
+/// with one of them saves an allocation on.
+#[derive(Debug, Default)]
+pub struct Body(BodyKind);
+
+#[derive(Debug, Default)]
+enum BodyKind {
+    #[default]
+    Empty,
+    /// The bytes, until written.
+    Bytes(Option<Bytes>),
+    /// A framed gRPC message, until written, then `grpc-status: 0` in the
+    /// trailers unless they have been written.
+    GrpcOk {
+        message: Option<Bytes>,
+        ended: bool,
+    },
+    Tonic(tonic::body::Body),
+}
+
+impl Body {
+    /// A unary gRPC answer: `framed`, a length-prefixed message, as the
+    /// one data frame, then trailers with `grpc-status: 0`, as tonic ends
+    /// a call that succeeded.
+    pub fn grpc_ok(framed: Bytes) -> Body {
+        Body(BodyKind::GrpcOk {
+            message: Some(framed),
+            ended: false,
+        })
+    }
+}
+
+impl From<tonic::body::Body> for Body {
+    fn from(body: tonic::body::Body) -> Body {
+        Body(BodyKind::Tonic(body))
+    }
+}
+
+impl hyper::body::Body for Body {
+    type Data = Bytes;
+    type Error = Status;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Status>>> {
+        Poll::Ready(match &mut self.get_mut().0 {
+            BodyKind::Empty => None,
+            BodyKind::Bytes(bytes) => bytes.take().map(|b| Ok(Frame::data(b))),
+            BodyKind::GrpcOk { message, ended } => match message.take() {
+                Some(m) => Some(Ok(Frame::data(m))),
+                None if *ended => None,
+                None => {
+                    *ended = true;
+                    let mut trailers = http::HeaderMap::with_capacity(1);
+                    trailers.insert(Status::GRPC_STATUS, HeaderValue::from_static("0"));
+                    Some(Ok(Frame::trailers(trailers)))
+                }
+            },
+            BodyKind::Tonic(body) => return Pin::new(body).poll_frame(cx),
+        })
+    }
+
+    fn is_end_stream(&self) -> bool {
+        match &self.0 {
+            BodyKind::Empty => true,
+            BodyKind::Bytes(bytes) => bytes.is_none(),
+            BodyKind::GrpcOk { ended, .. } => *ended,
+            BodyKind::Tonic(body) => body.is_end_stream(),
+        }
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        match &self.0 {
+            BodyKind::Empty => SizeHint::with_exact(0),
+            BodyKind::Bytes(bytes) => {
+                SizeHint::with_exact(bytes.as_ref().map_or(0, |b| b.len() as u64))
+            }
+            // As tonic's: trailers follow, so no length is promised.
+            BodyKind::GrpcOk { .. } => SizeHint::default(),
+            BodyKind::Tonic(body) => body.size_hint(),
+        }
+    }
+}
 
 /// A front end's answer in progress.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -188,6 +281,15 @@ pub trait Frontend: Send + Sync + 'static {
 
     /// Answers one admitted request, its body read whole.
     fn call(&self, req: Request<Bytes>) -> BoxFuture<'_, Answer>;
+
+    /// Answers `req` at once when the front end can without waiting on
+    /// anything, as a decision from in-process counters can, sparing the
+    /// boxed future of [`call`](Self::call); `None` hands it to `call`.
+    /// The default always does.
+    fn answer_now(&self, req: &Request<Bytes>) -> Option<Answer> {
+        let _ = req;
+        None
+    }
 }
 
 /// The limits [`DecisionServer`] admits decisions under. See the module
@@ -394,6 +496,127 @@ impl Gate {
     }
 }
 
+/// The coarse clock request bodies are timed on. See the module docs.
+///
+/// A body that is not whole on its first poll waits for
+/// [`notify`](Self::notify), which a ticker task fires each tick after
+/// advancing `epoch`; it gives up once `epoch` reaches the tick its
+/// deadline falls in. The ticker is started by the first body that waits
+/// and stops on a tick that finds none waiting, so an idle server keeps
+/// no task awake, and with the server gone.
+#[derive(Debug)]
+struct BodyClock {
+    tick: Duration,
+    /// Ticks since the clock started.
+    epoch: AtomicU64,
+    notify: Notify,
+    /// Bodies waiting now.
+    waiting: AtomicUsize,
+    /// Whether a ticker task runs.
+    running: AtomicBool,
+}
+
+/// Leaves a body's place among the waiting when dropped.
+struct Waiting<'a>(&'a AtomicUsize);
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl BodyClock {
+    /// A clock for bodies given `timeout`: a tenth of it a tick, between
+    /// a millisecond and a second.
+    fn new(timeout: Duration) -> Arc<BodyClock> {
+        Arc::new(BodyClock {
+            tick: (timeout / 10).clamp(Duration::from_millis(1), Duration::from_secs(1)),
+            epoch: AtomicU64::new(0),
+            notify: Notify::new(),
+            waiting: AtomicUsize::new(0),
+            running: AtomicBool::new(false),
+        })
+    }
+
+    /// The ticks to wait for at least `timeout` to pass: the current
+    /// tick is already part gone.
+    fn ticks(&self, timeout: Duration) -> u64 {
+        let tick = self.tick.as_nanos().max(1);
+        u64::try_from(timeout.as_nanos().div_ceil(tick))
+            .unwrap_or(u64::MAX)
+            .saturating_add(1)
+    }
+
+    /// `body` read whole, or `None` when at least `timeout` passes first.
+    async fn within<F: Future>(self: &Arc<Self>, timeout: Duration, body: F) -> Option<F::Output> {
+        let mut body = std::pin::pin!(body);
+        // Most bodies are whole when the request arrives: no clock at all.
+        if let Poll::Ready(out) =
+            std::future::poll_fn(|cx| Poll::Ready(body.as_mut().poll(cx))).await
+        {
+            return Some(out);
+        }
+        // SeqCst on `waiting` and `running`: see `run`.
+        self.waiting.fetch_add(1, Ordering::SeqCst);
+        let _waiting = Waiting(&self.waiting);
+        let deadline = self
+            .epoch
+            .load(Ordering::SeqCst)
+            .saturating_add(self.ticks(timeout));
+        if !self.running.swap(true, Ordering::SeqCst) {
+            tokio::spawn(BodyClock::run(Arc::downgrade(self), self.tick));
+        }
+        loop {
+            // Registered before the epoch is read, so a tick between the
+            // two still wakes this body.
+            let tick = self.notify.notified();
+            let mut tick = std::pin::pin!(tick);
+            tick.as_mut().enable();
+            if self.epoch.load(Ordering::SeqCst) >= deadline {
+                return None;
+            }
+            tokio::select! {
+                biased;
+                out = body.as_mut() => return Some(out),
+                () = tick => {}
+            }
+        }
+    }
+
+    /// Ticks until a tick finds no body waiting, or the clock is gone.
+    async fn run(clock: Weak<BodyClock>, tick: Duration) {
+        let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + tick, tick);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            interval.tick().await;
+            let Some(clock) = clock.upgrade() else {
+                return;
+            };
+            clock.epoch.fetch_add(1, Ordering::SeqCst);
+            clock.notify.notify_waiters();
+            if clock.waiting.load(Ordering::SeqCst) == 0 {
+                // Stop, unless a body started waiting meanwhile. One that
+                // swaps `running` after the store below finds it false
+                // and starts a ticker, and this one stops; one that
+                // swapped it before is counted in the second load, and
+                // this one carries on.
+                clock.running.store(false, Ordering::SeqCst);
+                if clock.waiting.load(Ordering::SeqCst) == 0
+                    || clock.running.swap(true, Ordering::SeqCst)
+                {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Whether a ticker task runs.
+    #[cfg(test)]
+    fn ticking(&self) -> bool {
+        self.running.load(Ordering::SeqCst)
+    }
+}
+
 /// A front end and the handles of its series.
 struct Mounted {
     frontend: Arc<dyn Frontend>,
@@ -522,6 +745,7 @@ pub struct DecisionServer {
     options: ServiceOptions,
     frontends: Vec<Mounted>,
     gate: Arc<Gate>,
+    bodies: Arc<BodyClock>,
     registry: Arc<Registry>,
     connections: Arc<Counter>,
     draining: AtomicBool,
@@ -568,6 +792,7 @@ impl DecisionServer {
             "Connections accepted by the decision listener.",
         );
         DecisionServer {
+            bodies: BodyClock::new(options.body_timeout),
             options,
             frontends: Vec::new(),
             gate,
@@ -744,22 +969,27 @@ impl DecisionServer {
             .and_then(grpc_timeout);
         let (parts, body) = req.into_parts();
         let limited = Limited::new(body, self.options.max_request_bytes);
-        let body = match tokio::time::timeout(self.options.body_timeout, limited.collect()).await {
-            Ok(Ok(collected)) => collected.to_bytes(),
-            Ok(Err(e)) if e.is::<http_body_util::LengthLimitError>() => {
+        let body = match self
+            .bodies
+            .within(self.options.body_timeout, limited.collect())
+            .await
+        {
+            Some(Ok(collected)) => collected.to_bytes(),
+            Some(Err(e)) if e.is::<http_body_util::LengthLimitError>() => {
                 return refuse(Refusal::TooLarge);
             }
-            Ok(Err(_)) => return refuse(Refusal::BodyAborted),
-            Err(_) => return refuse(Refusal::BodyTimeout),
+            Some(Err(_)) => return refuse(Refusal::BodyAborted),
+            None => return refuse(Refusal::BodyTimeout),
         };
         let start = Instant::now();
         let Some(permit) = self.gate.admit(deadline).await else {
             return refuse(Refusal::Overloaded);
         };
-        let answer = mounted
-            .frontend
-            .call(Request::from_parts(parts, body))
-            .await;
+        let req = Request::from_parts(parts, body);
+        let answer = match mounted.frontend.answer_now(&req) {
+            Some(answer) => answer,
+            None => mounted.frontend.call(req).await,
+        };
         drop(permit);
         mounted.duration.observe(start.elapsed());
         mounted.count(answer.outcome);
@@ -795,7 +1025,8 @@ impl Handler for DecisionServer {
 
 /// A body of `bytes`, for front ends answering with one.
 pub fn full(bytes: impl Into<Bytes>) -> Body {
-    Body::new(Full::new(bytes.into()))
+    let bytes = bytes.into();
+    Body(BodyKind::Bytes((!bytes.is_empty()).then_some(bytes)))
 }
 
 #[cfg(test)]

@@ -59,7 +59,16 @@
 //! any HTTP/2 server that hands it the request can serve it. As a
 //! [`Frontend`] it is served by the shared
 //! [`DecisionServer`](super::DecisionServer), under its admission control
-//! and with its metrics, labelled `rls`.
+//! and with its metrics, labelled `rls`. There the body is already whole,
+//! so a call that is one uncompressed message which decodes is answered
+//! straight from it ([`Frontend::answer_now`]): the message decoded from
+//! the body's bytes, the answer encoded into one buffer of its exact size
+//! behind its length prefix, and `grpc-status: 0` in the trailers, the
+//! bytes tonic sends for it without its per-call decoder, encoder, 8 KiB
+//! buffers, boxed bodies and futures. Anything else (another path, a
+//! compressed or malformed message, more than one, a message over tonic's
+//! 4 MiB default) goes through tonic as before, so it gets tonic's
+//! answer.
 
 use std::collections::HashMap;
 use std::marker::PhantomData;
@@ -82,7 +91,7 @@ use super::proto::envoy::service::ratelimit::v3::{RateLimitRequest, RateLimitRes
 use super::proto::envoy::r#type::v3::RateLimitUnit;
 use super::proto::google::protobuf;
 use super::proto::google::protobuf::value::Kind;
-use super::{Answer, BoxFuture, Frontend, Outcome, Protocol};
+use super::{Answer, Body, BoxFuture, Frontend, Outcome, Protocol};
 use crate::descriptor::{
     self, DescriptorLimiter, LimitOverride, MetaValue, Query, Unit, merge_metadata,
 };
@@ -96,6 +105,14 @@ pub const SHOULD_RATE_LIMIT: &str = "/envoy.service.ratelimit.v3.RateLimitServic
 /// The path prefix of the service's methods, which it owns on the shared
 /// listener.
 pub const PATH_PREFIX: &str = "/envoy.service.ratelimit.v3.RateLimitService/";
+
+/// The largest message tonic's server decodes by default, and so the
+/// largest [`Frontend::answer_now`] decodes itself.
+const MAX_DECODED_MESSAGE: usize = 4 << 20;
+
+/// The length prefix of a gRPC message: a compression flag and a
+/// big-endian length.
+const PREFIX_BYTES: usize = 5;
 
 /// A tonic codec for prost messages: `E` is encoded, `D` decoded.
 pub struct ProstCodec<E, D>(PhantomData<fn(E) -> D>);
@@ -683,10 +700,7 @@ impl RateLimitService {
     /// Serves one gRPC request: `ShouldRateLimit` at [`SHOULD_RATE_LIMIT`],
     /// `UNIMPLEMENTED` for any other path. The caller wraps its request
     /// body with [`tonic::body::Body::new`].
-    pub async fn call(
-        &self,
-        req: http::Request<tonic::body::Body>,
-    ) -> http::Response<tonic::body::Body> {
+    pub async fn call(&self, req: http::Request<tonic::body::Body>) -> http::Response<Body> {
         self.answer(req).await.response
     }
 
@@ -720,10 +734,67 @@ impl RateLimitService {
             )
             .await;
         Answer {
-            response,
+            response: response.map(Body::from),
             outcome: Outcome::from_u8(outcome.load(Ordering::Relaxed)),
         }
     }
+
+    /// `ShouldRateLimit` on a call whose body is whole, as tonic would
+    /// answer it, when the body is one uncompressed message of at most
+    /// tonic's limit that decodes; `None` leaves the call to tonic. See
+    /// the module docs.
+    pub fn answer_whole(&self, req: &http::Request<bytes::Bytes>) -> Option<Answer> {
+        if req.uri().path() != SHOULD_RATE_LIMIT || req.headers().contains_key("grpc-encoding") {
+            return None;
+        }
+        let (prefix, message) = req.body().split_first_chunk::<PREFIX_BYTES>()?;
+        let [compressed, len @ ..] = *prefix;
+        if compressed != 0
+            || message.len() > MAX_DECODED_MESSAGE
+            || usize::try_from(u32::from_be_bytes(len)).ok()? != message.len()
+        {
+            return None;
+        }
+        let message = RateLimitRequest::decode(message).ok()?;
+        let decided = self.decide(&message);
+        let outcome = outcome_of(&decided);
+        let response = match decided {
+            Ok(r) => grpc_ok(&r),
+            Err(status) => status.into_http(),
+        };
+        Some(Answer { response, outcome })
+    }
+}
+
+/// How a decision ended, for the metrics.
+fn outcome_of(decided: &Result<RateLimitResponse, Status>) -> Outcome {
+    match decided {
+        Ok(r) if r.overall_code == i32::from(Code::OverLimit) => Outcome::OverLimit,
+        Ok(_) => Outcome::Ok,
+        Err(s) if s.code() == tonic::Code::InvalidArgument => Outcome::Invalid,
+        Err(_) => Outcome::Error,
+    }
+}
+
+/// The answer to a call that succeeded with `message`, as tonic writes
+/// it: `content-type: application/grpc`, the message behind its length
+/// prefix, and `grpc-status: 0` in the trailers.
+fn grpc_ok(message: &RateLimitResponse) -> http::Response<Body> {
+    let len = message.encoded_len();
+    let Ok(prefix) = u32::try_from(len) else {
+        return Status::resource_exhausted("response message too large").into_http();
+    };
+    let mut framed = bytes::BytesMut::with_capacity(PREFIX_BYTES + len);
+    framed.extend_from_slice(&[0]);
+    framed.extend_from_slice(&prefix.to_be_bytes());
+    // The buffer has room for exactly the message.
+    message.encode_raw(&mut framed);
+    let mut response = http::Response::new(Body::grpc_ok(framed.freeze()));
+    response.headers_mut().insert(
+        http::header::CONTENT_TYPE,
+        http::HeaderValue::from_static("application/grpc"),
+    );
+    response
 }
 
 impl Frontend for RateLimitService {
@@ -740,7 +811,11 @@ impl Frontend for RateLimitService {
     }
 
     fn call(&self, req: http::Request<bytes::Bytes>) -> BoxFuture<'_, Answer> {
-        Box::pin(self.answer(req.map(super::full)))
+        Box::pin(self.answer(req.map(|b| tonic::body::Body::new(http_body_util::Full::new(b)))))
+    }
+
+    fn answer_now(&self, req: &http::Request<bytes::Bytes>) -> Option<Answer> {
+        self.answer_whole(req)
     }
 }
 
@@ -757,13 +832,8 @@ impl UnaryService<RateLimitRequest> for ShouldRateLimit {
 
     fn call(&mut self, req: Request<RateLimitRequest>) -> Self::Future {
         let decided = self.service.decide(req.get_ref());
-        let outcome = match &decided {
-            Ok(r) if r.overall_code == i32::from(Code::OverLimit) => Outcome::OverLimit,
-            Ok(_) => Outcome::Ok,
-            Err(s) if s.code() == tonic::Code::InvalidArgument => Outcome::Invalid,
-            Err(_) => Outcome::Error,
-        };
-        self.outcome.store(outcome as u8, Ordering::Relaxed);
+        self.outcome
+            .store(outcome_of(&decided) as u8, Ordering::Relaxed);
         std::future::ready(decided.map(Response::new))
     }
 }

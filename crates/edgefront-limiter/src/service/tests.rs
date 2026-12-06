@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -8,7 +9,7 @@ use bytes::Bytes;
 use edgefront_core::tls::{ClientIdentity, TlsInfo};
 use http::{Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
-use hyper::body::Frame;
+use hyper::body::{Body as _, Frame};
 use prost::Message;
 use tokio::sync::Notify;
 
@@ -680,4 +681,348 @@ fn defaults() {
     assert_eq!(o.admission.max_queued, 4096);
     assert_eq!(o.admission.queue_timeout, Duration::from_millis(100));
     assert!(server_limits().http2.unwrap().cleartext);
+}
+
+/// A response's status, headers, data and trailers, read whole.
+async fn wire(r: Response<Body>) -> (StatusCode, http::HeaderMap, Bytes, Option<http::HeaderMap>) {
+    let (parts, body) = r.into_parts();
+    let collected = body.collect().await.unwrap();
+    let trailers = collected.trailers().cloned();
+    (parts.status, parts.headers, collected.to_bytes(), trailers)
+}
+
+const SPENT: &str = "
+domain: edge
+descriptors:
+  - key: path
+    value: /login
+    rate_limit: {unit: hour, requests_per_unit: 1}
+  - key: path
+    value: /quota
+    rate_limit: {unit: minute, requests_per_unit: 5, quota_mode: true}
+    metadata: {tier: gold}
+";
+
+fn spent(headers: bool, metadata: bool) -> RateLimitService {
+    let cfg = DescriptorConfig::load(&[("edge.yaml", SPENT)], false).unwrap();
+    let mut s = RateLimitService::new(Arc::new(DescriptorLimiter::new(cfg, 1 << 10)))
+        .with_clock(|| 1_700_000_000)
+        .with_response_dynamic_metadata(metadata);
+    if headers {
+        s = s.with_response_headers(rls::ResponseHeaders::default());
+    }
+    s
+}
+
+fn descriptor(path: &str) -> RateLimitDescriptor {
+    RateLimitDescriptor {
+        entries: vec![rate_limit_descriptor::Entry {
+            key: "path".into(),
+            value: path.into(),
+        }],
+        ..RateLimitDescriptor::default()
+    }
+}
+
+#[tokio::test]
+async fn whole_calls_are_answered_byte_for_byte_as_tonic_answers_them() {
+    use super::proto::envoy::extensions::common::ratelimit::v3::rate_limit_descriptor::RateLimitOverride;
+    let mut over_unitless = login("edge");
+    over_unitless.descriptors[0].limit = Some(RateLimitOverride {
+        requests_per_unit: 3,
+        unit: 0,
+        unit_multiplier: None,
+    });
+    let mut mixed = login("edge");
+    mixed.descriptors.push(descriptor("/quota"));
+    mixed.descriptors.push(descriptor("/other"));
+    mixed.hits_addend = 2;
+    let calls = [
+        login("edge"),
+        // Over the limit by now.
+        login("edge"),
+        mixed.clone(),
+        mixed,
+        login(""),
+        RateLimitRequest {
+            domain: "edge".into(),
+            ..RateLimitRequest::default()
+        },
+        over_unitless,
+    ];
+    for (headers, metadata) in [(false, false), (true, false), (true, true)] {
+        // The same service twice: one answers directly, one through tonic.
+        let (direct, tonic) = (spent(headers, metadata), spent(headers, metadata));
+        for (i, call) in calls.iter().enumerate() {
+            let req = grpc_request(SHOULD_RATE_LIMIT, framed(&call.encode_to_vec()));
+            let now = direct.answer_whole(&req).expect("answered directly");
+            let then = tonic
+                .answer(req.map(|b| tonic::body::Body::new(Full::new(b))))
+                .await;
+            assert_eq!(now.outcome, then.outcome, "call {i}");
+            let (mut now, mut then) = (wire(now.response).await, wire(then.response).await);
+            if metadata && now.2.len() > 5 {
+                // The metadata's maps are hash maps, each written in its
+                // own order: the messages are equal, the bytes may not be.
+                assert_eq!(now.2[..5], then.2[..5], "call {i}: the prefix");
+                assert_eq!(
+                    RateLimitResponse::decode(&now.2[5..]).unwrap(),
+                    RateLimitResponse::decode(&then.2[5..]).unwrap(),
+                    "call {i}"
+                );
+                (now.2, then.2) = (Bytes::new(), Bytes::new());
+            }
+            assert_eq!(
+                now, then,
+                "call {i} with headers {headers}, metadata {metadata}"
+            );
+        }
+    }
+    // Every kind of answer was among them.
+    let s = spent(true, true);
+    let outcomes: Vec<Outcome> = calls
+        .iter()
+        .map(|c| {
+            let req = grpc_request(SHOULD_RATE_LIMIT, framed(&c.encode_to_vec()));
+            s.answer_whole(&req).unwrap().outcome
+        })
+        .collect();
+    for o in [Outcome::Ok, Outcome::OverLimit, Outcome::Invalid] {
+        assert!(outcomes.contains(&o), "{o:?} in {outcomes:?}");
+    }
+}
+
+#[tokio::test]
+async fn anything_but_one_plain_message_is_left_to_tonic() {
+    let s = rls();
+    let message = login("edge").encode_to_vec();
+    let one = framed(&message);
+    let mut two = one.to_vec();
+    two.extend_from_slice(&one);
+    let mut compressed = one.to_vec();
+    compressed[0] = 1;
+    let mut short = one.to_vec();
+    short.pop();
+    let mut huge = vec![0];
+    huge.extend_from_slice(&(4u32 << 20 | 1).to_be_bytes());
+    huge.resize(5 + (4 << 20) + 1, 0);
+    let cases: [(&str, Bytes, Option<&str>); 7] = [
+        (
+            "/envoy.service.ratelimit.v3.RateLimitService/Other",
+            one.clone(),
+            None,
+        ),
+        (SHOULD_RATE_LIMIT, one.clone(), Some("gzip")),
+        (SHOULD_RATE_LIMIT, compressed.into(), None),
+        (SHOULD_RATE_LIMIT, short.into(), None),
+        (SHOULD_RATE_LIMIT, Bytes::new(), None),
+        (SHOULD_RATE_LIMIT, framed(&[0xff; 7]), None),
+        (SHOULD_RATE_LIMIT, huge.into(), None),
+    ];
+    for (i, (path, body, encoding)) in cases.into_iter().enumerate() {
+        let mut req = grpc_request(path, body);
+        if let Some(e) = encoding {
+            req.headers_mut()
+                .insert("grpc-encoding", http::HeaderValue::from_static(e));
+        }
+        assert!(s.answer_whole(&req).is_none(), "case {i}");
+        // Served, through tonic, as before.
+        let answer = Frontend::call(&s, req).await;
+        let (code, _, _) = grpc_parts(answer.response).await;
+        assert_ne!(code, 0, "case {i}");
+        assert_eq!(answer.outcome, Outcome::Invalid, "case {i}");
+    }
+    // No counter moved: the one login allowed is still there.
+    let req = grpc_request(SHOULD_RATE_LIMIT, one);
+    assert_eq!(s.answer_whole(&req).unwrap().outcome, Outcome::Ok);
+    // Two messages on a unary call: tonic decides the first, so the call
+    // is left to tonic too.
+    let req = grpc_request(SHOULD_RATE_LIMIT, Bytes::from(two));
+    assert!(s.answer_whole(&req).is_none());
+    let answer = Frontend::call(&s, req).await;
+    assert_eq!(answer.outcome, Outcome::OverLimit);
+    let (code, _, body) = grpc_parts(answer.response).await;
+    assert_eq!(code, 0);
+    let r = RateLimitResponse::decode(&body[5..]).unwrap();
+    assert_eq!(r.overall_code, i32::from(Code::OverLimit));
+}
+
+#[tokio::test]
+async fn bodies_written_without_boxing_end_as_they_should() {
+    let empty = full(Bytes::new());
+    assert!(empty.is_end_stream());
+    assert_eq!(empty.size_hint().exact(), Some(0));
+    assert!(Body::default().is_end_stream());
+    assert_eq!(Body::default().size_hint().exact(), Some(0));
+
+    let text = full("hello");
+    assert!(!text.is_end_stream());
+    assert_eq!(text.size_hint().exact(), Some(5));
+    let collected = text.collect().await.unwrap();
+    assert!(collected.trailers().is_none());
+    assert_eq!(collected.to_bytes(), "hello");
+
+    let mut ok = Body::grpc_ok(framed(b"\x08\x01"));
+    assert!(!ok.is_end_stream());
+    assert_eq!(ok.size_hint().exact(), None);
+    let mut frames = Vec::new();
+    while let Some(f) = ok.frame().await {
+        frames.push(f.unwrap());
+    }
+    assert!(ok.is_end_stream());
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[0].data_ref().unwrap(), &framed(b"\x08\x01"));
+    assert_eq!(frames[1].trailers_ref().unwrap()["grpc-status"], "0");
+    assert!(ok.frame().await.is_none());
+
+    let wrapped = Body::from(tonic::body::Body::new(Full::new(Bytes::from_static(
+        b"abc",
+    ))));
+    assert_eq!(wrapped.size_hint().exact(), Some(3));
+    assert_eq!(wrapped.collect().await.unwrap().to_bytes(), "abc");
+}
+
+/// A body whose bytes arrive when `arrive` is notified.
+struct Later {
+    arrive: Arc<Notify>,
+    bytes: Option<Bytes>,
+    waiting: Option<Pin<Box<tokio::sync::futures::OwnedNotified>>>,
+}
+
+impl Later {
+    fn new(arrive: &Arc<Notify>, bytes: Bytes) -> Later {
+        Later {
+            arrive: arrive.clone(),
+            bytes: Some(bytes),
+            waiting: None,
+        }
+    }
+}
+
+impl hyper::body::Body for Later {
+    type Data = Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, std::io::Error>>> {
+        if self.bytes.is_none() {
+            return Poll::Ready(None);
+        }
+        let arrive = self.arrive.clone();
+        let waiting = self
+            .waiting
+            .get_or_insert_with(|| Box::pin(arrive.notified_owned()));
+        match waiting.as_mut().poll(cx) {
+            Poll::Ready(()) => Poll::Ready(self.bytes.take().map(|b| Ok(Frame::data(b)))),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+#[test]
+fn the_body_clock_ticks_a_tenth_of_the_timeout() {
+    for (timeout, tick, ticks) in [
+        (Duration::from_secs(10), Duration::from_secs(1), 11),
+        (Duration::from_secs(60), Duration::from_secs(1), 61),
+        (Duration::from_secs(2), Duration::from_millis(200), 11),
+        (Duration::from_millis(5), Duration::from_millis(1), 6),
+        (Duration::ZERO, Duration::from_millis(1), 1),
+    ] {
+        let clock = BodyClock::new(timeout);
+        assert_eq!(clock.tick, tick, "{timeout:?}");
+        assert_eq!(clock.ticks(timeout), ticks, "{timeout:?}");
+        // At least the timeout: the tick it starts in may be all but gone.
+        assert!(tick * u32::try_from(ticks - 1).unwrap() >= timeout);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn bodies_on_their_way_share_one_clock() {
+    let timeout = Duration::from_secs(2);
+    let s = Arc::new(server(ServiceOptions {
+        body_timeout: timeout,
+        ..ServiceOptions::default()
+    }));
+    let message = framed(&login("edge").encode_to_vec());
+    // A whole body never starts the clock.
+    let (code, _, _) = grpc_parts(
+        s.handle(grpc_request(SHOULD_RATE_LIMIT, Full::new(message.clone())))
+            .await,
+    )
+    .await;
+    assert_eq!(code, 0);
+    assert!(!s.bodies.ticking());
+
+    // Bodies that arrive, at once and after a while, are decided.
+    let arrive = Arc::new(Notify::new());
+    let calls: Vec<_> = (0..3)
+        .map(|_| {
+            let (s, body) = (s.clone(), Later::new(&arrive, message.clone()));
+            tokio::spawn(async move { s.handle(grpc_request(SHOULD_RATE_LIMIT, body)).await })
+        })
+        .collect();
+    tokio::task::yield_now().await;
+    assert!(s.bodies.ticking());
+    assert_eq!(s.bodies.waiting.load(Ordering::SeqCst), 3);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    arrive.notify_waiters();
+    for c in calls {
+        let (code, _, body) = grpc_parts(c.await.unwrap()).await;
+        assert_eq!(code, 0);
+        let r = RateLimitResponse::decode(&body[5..]).unwrap();
+        assert_eq!(r.overall_code, i32::from(Code::OverLimit));
+    }
+    assert_eq!(s.bodies.waiting.load(Ordering::SeqCst), 0);
+    // The next tick finds none waiting and stops.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(!s.bodies.ticking());
+
+    // One that never arrives is refused after the timeout and at most a
+    // tick more, whenever in a tick it starts.
+    for offset in [Duration::ZERO, Duration::from_millis(150)] {
+        tokio::time::sleep(offset).await;
+        let started = tokio::time::Instant::now();
+        let (code, _, _) =
+            grpc_parts(s.handle(grpc_request(SHOULD_RATE_LIMIT, Stalled)).await).await;
+        assert_eq!(code, tonic::Code::DeadlineExceeded as i32);
+        let waited = started.elapsed();
+        assert!(waited >= timeout, "{waited:?}");
+        assert!(waited <= timeout + s.bodies.tick * 2, "{waited:?}");
+    }
+    assert_eq!(requests(&s, "rls", "refused"), 2.0);
+
+    // A body waiting across a stop starts the clock again: the ticker
+    // that finds none waiting and the body that starts it race.
+    for _ in 0..50 {
+        let body = Later::new(&arrive, message.clone());
+        let s2 = s.clone();
+        let call =
+            tokio::spawn(async move { s2.handle(grpc_request(SHOULD_RATE_LIMIT, body)).await });
+        tokio::task::yield_now().await;
+        assert!(s.bodies.ticking());
+        arrive.notify_waiters();
+        call.await.unwrap();
+        tokio::time::sleep(s.bodies.tick / 3).await;
+    }
+
+    // With the server gone the ticker goes too, at its next tick.
+    let stalled = {
+        let s = s.clone();
+        tokio::spawn(async move { s.handle(grpc_request(SHOULD_RATE_LIMIT, Stalled)).await })
+    };
+    tokio::task::yield_now().await;
+    assert!(s.bodies.ticking());
+    stalled.abort();
+    drop(s);
+    let tasks = || {
+        tokio::runtime::Handle::current()
+            .metrics()
+            .num_alive_tasks()
+    };
+    tokio::task::yield_now().await;
+    assert_eq!(tasks(), 1, "the ticker");
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(tasks(), 0);
 }

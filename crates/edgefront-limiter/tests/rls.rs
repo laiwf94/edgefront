@@ -38,13 +38,13 @@ descriptors:
 struct Rls(RateLimitService);
 
 impl Handler for Rls {
-    type Body = tonic::body::Body;
+    type Body = edgefront_limiter::service::Body;
 
     async fn call(
         self: Arc<Self>,
         req: http::Request<Incoming>,
         _: SocketAddr,
-    ) -> http::Response<tonic::body::Body> {
+    ) -> http::Response<edgefront_limiter::service::Body> {
         self.0.call(req.map(tonic::body::Body::new)).await
     }
 }

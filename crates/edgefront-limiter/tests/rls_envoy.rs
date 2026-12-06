@@ -104,13 +104,13 @@ impl Rls {
 }
 
 impl Handler for Rls {
-    type Body = tonic::body::Body;
+    type Body = edgefront_limiter::service::Body;
 
     async fn call(
         self: Arc<Self>,
         req: http::Request<Incoming>,
         _: SocketAddr,
-    ) -> http::Response<tonic::body::Body> {
+    ) -> http::Response<edgefront_limiter::service::Body> {
         let (parts, body) = req.into_parts();
         let bytes = body.collect().await.unwrap().to_bytes();
         // One uncompressed gRPC message: a flag byte, a length, the bytes.
