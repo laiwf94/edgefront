@@ -187,7 +187,9 @@ fn avif(frame: &Frame, quality: u8, speed: u8) -> Result<Vec<u8>, String> {
         Layout::Rgb8 => {
             let pixels: Vec<ravif::RGB8> = frame
                 .pixels()
-                .chunks_exact(3)
+                .as_chunks::<3>()
+                .0
+                .iter()
                 .map(|p| ravif::RGB8::new(p[0], p[1], p[2]))
                 .collect();
             encoder.encode_rgb(ravif::Img::new(&pixels[..], w, h))
@@ -195,7 +197,9 @@ fn avif(frame: &Frame, quality: u8, speed: u8) -> Result<Vec<u8>, String> {
         Layout::Rgba8 => {
             let pixels: Vec<ravif::RGBA8> = frame
                 .pixels()
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .map(|p| ravif::RGBA8::new(p[0], p[1], p[2], p[3]))
                 .collect();
             encoder.encode_rgba(ravif::Img::new(&pixels[..], w, h))
@@ -246,7 +250,7 @@ fn jpeg(frame: &Frame, quality: u8) -> Result<Vec<u8>, String> {
 /// Straight-alpha RGBA composited over white, as RGB.
 fn over_white(rgba: &[u8]) -> Vec<u8> {
     let mut rgb = Vec::with_capacity(rgba.len() / 4 * 3);
-    for p in rgba.chunks_exact(4) {
+    for p in rgba.as_chunks::<4>().0 {
         let a = u32::from(p[3]);
         for &c in &p[..3] {
             // c * a + 255 * (255 - a), over 255, rounded.
@@ -565,7 +569,13 @@ mod tests {
         assert!(back.color().has_alpha());
         let back = back.to_rgba8();
         // Alpha is lossless.
-        let alpha = |p: &[u8]| p.chunks_exact(4).map(|p| p[3]).collect::<Vec<_>>();
+        let alpha = |p: &[u8]| {
+            p.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|p| p[3])
+                .collect::<Vec<_>>()
+        };
         assert_eq!(alpha(back.as_raw()), alpha(frame.pixels()));
     }
 
