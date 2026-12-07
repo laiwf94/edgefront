@@ -52,6 +52,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      # nasm assembles rav1e's x86 code for the AVIF encoder (#102).
+      - name: Install nasm
+        run: sudo apt-get update -q && sudo apt-get install -y -q nasm
       - uses: Swatinem/rust-cache@v2
       - name: Build edgefront and the harness
         run: cargo build --release --locked --bin edgefront --bin edgefront-bench
@@ -100,6 +103,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      # nasm assembles rav1e's x86 code for the AVIF encoder (#102).
+      - name: Install nasm
+        run: sudo apt-get update -q && sudo apt-get install -y -q nasm
       - uses: Swatinem/rust-cache@v2
       - name: Build edgefront and the harness
         run: cargo build --release --locked --bin edgefront --bin edgefront-bench
@@ -148,6 +154,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      # nasm assembles rav1e's x86 code for the AVIF encoder (#102).
+      - name: Install nasm
+        run: sudo apt-get update -q && sudo apt-get install -y -q nasm
       - uses: Swatinem/rust-cache@v2
       - name: Build edgefront and the harness
         run: cargo build --release --locked --bin edgefront --bin edgefront-bench
@@ -201,6 +210,9 @@ jobs:
           # The merge base with main, for a manual run on a branch.
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
+      # nasm assembles rav1e's x86 code for the AVIF encoder (#102).
+      - name: Install nasm
+        run: sudo apt-get update -q && sudo apt-get install -y -q nasm
       - uses: Swatinem/rust-cache@v2
       - name: Build edgefront and the harness
         run: cargo build --release --locked --bin edgefront --bin edgefront-bench
@@ -299,6 +311,9 @@ jobs:
         with:
           fetch-depth: 2
       - uses: dtolnay/rust-toolchain@stable
+      # nasm assembles rav1e's x86 code for the AVIF encoder (#102).
+      - name: Install nasm
+        run: sudo apt-get update -q && sudo apt-get install -y -q nasm
       - uses: Swatinem/rust-cache@v2
       - name: Build this commit
         run: cargo build --release --locked --bin edgefront --bin edgefront-bench

@@ -1,6 +1,9 @@
 # syntax=docker/dockerfile:1
 FROM rust:1.99-slim-trixie AS build
 WORKDIR /src
+# nasm assembles rav1e's x86 code for the AVIF encoder.
+RUN apt-get update -q && apt-get install -y -q --no-install-recommends nasm \
+    && rm -rf /var/lib/apt/lists/*
 # Dependencies first, against stub sources, so source edits reuse the layer.
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates

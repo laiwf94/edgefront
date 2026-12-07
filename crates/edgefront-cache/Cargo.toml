@@ -14,10 +14,10 @@ default = ["compression", "images"]
 # dictionary-compressed dcb and dcz. Without it every response is stored and
 # served as the origin sent it.
 compression = ["dep:brotli", "dep:flate2", "dep:zstd"]
-# The image pipeline: decoding, resizing and (later) encoding of cached
-# images. Without it image options are still parsed, but every image is
-# served as the origin sent it.
-images = ["dep:image", "dep:fast_image_resize"]
+# The image pipeline: decoding, resizing and encoding of cached images.
+# Without it image options are still parsed, but every image is served as
+# the origin sent it.
+images = ["dep:image", "dep:fast_image_resize", "dep:ravif", "dep:webp"]
 
 [dependencies]
 edgefront-core.workspace = true
@@ -27,6 +27,8 @@ flate2 = { workspace = true, optional = true }
 zstd = { workspace = true, optional = true }
 fast_image_resize = { workspace = true, optional = true }
 image = { workspace = true, optional = true }
+ravif = { workspace = true, optional = true }
+webp = { workspace = true, optional = true }
 
 bytes.workspace = true
 hmac.workspace = true

@@ -5,8 +5,12 @@
 //!
 //! [`options`] reads and validates what a request asks for, from its query
 //! parameters and client hint headers. [`pipeline`] decodes and resizes
-//! the source on a bounded worker pool, within a CPU and pixel budget.
+//! the source on a bounded worker pool, within a CPU and pixel budget, and
+//! [`encode`] writes the result as AVIF, WebP or JPEG, the one the client's
+//! `Accept` prefers unless the request names one.
 
+#[cfg(feature = "images")]
+pub mod encode;
 pub mod options;
 #[cfg(feature = "images")]
 pub mod pipeline;

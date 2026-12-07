@@ -14,9 +14,14 @@ libfuzzer-sys = "=0.4.13"
 serde_json = "=1.0.154"
 sha2 = "=0.11.0"
 
+# Without the image pipeline: no target reaches the decoders or encoders
+# (image_options parses options, which are built either way), and rav1e's
+# assembly would need nasm in every fuzz job.
 [dependencies.edgefront-cache]
 path = ".."
 version = "0.1.0"
+default-features = false
+features = ["compression"]
 
 # Keep the fuzz crate out of the main workspace: it needs nightly and
 # libFuzzer, and has its own Cargo.lock.

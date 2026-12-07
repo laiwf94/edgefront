@@ -71,6 +71,17 @@ hickory-resolver = "=0.26.3"
 # formats the pipeline does not read stay off.
 image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
 fast_image_resize = { version = "=6.2.0", default-features = false, features = ["std"] }
+# The image pipeline's encoders (W09): ravif writes AVIF with rav1e on the
+# calling thread (no rayon). rav1e's x86 assembly (`asm`, built with nasm)
+# makes it four times faster, which is the difference between an 800 pixel
+# AVIF fitting the 200 ms CPU budget (about 110 ms) and not (460 ms at the
+# same speed). webp writes lossy WebP through libwebp, the
+# reference encoder, built from source by libwebp-sys with the C compiler
+# zstd-sys already needs: image writes only lossless WebP, which is larger
+# than the JPEG it replaces, and no pure Rust lossy encoder yet matches
+# libwebp's size at equal quality.
+ravif = { version = "=0.13.0", default-features = false, features = ["asm"] }
+webp = { version = "=0.3.1", default-features = false }
 hyper = { version = "=1.12.0", features = ["http1", "http2", "server", "client"] }
 hyper-util = { version = "=0.1.21", features = ["client-legacy", "http1", "http2", "tokio"] }
 # TLS with ring as the one crypto provider: aws-lc-rs, rustls's default,
@@ -151,6 +162,17 @@ harness = false
 
 [lints]
 workspace = true
+
+# The image encoders are optimised in test builds too, as nothing in them is
+# debugged: unoptimised, rav1e takes seconds for an AVIF of a few hundred
+# pixels. ravif's generic code is still built at the caller's level, so
+# AVIF in a debug build stays about ten times slower than in release and
+# its tests keep their frames small.
+[profile.dev.package.rav1e]
+opt-level = 3
+
+[profile.dev.package.libwebp-sys]
+opt-level = 3
 
 [profile.release]
 codegen-units = 1

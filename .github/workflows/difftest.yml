@@ -35,6 +35,9 @@ jobs:
           # steer's go.mod at STEER_REV.
           go-version: "1.27.4"
       - uses: dtolnay/rust-toolchain@stable
+      # nasm assembles rav1e's x86 code for the AVIF encoder (#102).
+      - name: Install nasm
+        run: sudo apt-get update -q && sudo apt-get install -y -q nasm
       - uses: Swatinem/rust-cache@v2
       - name: Configs and routes - diff 10,000 configs and 100,000 requests against steer
         run: make difftest
@@ -53,6 +56,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      # nasm assembles rav1e's x86 code for the AVIF encoder (#102).
+      - name: Install nasm
+        run: sudo apt-get update -q && sudo apt-get install -y -q nasm
       - uses: Swatinem/rust-cache@v2
       - name: Algorithms, config reader and data path against libpacer's and pacerd's recorded answers
         run: make difftest-pacer

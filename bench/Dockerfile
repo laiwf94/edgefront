@@ -18,6 +18,9 @@
 # Both come from one build stage, so building the second reuses the first.
 FROM rust:1.99-slim-trixie AS build
 WORKDIR /src
+# nasm assembles rav1e's x86 code for the AVIF encoder.
+RUN apt-get update -q && apt-get install -y -q --no-install-recommends nasm \
+    && rm -rf /var/lib/apt/lists/*
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY src ./src

@@ -1,6 +1,6 @@
-//! The image pipeline's decode and resize stages on one core, through
-//! [`Pipeline::transform_blocking`]: the work a transform does before its
-//! encoder.
+//! The image pipeline on one core: its decode and resize stages through
+//! [`Pipeline::transform_blocking`], and whole transforms, encoder
+//! included, through [`Pipeline::render_blocking`].
 //!
 //! The source is a 1,920 x 1,080 (2.07 megapixel) photo-like JPEG at
 //! quality 85: smooth gradients under a fine deterministic texture, so the
@@ -11,13 +11,18 @@
 //!   size the week's p99 target is set at;
 //! - `cover_400`: decoded, cropped and resized to a 400 x 400 thumbnail;
 //! - `png_rgba_to_1024`: the same picture as an RGBA PNG with an alpha
-//!   gradient, decoded and resized with premultiplied alpha.
+//!   gradient, decoded and resized with premultiplied alpha;
+//! - `render/webp_1024`, `render/jpeg_1024`: the JPEG decoded, resized to
+//!   1,024 pixels wide and encoded at the format's default quality, the
+//!   whole transform the week's 40 ms p99 target is for (`webp_1024`);
+//! - `render/avif_800`: the same to 800 pixels wide as AVIF, the costliest
+//!   encoder, at its default speed.
 
 use std::hint::black_box;
 use std::io::Cursor;
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
-use edgefront_cache::media::image::options::{ImageOptions, Limits};
+use edgefront_cache::media::image::options::{Format, ImageOptions, Limits};
 use edgefront_cache::media::image::pipeline::{Budget, Pipeline, PoolConfig};
 use http::HeaderMap;
 use image::{DynamicImage, ImageEncoder, ImageFormat, Rgb, RgbImage};
@@ -93,6 +98,25 @@ fn bench(c: &mut Criterion) {
             b.iter(|| {
                 pipeline
                     .transform_blocking(black_box(source), &options)
+                    .unwrap()
+            })
+        });
+    }
+    group.finish();
+
+    let mut group = c.benchmark_group("image_pipeline/render");
+    group.throughput(Throughput::Elements(1));
+    group.sample_size(30);
+    for (name, query, format) in [
+        ("webp_1024", "width=1024", Format::Webp),
+        ("jpeg_1024", "width=1024", Format::Jpeg),
+        ("avif_800", "width=800", Format::Avif),
+    ] {
+        let options = options(query);
+        group.bench_function(name, |b| {
+            b.iter(|| {
+                pipeline
+                    .render_blocking(black_box(&jpeg), &options, format)
                     .unwrap()
             })
         });

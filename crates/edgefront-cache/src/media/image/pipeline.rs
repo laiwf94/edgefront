@@ -46,7 +46,11 @@
 //!    rotation moves the smaller image. The plan is made in the oriented
 //!    frame, so `width=800` is the width the client sees.
 //!
-//! Encoding to the output format comes after, on the same worker.
+//! 4. **Encode** to the output format ([`super::encode`]), on the same
+//!    worker and within the same budget: [`Pipeline::render`] runs all
+//!    four stages and checks the budget again at the end, as the encoder
+//!    is the costliest stage for AVIF. [`Pipeline::transform`] stops
+//!    before it, at the pixels.
 
 use std::fmt;
 use std::io::Cursor;
@@ -60,7 +64,8 @@ use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageError, ImageFormat, ImageReader};
 use tokio::sync::Semaphore;
 
-use super::options::{Fit, ImageOptions, Limits};
+use super::encode::{self, EncodeConfig, EncodeError, Encoded};
+use super::options::{Fit, Format, ImageOptions, Limits};
 
 /// What one transform may spend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -187,6 +192,21 @@ impl fmt::Debug for Frame {
 }
 
 impl Frame {
+    /// A frame of `width` by `height` pixels laid out as `layout`, or
+    /// `None` when a side is zero or `pixels` is not exactly
+    /// `width * height * bytes_per_pixel` bytes.
+    pub fn new(width: u32, height: u32, layout: Layout, pixels: Vec<u8>) -> Option<Frame> {
+        let want = (width as usize)
+            .checked_mul(height as usize)?
+            .checked_mul(layout.bytes_per_pixel())?;
+        (width > 0 && height > 0 && pixels.len() == want).then_some(Frame {
+            width,
+            height,
+            layout,
+            pixels,
+        })
+    }
+
     pub fn width(&self) -> u32 {
         self.width
     }
@@ -227,7 +247,7 @@ impl Frame {
         }
     }
 
-    fn from_image(image: DynamicImage) -> Frame {
+    pub(crate) fn from_image(image: DynamicImage) -> Frame {
         let (width, height) = (image.width(), image.height());
         if image.color().has_alpha() {
             Frame {
@@ -259,11 +279,24 @@ pub struct Transformed {
     pub cpu: Duration,
 }
 
+/// An encoded transform: the image to serve.
+#[derive(Debug)]
+pub struct Rendered {
+    pub image: Encoded,
+    pub source: SourceFormat,
+    /// The source's size as the client sees it, after its orientation.
+    pub source_width: u32,
+    pub source_height: u32,
+    /// The thread CPU time the transform used, encoding included.
+    pub cpu: Duration,
+}
+
 /// The stage a CPU budget ran out in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
     Decode,
     Resize,
+    Encode,
 }
 
 impl Stage {
@@ -271,6 +304,7 @@ impl Stage {
         match self {
             Stage::Decode => "decode",
             Stage::Resize => "resize",
+            Stage::Encode => "encode",
         }
     }
 }
@@ -296,6 +330,8 @@ pub enum Refusal {
         spent: Duration,
         budget: Duration,
     },
+    /// The encoder failed on the transformed pixels.
+    Encode(EncodeError),
     /// The worker did not finish: it panicked, or the runtime shut down.
     Failed,
 }
@@ -310,6 +346,7 @@ impl Refusal {
             Refusal::Memory => "memory",
             Refusal::Malformed(_) => "malformed",
             Refusal::CpuBudget { .. } => "cpu",
+            Refusal::Encode(_) => "encode",
             Refusal::Failed => "failed",
         }
     }
@@ -337,6 +374,7 @@ impl fmt::Display for Refusal {
                 stage.as_str(),
                 budget.as_micros()
             ),
+            Refusal::Encode(e) => e.fmt(f),
             Refusal::Failed => f.write_str("the image worker did not finish"),
         }
     }
@@ -430,6 +468,7 @@ struct Inner {
     capacity: usize,
     budget: Budget,
     limits: Limits,
+    encoder: EncodeConfig,
 }
 
 impl fmt::Debug for Pipeline {
@@ -439,6 +478,7 @@ impl fmt::Debug for Pipeline {
             .field("capacity", &self.inner.capacity)
             .field("budget", &self.inner.budget)
             .field("limits", &self.inner.limits)
+            .field("encoder", &self.inner.encoder)
             .finish()
     }
 }
@@ -453,7 +493,17 @@ impl Drop for Place {
 }
 
 impl Pipeline {
+    /// A pool with the default encoder settings.
     pub fn new(pool: PoolConfig, budget: Budget, limits: Limits) -> Pipeline {
+        Pipeline::with_encoder(pool, budget, limits, EncodeConfig::default())
+    }
+
+    pub fn with_encoder(
+        pool: PoolConfig,
+        budget: Budget,
+        limits: Limits,
+        encoder: EncodeConfig,
+    ) -> Pipeline {
         let workers = pool.workers.max(1);
         Pipeline {
             inner: Arc::new(Inner {
@@ -462,6 +512,7 @@ impl Pipeline {
                 capacity: workers.saturating_add(pool.queue),
                 budget,
                 limits,
+                encoder,
             }),
         }
     }
@@ -472,6 +523,10 @@ impl Pipeline {
 
     pub fn limits(&self) -> &Limits {
         &self.inner.limits
+    }
+
+    pub fn encoder(&self) -> &EncodeConfig {
+        &self.inner.encoder
     }
 
     /// Transforms running or waiting for a worker.
@@ -504,6 +559,30 @@ impl Pipeline {
         source: Bytes,
         options: ImageOptions,
     ) -> Result<Transformed, Refusal> {
+        self.on_worker(move |this| this.transform_blocking(&source, &options))
+            .await
+    }
+
+    /// Decodes `source`, resizes it as `options` ask, orients it and
+    /// encodes it as `format`, on a worker of the pool. The format is the
+    /// one [`encode::negotiate`] chose for the request; the quality is the
+    /// options' or the format's default.
+    pub async fn render(
+        &self,
+        source: Bytes,
+        options: ImageOptions,
+        format: Format,
+    ) -> Result<Rendered, Refusal> {
+        self.on_worker(move |this| this.render_blocking(&source, &options, format))
+            .await
+    }
+
+    /// Runs `work` on a worker of the pool, or refuses it at once when the
+    /// pool and its queue are full.
+    async fn on_worker<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&Pipeline) -> Result<T, Refusal> + Send + 'static,
+    ) -> Result<T, Refusal> {
         let place = self.admit().ok_or(Refusal::Busy)?;
         let worker = self
             .inner
@@ -515,7 +594,7 @@ impl Pipeline {
         let this = self.clone();
         tokio::task::spawn_blocking(move || {
             let _held = (place, worker);
-            this.transform_blocking(&source, &options)
+            work(&this)
         })
         .await
         .unwrap_or(Err(Refusal::Failed))
@@ -528,8 +607,44 @@ impl Pipeline {
         source: &[u8],
         options: &ImageOptions,
     ) -> Result<Transformed, Refusal> {
-        let budget = &self.inner.budget;
+        self.transform_on(&CpuClock::start(), source, options)
+    }
+
+    /// [`Pipeline::render`] on the calling thread and outside the pool's
+    /// bounds.
+    pub fn render_blocking(
+        &self,
+        source: &[u8],
+        options: &ImageOptions,
+        format: Format,
+    ) -> Result<Rendered, Refusal> {
         let clock = CpuClock::start();
+        let transformed = self.transform_on(&clock, source, options)?;
+        let image = encode::encode(
+            &transformed.frame,
+            format,
+            options.quality(),
+            &self.inner.encoder,
+        )
+        .map_err(Refusal::Encode)?;
+        drop(transformed.frame);
+        clock.check(Stage::Encode, self.inner.budget.cpu)?;
+        Ok(Rendered {
+            image,
+            source: transformed.source,
+            source_width: transformed.source_width,
+            source_height: transformed.source_height,
+            cpu: clock.spent(),
+        })
+    }
+
+    fn transform_on(
+        &self,
+        clock: &CpuClock,
+        source: &[u8],
+        options: &ImageOptions,
+    ) -> Result<Transformed, Refusal> {
+        let budget = &self.inner.budget;
 
         let mut reader = ImageReader::new(Cursor::new(source))
             .with_guessed_format()
@@ -1085,6 +1200,127 @@ mod tests {
     }
 
     #[test]
+    fn renders_each_format() {
+        let p = pipeline(roomy());
+        let source = jpeg(&bands(300, 200));
+        for (format, magic) in [
+            (Format::Jpeg, &b"\xff\xd8"[..]),
+            (Format::Webp, &b"RIFF"[..]),
+            (Format::Avif, &b"\0\0\0"[..]),
+        ] {
+            let r = p
+                .render_blocking(&source, &options("width=60"), format)
+                .unwrap();
+            assert_eq!(r.image.format, format);
+            assert_eq!((r.image.width, r.image.height), (60, 40));
+            assert_eq!(r.image.quality, p.encoder().qualities.of(format));
+            assert!(r.image.bytes.starts_with(magic), "{format:?}");
+            assert_eq!(r.source, SourceFormat::Jpeg);
+            assert_eq!((r.source_width, r.source_height), (300, 200));
+            // The clock moves at the scheduler's tick, so a render this
+            // small may read as no time at all; it never reads more than
+            // a generous bound.
+            assert!(r.cpu < Duration::from_secs(10));
+        }
+        // The request's quality wins over the default, and the bands
+        // survive the round trip.
+        let r = p
+            .render_blocking(&source, &options("width=60&quality=95"), Format::Webp)
+            .unwrap();
+        assert_eq!(r.image.quality, 95);
+        let back = image::load_from_memory(&r.image.bytes).unwrap().to_rgb8();
+        assert!(near(&back.get_pixel(5, 20).0, [255, 0, 0]));
+        assert!(near(&back.get_pixel(30, 20).0, [0, 255, 0]));
+        assert!(near(&back.get_pixel(55, 20).0, [0, 0, 255]));
+        // Refusals before the encoder are the transform's.
+        assert_eq!(
+            p.render_blocking(b"GIF89a", &options("width=60"), Format::Webp)
+                .unwrap_err(),
+            Refusal::Unsupported
+        );
+    }
+
+    #[test]
+    fn refuses_what_the_encoder_cannot_write() {
+        // WebP is at most 16,383 pixels a side.
+        let p = Pipeline::with_encoder(
+            PoolConfig::default(),
+            roomy(),
+            Limits {
+                max_dimension: 20_000,
+                max_output_pixels: 50_000_000,
+            },
+            EncodeConfig::default(),
+        );
+        let source = png(&DynamicImage::ImageRgb8(bands(17_000, 1)));
+        let r = p.render_blocking(&source, &options("format=webp"), Format::Webp);
+        let Err(Refusal::Encode(e)) = r else {
+            panic!("{r:?}");
+        };
+        assert_eq!(e.format, Format::Webp);
+        assert!(e.reason.contains("DIMENSION"), "{e}");
+    }
+
+    #[test]
+    fn the_encoder_counts_against_the_cpu_budget() {
+        // An AVIF at the slowest speed costs far more than decoding the
+        // small source it is made from. Measured first, then held to a
+        // budget halfway between the two.
+        let source = jpeg(&bands(96, 96));
+        let opts = options("format=avif");
+        let slow = EncodeConfig {
+            avif_speed: 1,
+            ..EncodeConfig::default()
+        };
+        let roomy_pipeline =
+            Pipeline::with_encoder(PoolConfig::default(), roomy(), Limits::default(), slow);
+        assert_eq!(roomy_pipeline.encoder().avif_speed, 1);
+        let decode = roomy_pipeline
+            .transform_blocking(&source, &opts)
+            .unwrap()
+            .cpu;
+        let whole = roomy_pipeline
+            .render_blocking(&source, &opts, Format::Avif)
+            .unwrap()
+            .cpu;
+        // Several scheduler ticks apart, or the clock cannot tell them.
+        assert!(
+            whole > decode + Duration::from_millis(20),
+            "{decode:?} {whole:?}"
+        );
+        let p = Pipeline::with_encoder(
+            PoolConfig::default(),
+            Budget {
+                cpu: decode + (whole - decode) / 2,
+                ..Budget::default()
+            },
+            Limits::default(),
+            slow,
+        );
+        let mut refused_at_encode = false;
+        for _ in 0..5 {
+            if let Err(Refusal::CpuBudget {
+                stage: Stage::Encode,
+                ..
+            }) = p.render_blocking(&source, &opts, Format::Avif)
+            {
+                refused_at_encode = true;
+                break;
+            }
+        }
+        assert!(refused_at_encode);
+    }
+
+    #[test]
+    fn builds_frames_only_of_whole_buffers() {
+        let f = Frame::new(2, 1, Layout::Rgb8, vec![1, 2, 3, 4, 5, 6]).unwrap();
+        assert_eq!(f.pixel(1, 0), &[4, 5, 6]);
+        assert_eq!(Frame::new(2, 1, Layout::Rgba8, vec![0; 6]), None);
+        assert_eq!(Frame::new(0, 1, Layout::Rgb8, vec![]), None);
+        assert_eq!(Frame::new(u32::MAX, u32::MAX, Layout::Rgba8, vec![]), None);
+    }
+
+    #[test]
     fn refuses_a_transform_over_its_cpu_budget() {
         let p = pipeline(Budget {
             cpu: Duration::from_nanos(1),
@@ -1170,6 +1406,10 @@ mod tests {
                 spent: Duration::from_millis(250),
                 budget: Duration::from_millis(200),
             },
+            Refusal::Encode(EncodeError {
+                format: Format::Webp,
+                reason: "bad dimension".into(),
+            }),
             Refusal::Failed,
         ];
         let reasons: Vec<_> = all.iter().map(Refusal::reason).collect();
@@ -1182,9 +1422,12 @@ mod tests {
                 "memory",
                 "malformed",
                 "cpu",
+                "encode",
                 "failed"
             ]
         );
+        assert_eq!(all[6].to_string(), "the webp encoder failed: bad dimension");
+        assert_eq!(Stage::Encode.as_str(), "encode");
         for r in &all {
             assert!(!r.to_string().is_empty());
         }
@@ -1226,6 +1469,11 @@ mod tests {
             let t = job.await.unwrap().unwrap();
             assert_eq!(t.frame.width(), 50 + i as u32);
         }
+        let r = p
+            .render(source, options("width=40"), Format::Webp)
+            .await
+            .unwrap();
+        assert_eq!((r.image.format, r.image.width), (Format::Webp, 40));
         assert_eq!(p.in_flight(), 0);
         assert_eq!(p.budget(), &roomy());
         assert_eq!(p.limits(), &Limits::default());

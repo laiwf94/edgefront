@@ -47,6 +47,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      # nasm assembles rav1e's x86 code for the AVIF encoder (#102).
+      - name: Install nasm
+        run: sudo apt-get update -q && sudo apt-get install -y -q nasm
       - uses: Swatinem/rust-cache@v2
       # Node 26: the suite's interim-response tests pass a dispatcher from
       # its pinned undici 8 to the built-in fetch. On Node 22 those requests
