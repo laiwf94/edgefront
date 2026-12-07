@@ -171,11 +171,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
       # nasm assembles rav1e's x86 code for the AVIF encoder (#102).
       - name: Install nasm
         run: sudo apt-get update -q && sudo apt-get install -y -q nasm
-        with:
-          components: rust-src
       - name: Unit and concurrency tests under ThreadSanitizer
         run: make tsan-${{ matrix.crate }} TSAN_CARGO=cargo
 
