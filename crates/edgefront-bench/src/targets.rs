@@ -40,7 +40,10 @@
 //! ([`crate::measure::CpuSet`]), and runs the load generator in a container
 //! of its own on the same network (`edgefront-bench load`, see
 //! [`load_and_measure`]), so the load never crosses the host's port
-//! forwarding. The load generator waits for the target, reads the
+//! forwarding. A scenario whose requests never reach the origin (calls to
+//! a decision service) gives the origin's CPUs to the load generator, and
+//! the origin, which then answers only the load generator's few requests
+//! for its counts, runs on those CPUs too ([`Runner::placement`]). The load generator waits for the target, reads the
 //! target's cgroups through `--cgroupns=host` while it loads, and prints
 //! what it saw as JSON; the runner adds the images' sizes and the machine,
 //! checks the result against its schema and writes it to
@@ -597,6 +600,24 @@ impl<R: Runtime> Runner<R> {
         &self.machine
     }
 
+    /// The CPU sets of a run of `scenario` (the target's, the origin's and
+    /// the load generator's) and the machine as its result records them.
+    /// When the scenario's requests never reach the origin, the load
+    /// generator also takes the origin's CPUs, which would otherwise sit
+    /// idle, and the origin shares them: it answers only the load
+    /// generator's few requests for its counts.
+    pub fn placement(&self, scenario: &Scenario) -> ((CpuSet, CpuSet, CpuSet), Machine) {
+        let (target, origin, load) = self.cpus.clone();
+        let mut machine = self.machine.clone();
+        if scenario.rls.is_none() {
+            return ((target, origin, load), machine);
+        }
+        let load = load.union(&origin);
+        machine.origin_cpus = load.to_string();
+        machine.loadgen_cpus = load.to_string();
+        ((target, load.clone(), load), machine)
+    }
+
     /// The image a container runs: its own reference, except that an image
     /// this repository builds, tagged `:local`, takes the runner's
     /// [`RunnerConfig::local_tag`] instead, so two checkouts sharing one
@@ -789,12 +810,14 @@ impl<R: Runtime> Runner<R> {
         let network = format!("{prefix}-net");
         self.runtime.exec(&args(&["network", "create", &network]))?;
         let started = SystemTime::now();
+        let (cpus, machine) = self.placement(scenario);
         let outcome = self.run_in(
             &prefix,
             &network,
             scenario,
             scenario_path,
             target,
+            cpus,
             &mut created,
         );
         // Logs first, while the target still exists, for the error.
@@ -841,16 +864,16 @@ impl<R: Runtime> Runner<R> {
                 images,
                 image_size_bytes,
             },
-            machine: self.machine.clone(),
+            machine,
             measured: outcome.measured,
             phases: outcome.phases,
             resources: outcome.resources,
             extra,
         };
-        if result.resources.cpuset != self.machine.target_cpus {
+        if result.resources.cpuset != result.machine.target_cpus {
             return Err(format!(
                 "{}: the target ran on CPUs {:?}, not the {} it was pinned to",
-                target.name, result.resources.cpuset, self.machine.target_cpus
+                target.name, result.resources.cpuset, result.machine.target_cpus
             ));
         }
         let json = result.to_json()?;
@@ -869,9 +892,9 @@ impl<R: Runtime> Runner<R> {
         scenario: &Scenario,
         scenario_path: &Path,
         target: &Target,
+        (target_cpus, origin_cpus, load_cpus): (CpuSet, CpuSet, CpuSet),
         created: &mut Vec<String>,
     ) -> Result<(LoadOutcome, Vec<Image>), String> {
-        let (target_cpus, origin_cpus, load_cpus) = self.cpus.clone();
         let vars = Vars::new(scenario, target.port, target_cpus.len());
         let harness = self.harness_image();
 
@@ -1496,6 +1519,75 @@ mod tests {
             l.starts_with("create --name edgefront-bench-lock --label edgefront-bench.owner=")
         }));
         assert_eq!(log.last().unwrap(), "rm --force edgefront-bench-lock");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_decision_service_run_gives_the_origins_cpus_to_the_load_generator() {
+        let root = scratch("rls-cpus");
+        let dir = write_target(
+            &root.join("targets"),
+            "service",
+            &format!(
+                "product = \"Service\"\nversion = \"1\"\nkind = \"service\"\nimage = \"service:1{DIGEST}\"\nport = 8081\n"
+            ),
+            &[],
+        );
+        let target = Target::load(&dir).unwrap();
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("scenarios/rls.toml");
+        let rls = Scenario::load(&path).unwrap();
+        let fake = Fake {
+            log: vec![],
+            answers: VecDeque::from([
+                ("info", Ok(INFO.into())),
+                ("create --name efb-", Ok("ignored".into())),
+                ("start --attach", Ok(format!("{}\n", outcome("0-3")))),
+                (
+                    "image inspect --format {{.Id}} {{.Size}} service",
+                    Ok("sha256:s 100\n".into()),
+                ),
+            ]),
+        };
+        let mut runner = Runner::new(fake, config(&root)).unwrap();
+        // 16 CPUs, 4 for the target: the origin's 6 and the load
+        // generator's 6 become the load generator's 12, shared with the
+        // idle origin.
+        let ((t, o, l), machine) = runner.placement(&rls);
+        assert_eq!(
+            (t.to_string(), o.to_string(), l.to_string()),
+            ("0-3".into(), "4-15".into(), "4-15".into())
+        );
+        assert_eq!(
+            (
+                machine.target_cpus.as_str(),
+                machine.origin_cpus.as_str(),
+                machine.loadgen_cpus.as_str()
+            ),
+            ("0-3", "4-15", "4-15")
+        );
+        // A scenario that reaches the origin keeps the split as it is.
+        let ((_, o, l), machine) = runner.placement(&scenario());
+        assert_eq!(
+            (o.to_string(), l.to_string()),
+            ("4-9".into(), "10-15".into())
+        );
+        assert_eq!(&machine, runner.machine());
+
+        let result = runner.run(&rls, &path, &target).unwrap();
+        assert_eq!(result.machine.loadgen_cpus, "4-15");
+        assert_eq!(result.machine.origin_cpus, "4-15");
+        assert_eq!(result.machine.target_cpus, "0-3");
+        // The runner's own machine is untouched for the next scenario.
+        assert_eq!(runner.machine().loadgen_cpus, "10-15");
+        let log: Vec<String> = runner.runtime.log.iter().map(|a| a.join(" ")).collect();
+        let find = |needle: &str| {
+            log.iter()
+                .find(|l| l.contains(needle))
+                .unwrap_or_else(|| panic!("{needle} in {log:#?}"))
+        };
+        assert!(find("origin --listen 0.0.0.0:9000").contains("--cpuset-cpus=4-15"));
+        assert!(find("--network-alias=target").contains("--cpuset-cpus=0-3"));
+        assert!(find(" load --scenario /scenario.toml --name rls").contains("--cpuset-cpus=4-15"));
         std::fs::remove_dir_all(&root).unwrap();
     }
 

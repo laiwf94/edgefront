@@ -139,7 +139,8 @@ jobs:
   # two CPUs, loaded straight with Envoy's ShouldRateLimit calls at 64
   # closed-loop streams for 30 seconds after 5 of warm-up. Every call is
   # decided OK, 64 are on the wire at once, and the decisions per second
-  # and latencies are printed and uploaded.
+  # and latencies are printed and uploaded. The calls never reach the
+  # origin, so the load generator also gets its CPU: two of the four.
   rls:
     if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main' && github.event_name == 'push'
     runs-on: ubuntu-latest

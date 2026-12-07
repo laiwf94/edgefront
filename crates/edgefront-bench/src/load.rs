@@ -41,7 +41,11 @@
 //! omission does not arise in the sense above: there is no schedule to
 //! fall behind, so a request's response time is from the moment its
 //! stream sent it, and [`PhaseReport::scheduled`] counts the requests
-//! each phase sent. A request belongs to the phase it was sent in.
+//! each phase sent. A request belongs to the phase it was sent in. The
+//! streams run on up to [`LoadConfig::threads`] threads (by default the
+//! CPUs the process may use), each a single-threaded runtime owning its
+//! share of the connections and their streams, so the load grows with
+//! the CPUs it is given.
 //!
 //! Each phase also reports the most requests that were on the wire at once
 //! while it ran ([`PhaseReport::peak_in_flight`]): over HTTP/2, the most
@@ -50,8 +54,8 @@
 use std::fmt;
 use std::future::Future;
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -236,6 +240,10 @@ pub struct LoadConfig {
     /// Keep this many requests on the wire in every phase instead of
     /// sending on the schedule (HTTP/2 only); see the module docs.
     pub streams: Option<usize>,
+    /// The most threads closed-loop streams run on, each with its own
+    /// connections and streams; [`LoadConfig::new`] takes the CPUs this
+    /// process may run on. The schedule ignores it.
+    pub threads: usize,
 }
 
 impl LoadConfig {
@@ -252,8 +260,15 @@ impl LoadConfig {
             tls: None,
             grpc: false,
             streams: None,
+            threads: available_cpus(),
         }
     }
+}
+
+/// The CPUs this process may run on: its affinity mask and its cgroup's
+/// CPU quota, so a container pinned to two CPUs gets two.
+pub fn available_cpus() -> usize {
+    std::thread::available_parallelism().map_or(1, std::num::NonZero::get)
 }
 
 /// Why a run could not start.
@@ -276,6 +291,10 @@ pub enum LoadError {
     NoStreams,
     /// Closed-loop streams over HTTP/1.1.
     StreamsNeedHttp2,
+    /// `threads` is zero.
+    NoThreads,
+    /// A thread for closed-loop streams, or its runtime, could not start.
+    Thread(String),
 }
 
 impl fmt::Display for LoadError {
@@ -294,6 +313,8 @@ impl fmt::Display for LoadError {
             LoadError::StreamsNeedHttp2 => {
                 write!(f, "closed-loop streams need HTTP/2")
             }
+            LoadError::NoThreads => write!(f, "a load needs at least one thread"),
+            LoadError::Thread(e) => write!(f, "cannot start a load thread: {e}"),
         }
     }
 }
@@ -409,8 +430,15 @@ impl PhaseReport {
         }
     }
 
+    /// Adds `other`, a later phase, to this one.
     fn absorb(&mut self, other: &PhaseReport) {
         self.duration += other.duration;
+        self.combine(other);
+    }
+
+    /// Adds what `other` saw over the same time: the same phase, from
+    /// another thread's streams.
+    fn combine(&mut self, other: &PhaseReport) {
         self.scheduled += other.scheduled;
         self.completed += other.completed;
         for (mine, theirs) in self.status_classes.iter_mut().zip(other.status_classes) {
@@ -462,7 +490,7 @@ pub async fn run(
 ) -> Result<RunReport, LoadError> {
     let target = Target::new(&config, source)?;
     if let Some(streams) = config.streams {
-        return Ok(closed(target, config, streams).await);
+        return closed(target, config, streams).await;
     }
     let in_flight = Arc::new(InFlight::new(config.schedule.phases.len()));
     let (job_tx, job_rx) = mpsc::unbounded_channel();
@@ -503,12 +531,24 @@ pub async fn run(
 
 /// Runs `config`'s phases with `streams` requests on the wire in each, over
 /// `config.connections` shared HTTP/2 connections.
-async fn closed(target: Arc<Target>, config: LoadConfig, streams: usize) -> RunReport {
+///
+/// The streams and connections are split between up to `config.threads`
+/// threads, each with a single-threaded runtime of its own: connection `c`
+/// belongs to thread `c % threads`, and stream `i`, on connection
+/// `i % connections`, runs on that connection's thread. A stream, its
+/// connection's task and the reports it writes then share one thread, so
+/// an answer wakes nothing on another CPU and no lock is contended: the
+/// load scales with the CPUs it is given, where tasks moved between the
+/// threads of one runtime made a second CPU slower than one. With one
+/// thread the streams run on the caller's runtime.
+async fn closed(
+    target: Arc<Target>,
+    config: LoadConfig,
+    streams: usize,
+) -> Result<RunReport, LoadError> {
     let phases = config.schedule.phases;
+    let threads = config.threads.min(config.connections).min(streams);
     let in_flight = Arc::new(InFlight::new(phases.len()));
-    let slots: Arc<Vec<Mutex<Option<Conn>>>> =
-        Arc::new((0..config.connections).map(|_| Mutex::new(None)).collect());
-    let seq = Arc::new(AtomicU64::new(0));
     let start = Instant::now();
     let mut ends = Vec::with_capacity(phases.len());
     let mut end = start;
@@ -517,36 +557,161 @@ async fn closed(target: Arc<Target>, config: LoadConfig, streams: usize) -> RunR
         ends.push(end);
     }
     let ends = Arc::new(ends);
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel();
-    for stream in 0..streams {
-        tokio::spawn(closed_stream(
-            Arc::clone(&target),
-            Arc::clone(&slots),
-            stream % config.connections,
-            Arc::clone(&seq),
-            Arc::clone(&ends),
-            out_tx.clone(),
-            Arc::clone(&in_flight),
-        ));
-    }
-    drop(out_tx);
-    let mut reports: Vec<PhaseReport> = phases.iter().map(PhaseReport::new).collect();
-    for report in &mut reports {
+    let mut empty: Vec<PhaseReport> = phases.iter().map(PhaseReport::new).collect();
+    for report in &mut empty {
         report.scheduled = 0;
     }
-    while let Some(outcome) = out_rx.recv().await {
-        let report = &mut reports[outcome.phase];
-        report.scheduled += 1;
-        report.record(outcome);
+    let shards = Shard::split(config.connections, streams, threads);
+    let mut reports = empty.clone();
+    if let [shard] = shards.as_slice() {
+        let shard = shard.clone();
+        let seen = shard
+            .run(target, Arc::clone(&ends), Arc::clone(&in_flight), empty)
+            .await;
+        for (report, seen) in reports.iter_mut().zip(&seen) {
+            report.combine(seen);
+        }
+    } else {
+        let mut results = Vec::with_capacity(shards.len());
+        for (index, shard) in shards.into_iter().enumerate() {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| LoadError::Thread(e.to_string()))?;
+            let (target, ends, in_flight, empty) = (
+                Arc::clone(&target),
+                Arc::clone(&ends),
+                Arc::clone(&in_flight),
+                empty.clone(),
+            );
+            std::thread::Builder::new()
+                .name(format!("load-{index}"))
+                .spawn(move || {
+                    let seen = runtime.block_on(shard.run(target, ends, in_flight, empty));
+                    let _ = tx.send(seen);
+                })
+                .map_err(|e| LoadError::Thread(e.to_string()))?;
+            results.push(rx);
+        }
+        for rx in results {
+            let seen = rx
+                .await
+                .map_err(|_| LoadError::Thread("a load thread stopped early".into()))?;
+            for (report, seen) in reports.iter_mut().zip(&seen) {
+                report.combine(seen);
+            }
+        }
     }
     for (report, peak) in reports.iter_mut().zip(&in_flight.peaks) {
         report.peak_in_flight = peak.load(Ordering::Relaxed);
     }
-    RunReport {
+    Ok(RunReport {
         protocol: config.protocol,
         connections: config.connections,
         phases: reports,
         elapsed: start.elapsed(),
+    })
+}
+
+/// One thread's share of a closed-loop load.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Shard {
+    /// Its connections.
+    connections: usize,
+    /// Each of its streams' connection, an index into its own.
+    streams: Vec<usize>,
+    /// Its first request's sequence number.
+    first_seq: u64,
+    /// The step between its sequence numbers: the number of shards, so
+    /// that together they number the requests 0, 1, 2 and on.
+    stride: u64,
+}
+
+impl Shard {
+    /// Splits `connections` and `streams` between `threads` shards, stream
+    /// `i` on connection `i % connections` and connection `c` in shard
+    /// `c % threads`.
+    fn split(connections: usize, streams: usize, threads: usize) -> Vec<Shard> {
+        let threads = threads.clamp(1, connections.max(1));
+        let mut shards: Vec<Shard> = (0..threads)
+            .map(|t| Shard {
+                connections: (connections - t).div_ceil(threads),
+                streams: Vec::new(),
+                first_seq: t as u64,
+                stride: threads as u64,
+            })
+            .collect();
+        for stream in 0..streams {
+            let conn = stream % connections;
+            shards[conn % threads].streams.push(conn / threads);
+        }
+        shards.retain(|s| !s.streams.is_empty());
+        let stride = shards.len() as u64;
+        for (index, shard) in shards.iter_mut().enumerate() {
+            shard.first_seq = index as u64;
+            shard.stride = stride;
+        }
+        shards
+    }
+
+    /// Runs the shard's streams on the current runtime until the last
+    /// phase ends, and returns what they saw, phase by phase, written
+    /// into `reports`.
+    async fn run(
+        self,
+        target: Arc<Target>,
+        ends: Arc<Vec<Instant>>,
+        in_flight: Arc<InFlight>,
+        reports: Vec<PhaseReport>,
+    ) -> Vec<PhaseReport> {
+        let slots: Arc<Vec<Mutex<Option<Conn>>>> =
+            Arc::new((0..self.connections).map(|_| Mutex::new(None)).collect());
+        let shared = Arc::new(ShardState {
+            seq: AtomicU64::new(0),
+            first_seq: self.first_seq,
+            stride: self.stride,
+            reports: StdMutex::new(reports),
+        });
+        let mut tasks = tokio::task::JoinSet::new();
+        for slot in self.streams {
+            tasks.spawn(closed_stream(
+                Arc::clone(&target),
+                Arc::clone(&slots),
+                slot,
+                Arc::clone(&shared),
+                Arc::clone(&ends),
+                Arc::clone(&in_flight),
+            ));
+        }
+        while tasks.join_next().await.is_some() {}
+        // The streams have ended; their connections' tasks end with the
+        // senders dropped here.
+        drop(slots);
+        let reports = &shared.reports;
+        std::mem::take(&mut *reports.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+/// What a shard's streams share: their sequence numbers and reports.
+struct ShardState {
+    seq: AtomicU64,
+    first_seq: u64,
+    stride: u64,
+    reports: StdMutex<Vec<PhaseReport>>,
+}
+
+impl ShardState {
+    /// The next request's sequence number.
+    fn next_seq(&self) -> u64 {
+        self.first_seq + self.seq.fetch_add(1, Ordering::Relaxed) * self.stride
+    }
+
+    fn record(&self, outcome: Outcome) {
+        let mut reports = self.reports.lock().unwrap_or_else(|e| e.into_inner());
+        let report = &mut reports[outcome.phase];
+        report.scheduled += 1;
+        report.record(outcome);
     }
 }
 
@@ -560,9 +725,8 @@ async fn closed_stream(
     target: Arc<Target>,
     slots: Arc<Vec<Mutex<Option<Conn>>>>,
     slot: usize,
-    seq: Arc<AtomicU64>,
+    shard: Arc<ShardState>,
     ends: Arc<Vec<Instant>>,
-    out: mpsc::UnboundedSender<Outcome>,
     in_flight: Arc<InFlight>,
 ) {
     loop {
@@ -570,7 +734,7 @@ async fn closed_stream(
         let Some(phase) = ends.iter().position(|&end| due < end) else {
             return;
         };
-        let request = target.request(seq.fetch_add(1, Ordering::Relaxed));
+        let request = target.request(shard.next_seq());
         let deadline = due + target.timeout;
         let sender = {
             let mut conn = slots[slot].lock().await;
@@ -601,17 +765,12 @@ async fn closed_stream(
             },
         };
         let failed_connect = matches!(result, Err(Failure::Connect));
-        if out
-            .send(Outcome {
-                phase,
-                due,
-                done: Instant::now(),
-                result,
-            })
-            .is_err()
-        {
-            return;
-        }
+        shard.record(Outcome {
+            phase,
+            due,
+            done: Instant::now(),
+            result,
+        });
         if failed_connect {
             tokio::time::sleep(RECONNECT_PAUSE).await;
         }
@@ -681,6 +840,9 @@ impl Target {
         }
         if config.timeout.is_zero() {
             return Err(LoadError::ZeroTimeout);
+        }
+        if config.threads == 0 {
+            return Err(LoadError::NoThreads);
         }
         match config.streams {
             Some(0) => return Err(LoadError::NoStreams),
@@ -1030,7 +1192,6 @@ where
 mod tests {
     use super::*;
     use std::convert::Infallible;
-    use std::sync::Mutex as StdMutex;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use hyper::service::service_fn;
@@ -1279,6 +1440,138 @@ mod tests {
         assert_eq!(state.requests.load(Ordering::Relaxed), sent);
         // Within the histogram's three significant digits of 20 ms.
         assert!(measured.service_time.min() >= 19_900_000);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn closed_loop_streams_run_on_a_thread_per_shard() {
+        // 8 streams over 4 connections on 2 threads, each answer held
+        // 20 ms. Every request is numbered once, and each was made on the
+        // thread that owns its connection.
+        let (addr, state) = server(Protocol::Http2, true).await;
+        let seen: Arc<StdMutex<Vec<(u64, String)>>> = Arc::default();
+        let log = Arc::clone(&seen);
+        let source: Arc<dyn RequestSource> = Arc::new(move |seq: u64| {
+            let thread = std::thread::current().name().unwrap_or("").to_owned();
+            log.lock().unwrap().push((seq, thread));
+            let mut request = Request::new(Full::new(Bytes::new()));
+            *request.uri_mut() = "/sleep/20".parse().unwrap();
+            request
+        });
+        let schedule = Schedule::constant(1.0, Duration::from_millis(600))
+            .with_warmup(1.0, Duration::from_millis(100));
+        let mut config = LoadConfig::new(addr, Protocol::Http2, schedule);
+        config.connections = 4;
+        config.streams = Some(8);
+        config.threads = 2;
+        let report = run(config, source).await.unwrap();
+        assert_eq!(state.connections.load(Ordering::Relaxed), 4);
+        let sent: u64 = report.phases.iter().map(|p| p.scheduled).sum();
+        let measured = report.measured();
+        assert_eq!(measured.errors.total(), 0, "{:?}", measured.errors);
+        assert_eq!(measured.scheduled, measured.completed);
+        assert!(measured.completed >= 40, "{}", measured.completed);
+        // Both threads' streams were on the wire at once.
+        assert!(
+            (5..=8).contains(&measured.peak_in_flight),
+            "{}",
+            measured.peak_in_flight
+        );
+        assert_eq!(measured.service_time.len(), measured.completed);
+        assert_eq!(state.requests.load(Ordering::Relaxed), sent);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len() as u64, sent);
+        let mut seqs: Vec<u64> = seen.iter().map(|(seq, _)| *seq).collect();
+        seqs.sort_unstable();
+        seqs.dedup();
+        assert_eq!(seqs.len(), seen.len(), "a sequence number was used twice");
+        for (seq, thread) in seen.iter() {
+            assert_eq!(thread, &format!("load-{}", seq % 2), "request {seq}");
+        }
+    }
+
+    #[tokio::test]
+    async fn one_thread_runs_the_streams_on_the_callers_runtime() {
+        let (addr, _state) = server(Protocol::Http2, true).await;
+        let threads: Arc<StdMutex<Vec<String>>> = Arc::default();
+        let log = Arc::clone(&threads);
+        let source: Arc<dyn RequestSource> = Arc::new(move |seq: u64| {
+            let name = std::thread::current().name().unwrap_or("").to_owned();
+            log.lock().unwrap().push(name);
+            get("/").request(seq)
+        });
+        let mut config = LoadConfig::new(
+            addr,
+            Protocol::Http2,
+            Schedule::constant(1.0, Duration::from_millis(100)),
+        );
+        config.connections = 4;
+        config.streams = Some(4);
+        config.threads = 1;
+        let report = run(config, source).await.unwrap();
+        assert!(report.measured().completed > 0);
+        let here = std::thread::current().name().unwrap_or("").to_owned();
+        assert!(threads.lock().unwrap().iter().all(|t| *t == here));
+    }
+
+    #[test]
+    fn shards_own_their_connections_and_streams() {
+        // The benchmark's shape: 64 streams over 4 connections on 2 CPUs.
+        let shards = Shard::split(4, 64, 2);
+        assert_eq!(shards.len(), 2);
+        for (index, shard) in shards.iter().enumerate() {
+            assert_eq!(shard.connections, 2);
+            assert_eq!(shard.streams.len(), 32);
+            // Streams 0, 2, 4.. (connections 0 and 2) on the first.
+            assert_eq!(&shard.streams[..4], &[0, 1, 0, 1]);
+            assert_eq!((shard.first_seq, shard.stride), (index as u64, 2));
+        }
+        // Uneven: 3 connections on 2 threads, 7 streams.
+        let shards = Shard::split(3, 7, 2);
+        assert_eq!(
+            shards,
+            vec![
+                Shard {
+                    connections: 2,
+                    streams: vec![0, 1, 0, 1, 0],
+                    first_seq: 0,
+                    stride: 2,
+                },
+                Shard {
+                    connections: 1,
+                    streams: vec![0, 0],
+                    first_seq: 1,
+                    stride: 2,
+                },
+            ]
+        );
+        // More threads than connections: one per connection.
+        assert_eq!(Shard::split(2, 8, 16).len(), 2);
+        // Fewer streams than threads: shards without a stream are dropped
+        // and the rest renumbered.
+        let shards = Shard::split(4, 1, 4);
+        assert_eq!(shards.len(), 1);
+        assert_eq!(shards[0].streams, vec![0]);
+        assert_eq!((shards[0].first_seq, shards[0].stride), (0, 1));
+        assert_eq!(Shard::split(1, 3, 1)[0].streams, vec![0, 0, 0]);
+    }
+
+    #[test]
+    fn load_threads_default_to_the_cpus_available() {
+        let config = LoadConfig::new(
+            "127.0.0.1:9".parse().unwrap(),
+            Protocol::Http2,
+            Schedule::constant(1.0, Duration::from_secs(1)),
+        );
+        assert_eq!(config.threads, available_cpus());
+        assert!(config.threads >= 1);
+        assert_eq!(
+            LoadError::NoThreads.to_string(),
+            "a load needs at least one thread"
+        );
+        assert_eq!(
+            LoadError::Thread("no memory".into()).to_string(),
+            "cannot start a load thread: no memory"
+        );
     }
 
     #[tokio::test]
@@ -1620,6 +1913,13 @@ mod tests {
                     ..good()
                 },
                 LoadError::InvalidAuthority("bad host".into()),
+            ),
+            (
+                LoadConfig {
+                    threads: 0,
+                    ..good()
+                },
+                LoadError::NoThreads,
             ),
         ];
         for (config, expected) in cases {

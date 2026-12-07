@@ -107,6 +107,14 @@ impl CpuSet {
         command
     }
 
+    /// The CPUs in either set, sorted and without repeats.
+    pub fn union(&self, other: &CpuSet) -> CpuSet {
+        let mut cpus: Vec<usize> = self.0.iter().chain(&other.0).copied().collect();
+        cpus.sort_unstable();
+        cpus.dedup();
+        CpuSet(cpus)
+    }
+
     /// Splits `available` CPUs between the target, the origin and the load
     /// generator: the target takes `target` of them (at most half), and
     /// the rest are halved between the other two, the load generator
@@ -373,6 +381,18 @@ mod tests {
         assert_eq!(set.to_string(), "0-3,8,10-11");
         assert_eq!(set.len(), 7);
         assert_eq!(set.docker_arg(), "--cpuset-cpus=0-3,8,10-11");
+        assert_eq!(
+            CpuSet::range(4, 6).union(&CpuSet::range(10, 6)).to_string(),
+            "4-15"
+        );
+        assert_eq!(
+            set.union(&CpuSet::parse("2-5,9").unwrap()).to_string(),
+            "0-5,8-11"
+        );
+        assert_eq!(
+            CpuSet::default().union(&CpuSet::default()),
+            CpuSet::default()
+        );
         assert_eq!(CpuSet::parse("5").unwrap().to_string(), "5");
         assert!(CpuSet::parse("").unwrap().is_empty());
         assert_eq!(CpuSet::parse("\n").unwrap().to_string(), "");
