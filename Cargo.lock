@@ -453,6 +453,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "cachet",
+ "edgefront-bench",
  "edgefront-core",
  "edgefront-difftest",
  "edgefront-limiter",

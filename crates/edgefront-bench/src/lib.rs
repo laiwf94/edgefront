@@ -50,6 +50,7 @@ pub mod limiter;
 pub mod load;
 pub mod measure;
 pub mod memory;
+pub mod mirroring;
 pub mod origin;
 pub mod overload;
 pub mod report;

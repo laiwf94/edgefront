@@ -47,6 +47,11 @@
 //!     Replays a scenario's requests at their due times through the HTTP
 //!     limits in FILE and prints how many it should admit and refuse,
 //!     beside each run result's 2xx and 4xx counts.
+//! edgefront-bench mirroring --scenario FILE --edgefront BIN [--proxy-cpus LIST] [--json FILE]
+//!     The primary's latency through `edgefront proxy` with and without
+//!     mirroring to a slow shadow, the modes taking turns; prints Markdown
+//!     tables of every run and the summary. --proxy-cpus runs the proxy
+//!     under `taskset -c LIST`. See [`crate::mirroring`].
 //! edgefront-bench overload --scenario FILE [--json FILE]
 //!     Overload mode under synthetic CPU saturation, in process: the good
 //!     clients' p50 and p99 and both kinds' goodput, with it off and on.
@@ -79,6 +84,7 @@ pub const USAGE: &str = "usage: edgefront-bench run --scenario FILE... --targets
        edgefront-bench limiter --scenario FILE [--c-bench BIN] [--json FILE]
        edgefront-bench l4 --scenario FILE [--pacerd BIN] [--edgefront BIN] [--json FILE]
        edgefront-bench memory --keys N [--diffdrive BIN] [--difftest BIN] [--json FILE]
+       edgefront-bench mirroring --scenario FILE --edgefront BIN [--proxy-cpus LIST] [--json FILE]
        edgefront-bench overload --scenario FILE [--json FILE]
        edgefront-bench http-limits --scenario FILE --limits FILE [--host HOST] [--result FILE]... [--json FILE]
 ";
@@ -193,6 +199,7 @@ pub fn run(args: &[String]) -> Result<(), Failure> {
         "l4" => l4(rest),
         "http-limits" => http_limits(rest),
         "overload" => overload(rest),
+        "mirroring" => mirroring(rest),
         "memory" => memory(rest),
         "--help" | "help" => {
             print!("{USAGE}");
@@ -722,6 +729,35 @@ fn l4(args: &[String]) -> Result<(), Failure> {
     let points = points?;
     print!("{}", crate::l4proxy::markdown(&points));
     write_json(flags.one("json")?, &points)
+}
+
+fn mirroring(args: &[String]) -> Result<(), Failure> {
+    let flags = Flags::parse(args, &["scenario", "edgefront", "proxy-cpus", "json"], &[])?;
+    flags.no_positional()?;
+    let path = flags.required("scenario")?;
+    let bin = PathBuf::from(flags.required("edgefront")?);
+    let mut s = crate::mirroring::Scenario::parse(&read_text(path)?)
+        .map_err(|e| failed(format!("{path}: {e}")))?;
+    if let Some(cpus) = flags.one("proxy-cpus")? {
+        s.proxy_cpus = Some(cpus.to_owned());
+    }
+    let work = crate::mirroring::work_dir();
+    let report = crate::mirroring::run(&s, &bin, &work, |p| {
+        eprintln!(
+            "round {} {}: p50 {:.0} us, p99 {:.0} us, p99.9 {:.0} us, {} failed, {:.3} copies per request",
+            p.round + 1,
+            p.mode,
+            p.p50_us,
+            p.p99_us,
+            p.p999_us,
+            p.failed,
+            p.copies_per_request
+        )
+    });
+    let _ = std::fs::remove_dir_all(&work);
+    let report = report.map_err(failed)?;
+    print!("{}", report.markdown());
+    write_json(flags.one("json")?, &report)
 }
 
 fn memory(args: &[String]) -> Result<(), Failure> {

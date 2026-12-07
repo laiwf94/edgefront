@@ -1,0 +1,31 @@
+# Week 8 of the proxy track: what mirroring to a slow shadow costs the
+# primary. `edgefront-bench mirroring --scenario THIS --edgefront BIN`
+# (scripts/bench-mirroring.sh) runs edgefront proxy in front of a primary
+# origin that answers a 1 KiB object at once and a shadow that answers 500
+# after a second, four times the mirror's 250 ms timeout, so every copy
+# times out. 5,000 requests a second on a fixed schedule over 64
+# connections, 30 s measured after 5 s of warm-up, on a fresh proxy each
+# run. Three modes take turns, eight runs each: no mirror (the baseline),
+# 10% of requests mirrored, and every request mirrored. At 100% about
+# 1,250 copies wait on the shadow at once, under max_in_flight.
+name = "mirroring"
+rate = 5000.0
+connections = 64
+warmup_s = 5.0
+duration_s = 30.0
+runs = 8
+object_bytes = 1024
+shadow_delay_ms = 1000
+mirror_timeout_ms = 250
+max_in_flight = 4096
+
+[[modes]]
+name = "no mirror"
+
+[[modes]]
+name = "slow shadow, 10%"
+sample_per_million = 100000
+
+[[modes]]
+name = "slow shadow, 100%"
+sample_per_million = 1000000
