@@ -7,10 +7,13 @@
 //! parameters and client hint headers. [`pipeline`] decodes and resizes
 //! the source on a bounded worker pool, within a CPU and pixel budget, and
 //! [`encode`] writes the result as AVIF, WebP or JPEG, the one the client's
-//! `Accept` prefers unless the request names one.
+//! `Accept` prefers unless the request names one. [`key`] names the key each
+//! output is cached under, once per distinct output, and the tag that lets a
+//! purge of the source remove every output made from it.
 
 #[cfg(feature = "images")]
 pub mod encode;
+pub mod key;
 pub mod options;
 #[cfg(feature = "images")]
 pub mod pipeline;

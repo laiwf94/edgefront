@@ -372,18 +372,22 @@ impl Cache {
 
     /// Removes everything the targets name from both tiers and returns how
     /// many URLs went. Purging a URL also purges the slices of a large
-    /// object stored under it ([`crate::slice`]).
+    /// object stored under it ([`crate::slice`]) and every image variant
+    /// made from it ([`crate::media::image::key`]); those are not counted.
     pub async fn purge(&self, targets: &[PurgeTarget]) -> usize {
         let mut expanded = targets.to_vec();
         for target in targets {
             if let PurgeTarget::Key(key) = target {
                 expanded.push(PurgeTarget::Tag(crate::slice::slice_tag(key).into()));
+                expanded.push(PurgeTarget::Tag(
+                    crate::media::image::key::variant_tag(key).into(),
+                ));
             }
         }
-        let slices = expanded.split_off(targets.len());
+        let derived = expanded.split_off(targets.len());
         let removed = self.purge_targets(targets).await;
-        if !slices.is_empty() {
-            self.purge_targets(&slices).await;
+        if !derived.is_empty() {
+            self.purge_targets(&derived).await;
         }
         removed
     }
@@ -605,6 +609,68 @@ mod tests {
         assert_eq!(c.memory().tag_count(), 0);
         let none = [PurgeTarget::Key(k("h/c")), PurgeTarget::Tag("none".into())];
         assert_eq!(c.purge(&none).await, 0);
+    }
+
+    /// A variant of `source` stored the way the image pipeline stores one.
+    fn image_variant(source: &str, query: &str) -> (Key, Arc<CachedObject>) {
+        use crate::media::image::key::VariantKey;
+        use crate::media::image::options::{Format, ImageOptions, Limits};
+        let opts = ImageOptions::parse(query, &HeaderMap::new(), &Limits::default())
+            .unwrap()
+            .unwrap();
+        let v = VariantKey::new(source, &opts, Format::Webp, 80);
+        let headers = v.headers(&map(&[("surrogate-key", "product")]), 1);
+        let o = CachedObject::new(
+            StatusCode::OK,
+            headers,
+            Bytes::from_static(b"v"),
+            obj("", "").freshness,
+            &HeaderMap::new(),
+        );
+        (v.key().clone(), Arc::new(o))
+    }
+
+    #[tokio::test]
+    async fn purging_a_source_purges_its_image_variants_in_both_tiers() {
+        let dir = TempDir::new("tier-images");
+        let c = with_disk(&dir, 1 << 20);
+        let req = HeaderMap::new();
+        c.store(k("h/a.jpg"), obj("product", "a"), &req, c.epoch());
+        c.store(k("h/b.jpg"), obj("", "b"), &req, c.epoch());
+        let variants: Vec<_> = ["width=100", "width=200", "width=200&height=50"]
+            .iter()
+            .map(|q| image_variant("h/a.jpg", q))
+            .collect();
+        for (key, o) in &variants {
+            assert!(c.store(key.clone(), o.clone(), &req, c.epoch()));
+        }
+        let (other, o) = image_variant("h/b.jpg", "width=100");
+        c.store(other.clone(), o, &req, c.epoch());
+        c.flush().await;
+        assert_eq!(c.disk().unwrap().len(), 6);
+
+        // A transform of h/a.jpg that started before the purge.
+        let started = c.epoch();
+        let (late, late_obj) = image_variant("h/a.jpg", "width=300");
+
+        // The source counts; its variants go with it and are not counted.
+        assert_eq!(c.purge(&[PurgeTarget::Key(k("h/a.jpg"))]).await, 1);
+        for (key, _) in &variants {
+            assert!(!c.contains(key), "{key:?}");
+        }
+        assert!(!c.contains("h/a.jpg"));
+        assert!(c.contains("h/b.jpg") && c.contains(&other));
+        assert!(!c.store(late.clone(), late_obj.clone(), &req, started));
+        assert!(!c.contains(&late));
+        // Started after the purge, it is kept.
+        assert!(c.store(late.clone(), late_obj, &req, c.epoch()));
+        c.flush().await;
+        assert_eq!(c.disk().unwrap().len(), 3);
+
+        // Variants carry the source's surrogate keys too.
+        c.purge(&[PurgeTarget::Tag("product".into())]).await;
+        assert!(!c.contains(&late) && !c.contains(&other));
+        assert!(c.contains("h/b.jpg"));
     }
 
     #[tokio::test]
