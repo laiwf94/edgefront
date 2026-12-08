@@ -641,12 +641,20 @@ impl Validator {
             1,
             limits::MAX_MIRROR_IN_FLIGHT.into(),
         );
+        let connections = self.int_in(
+            &format!("{path}.max_connections"),
+            rm.max_connections,
+            defaults::MIRROR_MAX_CONNECTIONS.into(),
+            1,
+            limits::MAX_MIRROR_CONNECTIONS.into(),
+        );
         Mirror {
             cluster: rm.cluster.clone(),
             sample_per_million: narrow(sample),
             max_body_bytes: narrow(body),
             timeout: to_std(timeout),
             max_in_flight: narrow(in_flight),
+            max_connections: narrow(connections),
             shadow_host_suffix: rm.shadow_host_suffix.unwrap_or(true),
         }
     }

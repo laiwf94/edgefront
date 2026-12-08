@@ -494,7 +494,8 @@ fn parses_route_mirror() {
         {"path_prefix":"/a","cluster":"live","mirror":{"cluster":"shadow"}},
         {"path_prefix":"/b","cluster":"live",
          "mirror":{"cluster":"shadow","sample_per_million":2500,"max_body_bytes":0,
-                   "timeout":"250ms","max_in_flight":8,"shadow_host_suffix":false}},
+                   "timeout":"250ms","max_in_flight":8,"max_connections":2,
+                   "shadow_host_suffix":false}},
         {"path_prefix":"/c","cluster":"live","mirror":{"cluster":"live","sample_per_million":0}},
         {"cluster":"live"}]}"#;
     let c = parse(doc).unwrap();
@@ -506,6 +507,7 @@ fn parses_route_mirror() {
             max_body_bytes: defaults::MIRROR_BODY_BYTES,
             timeout: defaults::MIRROR_TIMEOUT,
             max_in_flight: defaults::MIRROR_MAX_IN_FLIGHT,
+            max_connections: defaults::MIRROR_MAX_CONNECTIONS,
             shadow_host_suffix: true,
         })
     );
@@ -517,6 +519,7 @@ fn parses_route_mirror() {
             max_body_bytes: 0,
             timeout: ms(250),
             max_in_flight: 8,
+            max_connections: 2,
             shadow_host_suffix: false,
         })
     );
@@ -533,7 +536,8 @@ fn parses_route_mirror() {
     assert_eq!(
         json["routes"][1]["mirror"],
         serde_json::json!({"cluster":"shadow","sample_per_million":2500,"max_body_bytes":0,
-                           "timeout":"250ms","max_in_flight":8,"shadow_host_suffix":false})
+                           "timeout":"250ms","max_in_flight":8,"max_connections":2,
+                           "shadow_host_suffix":false})
     );
     assert!(json["routes"][3].get("mirror").is_none());
     assert_eq!(parse(&json.to_string()).unwrap(), c);
@@ -1137,6 +1141,14 @@ fn rejects_bad_route_conditions() {
         (
             route(r#"{"cluster":"a","mirror":{"cluster":"b","max_in_flight":0}}"#),
             "routes[0].mirror.max_in_flight: must be between 1 and 65536",
+        ),
+        (
+            route(r#"{"cluster":"a","mirror":{"cluster":"b","max_connections":0}}"#),
+            "routes[0].mirror.max_connections: must be between 1 and 4096",
+        ),
+        (
+            route(r#"{"cluster":"a","mirror":{"cluster":"b","max_connections":4097}}"#),
+            "routes[0].mirror.max_connections: must be between 1 and 4096",
         ),
         (
             route(r#"{"cluster":"a","mirror":{"cluster":"b","shadow_host_suffix":"yes"}}"#),
@@ -1888,7 +1900,7 @@ fn route(i: usize) -> BoxedStrategy<String> {
         opt(prop_oneof![
             mostly(Just(r#""mirror":{"cluster":"a"}"#.to_owned()), Just(r#""mirror":{"cluster":"missing"}"#.to_owned())),
             (0u32..=1_000_001, 0u64..=70_000, 0u32..3).prop_map(|(sample, body, flight)| {
-                format!(r#""mirror":{{"cluster":"a","sample_per_million":{sample},"max_body_bytes":{body},"timeout":"{}ms","max_in_flight":{flight},"shadow_host_suffix":{}}}"#, 1 + body % 2000, body % 2 == 0)
+                format!(r#""mirror":{{"cluster":"a","sample_per_million":{sample},"max_body_bytes":{body},"timeout":"{}ms","max_in_flight":{flight},"max_connections":{},"shadow_host_suffix":{}}}"#, 1 + body % 2000, flight * 2, body % 2 == 0)
             }),
         ]),
     )

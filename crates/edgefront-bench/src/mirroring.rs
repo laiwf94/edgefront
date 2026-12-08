@@ -209,6 +209,16 @@ pub struct Summary {
     pub p99_change_pct_max: f64,
     /// The median p99 against the baseline's median p99, in percent.
     pub median_p99_change_pct: f64,
+    /// A distribution-free confidence interval for the median of the
+    /// rounds' p99 changes, in percent: the order statistics that cover
+    /// the median with at least 95% confidence ([`median_ci`]), and the
+    /// confidence they reach. `None` with fewer than six rounds, too few
+    /// to reach 95%.
+    #[serde(default)]
+    pub p99_change_pct_ci: Option<(f64, f64, f64)>,
+    /// The median of the runs' copies per request.
+    #[serde(default)]
+    pub median_copies_per_request: f64,
 }
 
 /// Every run and the summary.
@@ -508,6 +518,40 @@ fn median(mut v: Vec<f64>) -> f64 {
     }
 }
 
+/// A distribution-free confidence interval for the median of `v`: the
+/// order statistics `x(k)` and `x(n + 1 - k)` (sorted, from 1) with the
+/// largest `k` whose coverage, `1 - 2 P(B < k)` for `B` binomial with `n`
+/// trials of one half, is at least `level`. Returns the two bounds and the
+/// coverage, or `None` when even the smallest and largest values cover
+/// less than `level`. It assumes only that the rounds are independent
+/// draws from one distribution, which suits changes as skewed as these.
+pub fn median_ci(mut v: Vec<f64>, level: f64) -> Option<(f64, f64, f64)> {
+    let n = v.len();
+    if n == 0 {
+        return None;
+    }
+    v.sort_by(f64::total_cmp);
+    // P(B = i) for i = 0..n, built up from P(B = 0) = 2^-n.
+    let mut pmf = Vec::with_capacity(n + 1);
+    let mut p = 0.5f64.powi(n as i32);
+    for i in 0..=n {
+        pmf.push(p);
+        p = p * (n - i) as f64 / (i + 1) as f64;
+    }
+    let mut best = None;
+    let mut below = 0.0;
+    for k in 1..=n.div_ceil(2) {
+        // below = P(B < k) = P(B <= k - 1).
+        below += pmf[k - 1];
+        let coverage = 1.0 - 2.0 * below;
+        if coverage < level {
+            break;
+        }
+        best = Some((v[k - 1], v[n - k], coverage));
+    }
+    best
+}
+
 fn change_pct(value: f64, base: f64) -> f64 {
     if base > 0.0 {
         (value / base - 1.0) * 100.0
@@ -545,6 +589,10 @@ pub fn summarize(s: &Scenario, points: &[Point]) -> Vec<Summary> {
                 p99_change_pct_min: changes.iter().copied().reduce(f64::min).unwrap_or(0.0),
                 p99_change_pct_max: changes.iter().copied().reduce(f64::max).unwrap_or(0.0),
                 median_p99_change_pct: change_pct(p99, base_p99),
+                p99_change_pct_ci: median_ci(changes.clone(), 0.95),
+                median_copies_per_request: median(
+                    mine.iter().map(|p| p.copies_per_request).collect(),
+                ),
             }
         })
         .collect()
@@ -577,16 +625,23 @@ impl Report {
             ));
         }
         out.push_str(
-            "\n| mode | median p50 (us) | median p99 (us) | median p99.9 (us) | median proxy CPU (us per request) | p99 against the same round's baseline: median (lowest, highest) | median p99 against the baseline's |\n|---|---:|---:|---:|---:|---:|---:|\n",
+            "\n| mode | median p50 (us) | median p99 (us) | median p99.9 (us) | median proxy CPU (us per request) | median copies per request | p99 against the same round's baseline: median (lowest, highest) | confidence interval of that median | median p99 against the baseline's |\n|---|---:|---:|---:|---:|---:|---:|---:|---:|\n",
         );
         for s in &self.summary {
+            let ci = match s.p99_change_pct_ci {
+                Some((lo, hi, coverage)) => {
+                    format!("{lo:+.2}% to {hi:+.2}% ({:.1}%)", coverage * 100.0)
+                }
+                None => "-".into(),
+            };
             out.push_str(&format!(
-                "| {} | {:.0} | {:.0} | {:.0} | {} | {:+.2}% ({:+.2}%, {:+.2}%) | {:+.2}% |\n",
+                "| {} | {:.0} | {:.0} | {:.0} | {} | {:.3} | {:+.2}% ({:+.2}%, {:+.2}%) | {ci} | {:+.2}% |\n",
                 s.mode,
                 s.median_p50_us,
                 s.median_p99_us,
                 s.median_p999_us,
                 opt(s.median_cpu_us_per_request, 1),
+                s.median_copies_per_request,
                 s.p99_change_pct_median,
                 s.p99_change_pct_min,
                 s.p99_change_pct_max,
@@ -775,7 +830,10 @@ mod tests {
             summary: sum,
         };
         let md = report.markdown();
-        assert!(md.contains("| +1.00% (-2.00%, +2.00%) | +2.00% |"), "{md}");
+        assert!(
+            md.contains("| +1.00% (-2.00%, +2.00%) | - | +2.00% |"),
+            "{md}"
+        );
         assert!(md.contains("| 3 | "), "{md}");
         assert!(md.contains("| - | - |"), "{md}");
         // A mode with no runs, and medians of even counts.
@@ -785,6 +843,27 @@ mod tests {
         let lone = summarize(&s, &report.points[..1]);
         assert_eq!(lone[1].p99_change_pct_min, 0.0);
         assert_eq!(lone[1].median_cpu_us_per_request, None);
+    }
+
+    #[test]
+    fn the_median_interval_takes_the_order_statistics_that_cover_it() {
+        let v = |n: usize| (1..=n).rev().map(|i| i as f64).collect::<Vec<_>>();
+        // Five values cover the median with 1 - 2/32 = 93.75% at most.
+        assert_eq!(median_ci(v(5), 0.95), None);
+        assert_eq!(median_ci(v(5), 0.9), Some((1.0, 5.0, 0.9375)));
+        // Six: the extremes, at 1 - 2/64.
+        assert_eq!(median_ci(v(6), 0.95), Some((1.0, 6.0, 0.96875)));
+        // Twenty: x(6) and x(15), at 95.86%, the textbook pair.
+        let (lo, hi, c) = median_ci(v(20), 0.95).unwrap();
+        assert_eq!((lo, hi), (6.0, 15.0));
+        assert!((c - 0.958_610_5).abs() < 1e-6, "{c}");
+        // Thirty: x(10) and x(21), at 95.72%.
+        let (lo, hi, c) = median_ci(v(30), 0.95).unwrap();
+        assert_eq!((lo, hi), (10.0, 21.0));
+        assert!((c - 0.957_226_1).abs() < 1e-6, "{c}");
+        assert_eq!(median_ci(Vec::new(), 0.95), None);
+        assert_eq!(median_ci(vec![3.0], 0.5), None);
+        assert_eq!(median_ci(vec![3.0], 0.0), Some((3.0, 3.0, 0.0)));
     }
 
     #[test]

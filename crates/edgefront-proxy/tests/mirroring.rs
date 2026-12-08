@@ -396,6 +396,10 @@ async fn a_reload_keeps_the_counts_of_an_unchanged_mirror() {
     })
     .await;
 
+    // Copies sent one after another share one connection of the mirror's.
+    let s = p.proxy.shadow_counts(0).unwrap();
+    assert_eq!((s.opened, s.reused), (1, 2), "{s:?}");
+
     p.proxy.reload(&cfg("")).unwrap();
     assert_eq!(p.proxy.mirror_counts(0).unwrap().answered, 3);
     send(&c, p.addr, "GET", "/", Bytes::new()).await;
@@ -403,10 +407,14 @@ async fn a_reload_keeps_the_counts_of_an_unchanged_mirror() {
         p.proxy.mirror_counts(0).unwrap().answered == 4
     })
     .await;
+    // The reload kept the mirror's connections too.
+    let s = p.proxy.shadow_counts(0).unwrap();
+    assert_eq!((s.opened, s.reused), (1, 3), "{s:?}");
 
     // A changed mirror starts afresh, and a route without one has none.
     p.proxy.reload(&cfg(r#","sample_per_million":0"#)).unwrap();
     assert_eq!(p.proxy.mirror_counts(0).unwrap().started, 0);
+    assert_eq!(p.proxy.shadow_counts(0).unwrap().opened, 0);
     send(&c, p.addr, "GET", "/", Bytes::new()).await;
     assert_eq!(p.proxy.mirror_counts(0).unwrap().sampled_out, 1);
     let plain = format!(
@@ -511,4 +519,219 @@ async fn until_copied(c: &Http, addr: SocketAddr, path: &str, shadow: &Shadow) {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     panic!("no copy of {path} reached the shadow");
+}
+
+/// A shadow that counts the connections it accepts and the copies it
+/// receives, and answers each copy 500 after `delay`, over HTTP/1.1 or,
+/// with `h2`, HTTP/2 with prior knowledge.
+struct Counting {
+    addr: String,
+    connections: Arc<std::sync::atomic::AtomicUsize>,
+    copies: Arc<std::sync::atomic::AtomicUsize>,
+    /// Copies whose stream the proxy reset, or whose connection it closed,
+    /// before the answer.
+    cancelled: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Counting {
+    async fn start(delay: Duration, h2: bool) -> Counting {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let copies = Arc::new(AtomicUsize::new(0));
+        let cancelled = Arc::new(AtomicUsize::new(0));
+        let (conns, seen, gone) = (
+            Arc::clone(&connections),
+            Arc::clone(&copies),
+            Arc::clone(&cancelled),
+        );
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                conns.fetch_add(1, Ordering::SeqCst);
+                let (seen, gone) = (Arc::clone(&seen), Arc::clone(&gone));
+                tokio::spawn(async move {
+                    let service = hyper::service::service_fn(move |req: Request<Incoming>| {
+                        let (seen, gone) = (Arc::clone(&seen), Arc::clone(&gone));
+                        async move {
+                            seen.fetch_add(1, Ordering::SeqCst);
+                            let _ = req.into_body().collect().await;
+                            // Counted as cancelled unless the answer is
+                            // reached: hyper drops this future when the
+                            // stream is reset or the connection closes.
+                            struct Cancel(Arc<AtomicUsize>, bool);
+                            impl Drop for Cancel {
+                                fn drop(&mut self) {
+                                    if !self.1 {
+                                        self.0.fetch_add(1, Ordering::SeqCst);
+                                    }
+                                }
+                            }
+                            let mut guard = Cancel(gone, false);
+                            tokio::time::sleep(delay).await;
+                            guard.1 = true;
+                            let mut resp = Response::new(Full::new(Bytes::from_static(b"late")));
+                            *resp.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+                            Ok::<_, std::convert::Infallible>(resp)
+                        }
+                    });
+                    let io = hyper_util::rt::TokioIo::new(stream);
+                    if h2 {
+                        let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                            .serve_connection(io, service)
+                            .await;
+                    } else {
+                        let _ = hyper::server::conn::http1::Builder::new()
+                            .serve_connection(io, service)
+                            .await;
+                    }
+                });
+            }
+        });
+        Counting {
+            addr,
+            connections,
+            copies,
+            cancelled,
+        }
+    }
+
+    fn connections(&self) -> usize {
+        self.connections.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn copies(&self) -> usize {
+        self.copies.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn cancelled(&self) -> usize {
+        self.cancelled.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// An HTTP/1.1 shadow slower than the mirror's timeout: the copies hold
+/// at most `max_connections` connections, a copy that finds them all
+/// busy is refused at once without connecting, and a copy that timed out
+/// keeps its connection for the late answer, which the next copies reuse
+/// instead of connecting again. Every primary is answered at once.
+#[tokio::test]
+async fn a_slow_http1_shadow_keeps_a_bounded_set_of_connections() {
+    let live = listen(Arc::new(Fake::new("live"))).await;
+    let shadow = Counting::start(Duration::from_millis(400), false).await;
+    let p = start(&config(
+        &live,
+        &[&shadow.addr],
+        r#","timeout":"100ms","max_connections":3"#,
+    ))
+    .await;
+    let c = client();
+    let round = |n: usize| {
+        let (c, addr) = (c.clone(), p.addr);
+        async move {
+            for i in 0..n {
+                let got = send(&c, addr, "GET", &format!("/r/{i}"), Bytes::new()).await;
+                assert_eq!(
+                    (got.status, got.upstream.as_str()),
+                    (StatusCode::OK, "live")
+                );
+                assert!(got.took < Duration::from_secs(1), "{:?}", got.took);
+            }
+        }
+    };
+    round(20).await;
+    let counts = p.proxy.mirror_counts(0).unwrap();
+    assert_eq!((counts.started, counts.refused), (3, 17), "{counts:?}");
+    eventually("3 copies at the shadow", || shadow.copies() == 3).await;
+    assert_eq!(shadow.connections(), 3);
+    // The copies time out at 100 ms but keep their connections until the
+    // shadow answers at 400 ms; until then every copy is still refused.
+    eventually("3 timed out", || {
+        p.proxy.mirror_counts(0).unwrap().timed_out == 3
+    })
+    .await;
+    round(5).await;
+    let counts = p.proxy.mirror_counts(0).unwrap();
+    assert_eq!((counts.started, counts.refused), (3, 22), "{counts:?}");
+    // Once the late answers are read, the connections are idle again and
+    // the next copies reuse them.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    round(3).await;
+    eventually("6 copies at the shadow", || shadow.copies() == 6).await;
+    let s = p.proxy.shadow_counts(0).unwrap();
+    assert_eq!((s.opened, s.reused), (3, 3), "{s:?}");
+    assert_eq!(shadow.connections(), 3);
+    assert_eq!(shadow.cancelled(), 0, "no connection was closed early");
+    let counts = p.proxy.mirror_counts(0).unwrap();
+    assert_eq!(counts.started, 6, "{counts:?}");
+}
+
+/// A copy whose answer is later than the mirror's timeout and its linger
+/// closes its HTTP/1.1 connection, freeing its place for a new one.
+#[tokio::test]
+async fn a_shadow_later_than_the_linger_closes_the_connection() {
+    let live = listen(Arc::new(Fake::new("live"))).await;
+    // Later than 100 ms plus the five-second linger.
+    let shadow = Counting::start(Duration::from_secs(30), false).await;
+    let p = start(&config(
+        &live,
+        &[&shadow.addr],
+        r#","timeout":"100ms","max_connections":1"#,
+    ))
+    .await;
+    let c = client();
+    send(&c, p.addr, "GET", "/one", Bytes::new()).await;
+    eventually("one copy", || shadow.copies() == 1).await;
+    send(&c, p.addr, "GET", "/refused", Bytes::new()).await;
+    assert_eq!(p.proxy.mirror_counts(0).unwrap().refused, 1);
+    eventually("the connection closed after the linger", || {
+        shadow.cancelled() == 1
+    })
+    .await;
+    send(&c, p.addr, "GET", "/two", Bytes::new()).await;
+    eventually("a second copy on a new connection", || {
+        shadow.copies() == 2 && shadow.connections() == 2
+    })
+    .await;
+    assert_eq!(p.proxy.shadow_counts(0).unwrap().opened, 2);
+}
+
+/// An HTTP/2 shadow slower than the mirror's timeout: every copy is
+/// sent, each late one has its stream reset at the deadline, and they
+/// all share the cluster's few connections instead of opening one each.
+#[tokio::test]
+async fn a_slow_http2_shadow_resets_late_streams_on_shared_connections() {
+    let live = listen(Arc::new(Fake::new("live"))).await;
+    let shadow = Counting::start(Duration::from_secs(5), true).await;
+    let cfg = format!(
+        r#"{{"listen":"127.0.0.1:0",
+            "routes":[{{"path_prefix":"/","cluster":"live","mirror":{{"cluster":"shadow","timeout":"100ms"}}}}],
+            "clusters":[{{"name":"live","endpoints":[{{"address":"{live}"}}]}},
+                        {{"name":"shadow","protocol":"http2","endpoints":[{{"address":"{}"}}]}}]}}"#,
+        shadow.addr
+    );
+    let p = start(&cfg).await;
+    let c = client();
+    for i in 0..30 {
+        let got = send(&c, p.addr, "GET", &format!("/h2/{i}"), Bytes::new()).await;
+        assert_eq!(
+            (got.status, got.upstream.as_str()),
+            (StatusCode::OK, "live")
+        );
+        assert!(got.took < Duration::from_secs(1), "{:?}", got.took);
+    }
+    eventually("30 copies timed out", || {
+        p.proxy.mirror_counts(0).unwrap().timed_out == 30
+    })
+    .await;
+    eventually("30 streams reset", || shadow.cancelled() == 30).await;
+    for i in 0..30 {
+        send(&c, p.addr, "GET", &format!("/again/{i}"), Bytes::new()).await;
+    }
+    eventually("60 streams reset", || shadow.cancelled() == 60).await;
+    let counts = p.proxy.mirror_counts(0).unwrap();
+    assert_eq!((counts.started, counts.refused), (60, 0), "{counts:?}");
+    assert_eq!(shadow.copies(), 60);
+    // The pool's three connections at most, for sixty copies.
+    assert!(shadow.connections() <= 3, "{}", shadow.connections());
+    assert_eq!(p.proxy.shadow_counts(0), None);
 }

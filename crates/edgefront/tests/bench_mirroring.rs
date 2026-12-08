@@ -1,6 +1,7 @@
 //! `edgefront-bench mirroring` on this binary, short: every mode reaches
 //! the primary, the mirrored ones send the shadow their share of copies,
-//! and the baseline sends it none. The numbers themselves are in
+//! up to what the mirror's connections to the slow shadow carry, and the
+//! baseline sends it none. The numbers themselves are in
 //! docs/benchmarks/mirroring.md, from a release build; a debug build under
 //! test load cannot resolve a 2% change in p99.
 
@@ -51,10 +52,18 @@ fn every_mode_serves_the_primary_and_mirrors_its_share() {
         // 150 ms timeout.
         assert!(p.p99_us > 0.0 && p.p99_us < 100_000.0, "{p:?}");
         let mode: &Mode = s.modes.iter().find(|m| m.name == p.mode).unwrap();
-        let want = mode.sample_per_million.unwrap_or(0) as f64 / 1e6;
-        // 800 requests: five sigma of a binomial at 10% is 0.053.
+        let sampled = mode.sample_per_million.unwrap_or(0) as f64 / 1e6;
+        // The mirror's own connections to the shadow (128 by default) each
+        // carry one copy until the shadow answers, past the timeout, so at
+        // most 128 copies every 600 ms reach it: 0.53 a request at 400 a
+        // second. The 10% mode stays under that and gets its whole share.
+        let carried = 128.0 / (s.shadow_delay_ms as f64 / 1000.0) / s.rate;
+        let want = sampled.min(carried);
+        // 800 requests: five sigma of a binomial at 10% is 0.053. A copy
+        // holds its connection a little longer than the shadow's delay,
+        // so the bound by connections may fall a little short of 0.53.
         assert!(
-            (p.copies_per_request - want).abs() <= 0.06,
+            p.copies_per_request <= want + 0.06 && p.copies_per_request >= want * 0.85 - 0.06,
             "{p:?} against {want}"
         );
         if cfg!(target_os = "linux") {

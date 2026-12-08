@@ -7,7 +7,9 @@
 //! (two endpoints) and `canary` (listed last) with a cohort on the
 //! `session` cookie, mirrored at 10% to `shadow`, and `/static/` goes to
 //! `stable` with no mirror. The shadow reads each copy, then waits a second
-//! before answering 500, four times the mirror's 250 ms timeout.
+//! before answering 500, four times the mirror's 250 ms timeout. Each copy
+//! keeps its connection for that late answer, so the mirror is given
+//! enough connections (`max_connections`) to send every sampled copy.
 //!
 //! 20,000 users, each with their own `session` cookie, send one request at
 //! every stage of the rollout (1%, 5%, 10%, 25% and 50%): 100,000 requests
@@ -176,7 +178,7 @@ fn config(admin: &str, stable: &[String], canary: &str, shadow: &str, weight: u3
     {{"host":"shop.example","path_prefix":"/checkout/",
       "weighted_clusters":{{"clusters":[{{"name":"stable","weight":{}}},{{"name":"canary","weight":{weight}}}],
                             "cohort":{{"cookie":"session"}},"salt":"checkout-v2"}},
-      "mirror":{{"cluster":"shadow","sample_per_million":{MIRROR_SAMPLE},"timeout":"{}ms","max_in_flight":4096}}}},
+      "mirror":{{"cluster":"shadow","sample_per_million":{MIRROR_SAMPLE},"timeout":"{}ms","max_in_flight":4096,"max_connections":4096}}}},
     {{"host":"shop.example","path_prefix":"/static/","cluster":"stable"}}
   ],
   "clusters":[

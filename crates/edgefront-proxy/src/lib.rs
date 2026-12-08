@@ -21,3 +21,4 @@ pub use edgefront_core::reqid;
 pub mod retry;
 pub mod route;
 pub mod server;
+pub mod shadow;

@@ -345,6 +345,7 @@ raw_struct!(RawMirror, "an object" {
     max_body_bytes: Option<i64>,
     timeout: Option<Duration>,
     max_in_flight: Option<i64>,
+    max_connections: Option<i64>,
     shadow_host_suffix: Option<bool>,
 });
 

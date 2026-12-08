@@ -20,13 +20,20 @@
 //!   declared length is already over the cap is not mirrored at all.
 //! - **Its own deadline.** Sending, the response head and reading its body
 //!   are all held to [`MirrorPolicy::timeout`], counted from the tee, in
-//!   the mirror's task; when it runs out the mirror is dropped, which
-//!   closes its connection. The primary's timeout is untouched.
+//!   the mirror's task. When it runs out the copy counts as timed out and
+//!   gives back its place under `max_in_flight`; a target whose
+//!   [`MirrorTarget::linger`] is zero drops it there (an HTTP/2 shadow
+//!   cancels its stream), while one that lingers keeps waiting for the
+//!   late answer that long, so an HTTP/1.1 connection is kept rather than
+//!   closed and opened again for the next copy. The primary's timeout is
+//!   untouched.
 //! - **A bounded number at once.** At most
 //!   [`MirrorPolicy::max_in_flight`] mirrors of one [`Mirror`] run at
 //!   once; a request that finds them all busy is simply not mirrored, so a
 //!   shadow that stops answering costs a fixed number of tasks and
-//!   connections, not one per request.
+//!   connections, not one per request. The target may refuse a copy too,
+//!   before anything is sent, when it has no connection to spare
+//!   ([`Refused`]); that request is not mirrored either.
 //! - **No feedback.** Nothing the mirror does reaches the primary: its
 //!   errors, its status and its body end in [`MirrorStats`].
 //!
@@ -121,11 +128,32 @@ impl MirrorPolicy {
 /// The future a [`MirrorTarget`] answers with.
 pub type MirrorFuture = Pin<Box<dyn Future<Output = Result<Response<Body>, BoxError>> + Send>>;
 
+/// A target had no room for a copy, so it was not sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Refused;
+
+impl fmt::Display for Refused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the shadow has no connection to spare")
+    }
+}
+
+impl std::error::Error for Refused {}
+
 /// Where mirrored requests go: the shadow cluster.
 pub trait MirrorTarget: Send + Sync + 'static {
-    /// Sends the copy, whose URI is in origin form (`/path?query`) as the
-    /// primary's was, and answers once the response head has arrived.
-    fn send(&self, req: Request<Body>) -> MirrorFuture;
+    /// Starts sending the copy, whose URI is in origin form
+    /// (`/path?query`) as the primary's was. The future answers once the
+    /// response head has arrived. Called on the primary's path, so it
+    /// must not wait: it refuses the copy at once when the target cannot
+    /// take it now.
+    fn send(&self, req: Request<Body>) -> Result<MirrorFuture, Refused>;
+
+    /// How long a copy that ran out of time keeps waiting for its answer
+    /// before it is dropped. Zero drops it at the deadline.
+    fn linger(&self) -> Duration {
+        Duration::ZERO
+    }
 }
 
 /// A [`MirrorTarget`] that sends every copy to one endpoint over a
@@ -154,7 +182,7 @@ impl fmt::Debug for EndpointTarget {
 }
 
 impl MirrorTarget for EndpointTarget {
-    fn send(&self, mut req: Request<Body>) -> MirrorFuture {
+    fn send(&self, mut req: Request<Body>) -> Result<MirrorFuture, Refused> {
         let pq = req
             .uri()
             .path_and_query()
@@ -162,11 +190,11 @@ impl MirrorTarget for EndpointTarget {
             .to_owned();
         let uri = Uri::try_from(format!("http://{}{pq}", self.authority));
         let upstream = Arc::clone(&self.upstream);
-        Box::pin(async move {
+        Ok(Box::pin(async move {
             *req.uri_mut() = uri?;
             let (resp, _) = upstream.send(req).await?;
             Ok(resp.map(|b| b.boxed()))
-        })
+        }))
     }
 }
 
@@ -175,6 +203,7 @@ impl MirrorTarget for EndpointTarget {
 pub struct MirrorStats {
     sampled_out: AtomicU64,
     overflow: AtomicU64,
+    refused: AtomicU64,
     too_large: AtomicU64,
     started: AtomicU64,
     answered: AtomicU64,
@@ -190,6 +219,9 @@ pub struct MirrorCounts {
     pub sampled_out: u64,
     /// Requests not mirrored because `max_in_flight` mirrors were running.
     pub overflow: u64,
+    /// Requests not mirrored because the target refused the copy: it had
+    /// no connection to spare.
+    pub refused: u64,
     /// Requests not mirrored, or mirrors aborted, because the body was
     /// over `max_body_bytes`.
     pub too_large: u64,
@@ -200,7 +232,8 @@ pub struct MirrorCounts {
     pub answered: u64,
     /// Mirrors the shadow could not be sent or broke.
     pub failed: u64,
-    /// Mirrors that ran out of time.
+    /// Mirrors that ran out of time, whether or not a lingering target
+    /// got its answer later.
     pub timed_out: u64,
     /// Mirrors whose body broke on the primary side: the client went away
     /// or the primary stopped reading before the end.
@@ -214,6 +247,7 @@ impl MirrorStats {
         MirrorCounts {
             sampled_out: get(&self.sampled_out),
             overflow: get(&self.overflow),
+            refused: get(&self.refused),
             too_large: get(&self.too_large),
             started: get(&self.started),
             answered: get(&self.answered),
@@ -324,7 +358,6 @@ impl Mirror {
             bump(&self.stats.overflow);
             return req.map(Tee::passthrough);
         };
-        bump(&self.stats.started);
 
         let mut copy = Request::new(());
         *copy.method_mut() = req.method().clone();
@@ -335,39 +368,42 @@ impl Mirror {
             shadow_host(&mut copy);
         }
 
-        let (head, body) = req.into_parts();
-        let (tee, rx) = if body.is_end_stream() {
-            (Tee::passthrough(body), None)
+        let (tx, copy) = if req.body().is_end_stream() {
+            (None, copy.map(|()| edgefront_core::body::empty()))
         } else {
             let (tx, rx) = mpsc::unbounded_channel();
-            let tee = Tee {
-                inner: body,
-                tx: Some(tx),
-                sent: 0,
-                cap: self.policy.max_body_bytes,
-                stats: Some(Arc::clone(&self.stats)),
-            };
-            (tee, Some(rx))
+            (Some(tx), copy.map(|()| Copied { rx }.boxed()))
         };
-        let copy = copy.map(|()| match rx {
-            Some(rx) => Copied { rx }.boxed(),
-            None => edgefront_core::body::empty(),
+        let sending = match self.target.send(copy) {
+            Ok(sending) => sending,
+            Err(Refused) => {
+                bump(&self.stats.refused);
+                return req.map(Tee::passthrough);
+            }
+        };
+        bump(&self.stats.started);
+        let req = req.map(|body| Tee {
+            inner: body,
+            sent: 0,
+            cap: self.policy.max_body_bytes,
+            stats: tx.is_some().then(|| Arc::clone(&self.stats)),
+            tx,
         });
 
-        let target = Arc::clone(&self.target);
         let stats = Arc::clone(&self.stats);
-        let timeout = self.policy.timeout;
+        let deadline = tokio::time::Instant::now() + self.policy.timeout;
+        let linger = self.target.linger();
         tokio::spawn(async move {
-            let _slot = slot;
             let run = async {
-                let resp = target.send(copy).await?;
+                let resp = sending.await?;
                 let mut body = resp.into_body();
                 while let Some(frame) = body.frame().await {
                     frame?;
                 }
                 Ok::<(), BoxError>(())
             };
-            match tokio::time::timeout(timeout, run).await {
+            let mut run = std::pin::pin!(run);
+            match tokio::time::timeout_at(deadline, run.as_mut()).await {
                 Ok(Ok(())) => bump(&stats.answered),
                 Ok(Err(e)) if is_abort(&e) => bump(&stats.aborted),
                 Ok(Err(e)) if is_too_large(&e) => {}
@@ -375,10 +411,18 @@ impl Mirror {
                     tracing::debug!(error = %e, "mirror failed");
                     bump(&stats.failed);
                 }
-                Err(_) => bump(&stats.timed_out),
+                Err(_) => {
+                    bump(&stats.timed_out);
+                    // The copy no longer counts under max_in_flight; what
+                    // it still holds is the target's to bound.
+                    drop(slot);
+                    if !linger.is_zero() {
+                        let _ = tokio::time::timeout(linger, run).await;
+                    }
+                }
             }
         });
-        Request::from_parts(head, tee)
+        req
     }
 }
 
@@ -670,12 +714,18 @@ mod tests {
         Stall,
         /// Answers at once, then never ends its body.
         StallBody,
+        /// Refuses every copy before it is sent.
+        Refuse,
+        /// Answers after this long, lingering this long after a timeout.
+        Late(Duration, Duration),
     }
 
     struct Recording {
         behaviour: Behaviour,
         seen: Mutex<Vec<Seen>>,
         done: Notify,
+        /// Copies whose future ended, answered or dropped.
+        ended: AtomicUsize,
     }
 
     impl Recording {
@@ -684,20 +734,43 @@ mod tests {
                 behaviour,
                 seen: Mutex::new(Vec::new()),
                 done: Notify::new(),
+                ended: AtomicUsize::new(0),
             })
         }
     }
 
+    /// Counts a copy's future as ended when it is dropped, however far it
+    /// got.
+    struct Ends(Arc<Recording>);
+
+    impl Drop for Ends {
+        fn drop(&mut self) {
+            self.0.ended.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
     impl MirrorTarget for Arc<Recording> {
-        fn send(&self, req: Request<Body>) -> MirrorFuture {
+        fn linger(&self) -> Duration {
+            match self.behaviour {
+                Behaviour::Late(_, linger) => linger,
+                _ => Duration::ZERO,
+            }
+        }
+
+        fn send(&self, req: Request<Body>) -> Result<MirrorFuture, Refused> {
             let me = Arc::clone(self);
-            Box::pin(async move {
+            if let Behaviour::Refuse = me.behaviour {
+                return Err(Refused);
+            }
+            Ok(Box::pin(async move {
+                let _ends = Ends(Arc::clone(&me));
                 match me.behaviour {
                     Behaviour::Stall => std::future::pending().await,
                     Behaviour::StallBody => {
                         return Ok(Response::new(Never.boxed()));
                     }
-                    Behaviour::Answer | Behaviour::Fail => {}
+                    Behaviour::Late(after, _) => tokio::time::sleep(after).await,
+                    Behaviour::Answer | Behaviour::Fail | Behaviour::Refuse => {}
                 }
                 let (parts, mut body) = req.into_parts();
                 let mut data = Vec::new();
@@ -734,7 +807,7 @@ mod tests {
                         Ok(resp)
                     }
                 }
-            })
+            }))
         }
     }
 
@@ -1190,6 +1263,100 @@ mod tests {
         assert_eq!(m.in_flight(), 1);
         let c = m.stats().counts();
         assert_eq!((c.started, c.overflow, c.timed_out), (3, 3, 2));
+    }
+
+    /// A copy the target refuses is never started: the primary passes
+    /// through untouched, nothing waits on its body and its place under
+    /// `max_in_flight` is free again at once.
+    #[tokio::test]
+    async fn a_refused_copy_is_counted_and_the_primary_passes_through() {
+        let rec = Recording::new(Behaviour::Refuse);
+        let m = mirror(
+            MirrorPolicy {
+                max_in_flight: 1,
+                ..MirrorPolicy::default()
+            },
+            Arc::clone(&rec),
+        );
+        for _ in 0..3 {
+            let (tx, req) = streamed();
+            let mut body = m.tee(req).into_body();
+            assert!(!body.mirroring());
+            assert_eq!(m.in_flight(), 0);
+            tx.send(Ok(Frame::data(Bytes::from_static(b"abc"))))
+                .unwrap();
+            drop(tx);
+            let frame = body.frame().await.unwrap().unwrap();
+            assert_eq!(frame.into_data().unwrap(), "abc");
+            assert!(body.frame().await.is_none());
+        }
+        let c = m.stats().counts();
+        assert_eq!((c.refused, c.started, c.overflow), (3, 0, 0), "{c:?}");
+        assert_eq!(rec.ended.load(Ordering::SeqCst), 0);
+    }
+
+    /// A copy past its deadline counts as timed out and frees its place
+    /// at the deadline; a target that lingers keeps it running for its
+    /// late answer, and one whose answer is later still is dropped when
+    /// the linger ends.
+    #[tokio::test(start_paused = true)]
+    async fn a_lingering_target_keeps_a_late_copy_past_its_deadline() {
+        let timeout = Duration::from_millis(250);
+        let policy = MirrorPolicy {
+            timeout,
+            max_in_flight: 1,
+            ..MirrorPolicy::default()
+        };
+        // Answers after 1 s, lingering 5 s: the copy is answered late.
+        let rec = Recording::new(Behaviour::Late(
+            Duration::from_secs(1),
+            Duration::from_secs(5),
+        ));
+        let m = mirror(policy.clone(), Arc::clone(&rec));
+        let _ = read(m.tee(get("a.com")).into_body()).await;
+        tokio::time::sleep(timeout + Duration::from_millis(1)).await;
+        settled(&m).await;
+        assert_eq!(m.stats().counts().timed_out, 1);
+        // Its place is free, though the copy still runs.
+        let _ = read(m.tee(get("b.com")).into_body()).await;
+        assert_eq!(m.stats().counts().started, 2);
+        assert_eq!(rec.ended.load(Ordering::SeqCst), 0);
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        // The first copy got its answer at 1 s and ended then.
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(rec.ended.load(Ordering::SeqCst), 1);
+        assert_eq!(rec.seen.lock().unwrap().len(), 1);
+        let c = m.stats().counts();
+        assert_eq!((c.timed_out, c.answered), (2, 0), "{c:?}");
+
+        // Answers after 10 s, lingering 2 s: dropped at 2.25 s.
+        let rec = Recording::new(Behaviour::Late(
+            Duration::from_secs(10),
+            Duration::from_secs(2),
+        ));
+        let m = mirror(policy.clone(), Arc::clone(&rec));
+        let _ = read(m.tee(get("a.com")).into_body()).await;
+        tokio::time::sleep(Duration::from_millis(2_240)).await;
+        assert_eq!(rec.ended.load(Ordering::SeqCst), 0);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(rec.ended.load(Ordering::SeqCst), 1);
+        assert!(rec.seen.lock().unwrap().is_empty());
+
+        // A target that does not linger drops the copy at the deadline.
+        let rec = Recording::new(Behaviour::Stall);
+        let m = mirror(policy, Arc::clone(&rec));
+        let _ = read(m.tee(get("a.com")).into_body()).await;
+        tokio::time::sleep(timeout + Duration::from_millis(1)).await;
+        settled(&m).await;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(rec.ended.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

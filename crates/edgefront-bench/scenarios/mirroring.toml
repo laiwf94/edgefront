@@ -5,15 +5,18 @@
 # after a second, four times the mirror's 250 ms timeout, so every copy
 # times out. 5,000 requests a second on a fixed schedule over 64
 # connections, 30 s measured after 5 s of warm-up, on a fresh proxy each
-# run. Three modes take turns, eight runs each: no mirror (the baseline),
-# 10% of requests mirrored, and every request mirrored. At 100% about
-# 1,250 copies wait on the shadow at once, under max_in_flight.
+# run. Three modes take turns, twenty runs each: no mirror (the baseline),
+# 10% of requests mirrored, and every request mirrored. The mirror's own
+# HTTP/1.1 connections to the shadow (max_connections, 128 by default)
+# bound what reaches it: each copy keeps its connection past the timeout
+# for the late answer, so about 128 copies a second are sent and the rest
+# are refused before anything is built.
 name = "mirroring"
 rate = 5000.0
 connections = 64
 warmup_s = 5.0
 duration_s = 30.0
-runs = 8
+runs = 20
 object_bytes = 1024
 shadow_delay_ms = 1000
 mirror_timeout_ms = 250

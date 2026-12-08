@@ -67,6 +67,9 @@ pub mod limits {
     pub const MAX_MIRROR_BODY_BYTES: u64 = 16 << 20;
     /// The most copies one route's mirror sends at once.
     pub const MAX_MIRROR_IN_FLIGHT: u32 = 65_536;
+    /// The most HTTP/1.1 connections one route's mirror keeps to each
+    /// shadow endpoint.
+    pub const MAX_MIRROR_CONNECTIONS: u32 = 4_096;
     /// The longest a mirror's copy may take.
     pub const MAX_MIRROR_TIMEOUT: Duration = Duration::from_secs(60);
     /// The longest route `timeout`, as for a cluster's.
@@ -147,12 +150,14 @@ pub mod defaults {
     pub const RETRY_BODY_BYTES: u64 = 64 << 10;
 
     /// A mirror copies every request whose body is at most 64 KiB, gives
-    /// each copy a second, runs at most 256 copies at once and marks the
+    /// each copy a second, runs at most 256 copies at once over at most
+    /// 128 HTTP/1.1 connections to each shadow endpoint and marks the
     /// copy's host with `-shadow`.
     pub const MIRROR_SAMPLE_PER_MILLION: u32 = 1_000_000;
     pub const MIRROR_BODY_BYTES: u64 = 64 << 10;
     pub const MIRROR_TIMEOUT: Duration = Duration::from_secs(1);
     pub const MIRROR_MAX_IN_FLIGHT: u32 = 256;
+    pub const MIRROR_MAX_CONNECTIONS: u32 = 128;
     pub const BUDGET_RATIO: f64 = 0.2;
     pub const BUDGET_MIN_PER_SECOND: u32 = 10;
     pub const BUDGET_WINDOW: Duration = Duration::from_secs(10);
@@ -628,6 +633,13 @@ pub struct Mirror {
     /// The most copies sent at once; a request that finds them all
     /// running is not copied.
     pub max_in_flight: u32,
+    /// The most HTTP/1.1 connections the copies hold to each shadow
+    /// endpoint. They are the mirror's own, apart from the cluster's
+    /// pool; a copy that finds them all busy is not sent, and a copy that
+    /// runs out of time keeps its connection for the late answer instead
+    /// of closing it. An HTTP/2 shadow multiplexes copies on the cluster's
+    /// connections and cancels a late copy's stream instead.
+    pub max_connections: u32,
     /// Append `-shadow` to the copy's host name, as Envoy does.
     pub shadow_host_suffix: bool,
 }

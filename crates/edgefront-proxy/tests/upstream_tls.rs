@@ -267,3 +267,60 @@ fn config_checks_the_upstream_tls_block() {
         assert!(err.contains(want), "{tls}: {err}");
     }
 }
+
+/// A mirror to a TLS shadow cluster sends its copies over its own TLS
+/// connections with the cluster's pinned CA, server name and client
+/// certificate, keeping one connection for copies sent one after another;
+/// a name the certificate does not carry fails every copy and no
+/// primary.
+#[tokio::test]
+async fn mirrored_copies_speak_the_shadow_clusters_tls() {
+    let (live, _) = upstream("exact", false).await;
+    let (shadow, handshakes) = upstream("exact", true).await;
+    let cfg = |shadow_tls: serde_json::Value| {
+        let js = serde_json::json!({
+            "listen": "127.0.0.1:0",
+            "routes": [{"cluster": "web", "mirror": {"cluster": "shadow", "timeout": "5s"}}],
+            "clusters": [
+                {"name": "web", "endpoints": [{"address": live.to_string()}],
+                 "tls": tls_block(Some("api.example.com"), None, "ca.crt")},
+                {"name": "shadow", "endpoints": [{"address": shadow.to_string()}],
+                 "tls": shadow_tls},
+            ],
+        });
+        Config::from_json(js.to_string().as_bytes()).unwrap()
+    };
+    let (edge, p) = proxy(&cfg(tls_block(
+        Some("api.example.com"),
+        Some("client"),
+        "ca.crt",
+    )))
+    .await;
+    for n in 1..=5 {
+        assert_eq!(get(edge).await, (200, "anonymous".to_owned()));
+        for _ in 0..500 {
+            if p.mirror_counts(0).unwrap().answered == n {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(p.mirror_counts(0).unwrap().answered, n);
+    }
+    let s = p.shadow_counts(0).unwrap();
+    assert_eq!((s.opened, s.reused, s.refused), (1, 4, 0), "{s:?}");
+    assert_eq!(handshakes.load(Ordering::SeqCst), 1);
+
+    // The endpoint is an IP and no server_name is set: the certificate
+    // does not match, so the copy fails and the primary does not.
+    let (edge, p) = proxy(&cfg(tls_block(None, Some("client"), "ca.crt"))).await;
+    assert_eq!(get(edge).await, (200, "anonymous".to_owned()));
+    for _ in 0..500 {
+        if p.mirror_counts(0).unwrap().failed == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let c = p.mirror_counts(0).unwrap();
+    assert_eq!((c.started, c.failed, c.answered), (1, 1, 0), "{c:?}");
+    assert_eq!(handshakes.load(Ordering::SeqCst), 1);
+}
