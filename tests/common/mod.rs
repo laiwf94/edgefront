@@ -368,10 +368,17 @@ impl Drop for TestOrigin {
     }
 }
 
-/// An address nothing listens on.
+/// An address nothing listens on, and nothing else in the process can
+/// take: the port stays bound, without a listen, for the rest of the
+/// test binary, so a connection to it is refused. A port freed by
+/// dropping a listener can be handed to the next test that binds port 0
+/// while this one still counts on it being closed.
 pub async fn closed_port() -> SocketAddr {
-    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    l.local_addr().unwrap()
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = socket.local_addr().unwrap();
+    std::mem::forget(socket);
+    addr
 }
 
 /// A server that accepts connections and never answers.

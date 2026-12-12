@@ -92,6 +92,14 @@ async fn requests_with_a_body_are_not_retried() {
 }
 
 #[tokio::test]
+async fn a_closed_port_refuses_and_stays_taken() {
+    let addr = closed_port().await;
+    let err = tokio::net::TcpStream::connect(addr).await.unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::ConnectionRefused);
+    assert!(tokio::net::TcpListener::bind(addr).await.is_err());
+}
+
+#[tokio::test]
 async fn a_replayable_body_fails_over_whole() {
     let down = closed_port().await;
     let b = named("b").await;
