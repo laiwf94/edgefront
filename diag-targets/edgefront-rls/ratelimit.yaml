@@ -1,0 +1,9 @@
+# Every client, by remote_address, with a limit no scenario reaches: what
+# is measured is the decision, not a refusal. The same file as
+# bench/targets/ratelimit-redis/ratelimit.yaml.
+domain: bench
+descriptors:
+  - key: remote_address
+    rate_limit:
+      unit: second
+      requests_per_unit: 1000000000

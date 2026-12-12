@@ -1,0 +1,28 @@
+# edgefront's decision service (`edgefront rls`) loaded directly with
+# Envoy's ShouldRateLimit calls, from the same config and the same
+# environment variables as envoyproxy/ratelimit in ratelimit-redis: the
+# limiter track's decision service against its reference. Its counters
+# are in the process, so it is one container.
+product = "edgefront rls"
+version = "0.1.0"
+kind = "service"
+track = "limiter"
+image = "edgefront-bench/edgefront:local"
+build = { dockerfile = "bench/Dockerfile", stage = "edgefront" }
+port = 8081
+command = ["rls"]
+binary = "/edgefront"
+
+[env]
+TOKIO_WORKER_THREADS = "1"
+EDGEFRONT_LOG = "warn"
+GRPC_PORT = "8081"
+# The same layout as ratelimit-redis: /home/nonroot/bench.yaml, a
+# directory the distroless image already has.
+RUNTIME_ROOT = "/"
+RUNTIME_SUBDIRECTORY = "home"
+RUNTIME_APPDIRECTORY = "nonroot"
+RUNTIME_IGNOREDOTFILES = "true"
+
+[files]
+"/home/nonroot/bench.yaml" = "ratelimit.yaml"
