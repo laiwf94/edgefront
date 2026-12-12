@@ -449,7 +449,34 @@ On the same 4-core container (the service on CPUs 0-1, the origin on 3, the gene
 | [47763005115](https://github.com/laiwf94/edgefront/actions/runs/47763005115) (b97c0b9) | 116,823 | 0.53 / 1.07 / 3.44 | 20,216 | 2.89 / 7.71 / 9.81 | 5.8 |
 | [47765050994](https://github.com/laiwf94/edgefront/actions/runs/47765050994) (2bac1fd) | 121,141 | 0.53 / 0.95 / 1.53 | 19,539 | 2.99 / 7.91 / 10.01 | 6.2 |
 
-The throughput half of the goal holds on every run: 5.8 to 6.4 times the decisions of envoyproxy/ratelimit with Redis, at an eighth of its p99, with a peak RSS of 17.6 to 17.7 MiB against 36 to 52 MiB for the service and Redis. The second run's host was slower for both services alike (a third fewer decisions each), and the ratio held. The p99 half does not hold yet: only the fourth run was under 1 ms, two were just over (1.01 and 1.07 ms), and the slow host's was 1.52 ms. The p50 is what 64 calls in flight at that rate imply (64 / 121,000 a second is 0.53 ms), so the p99 is about twice the p50; and three of the four runs have a p99.9 of about 3.4 ms, over six times the p50, against 1.5 ms on the fourth, so a few stalls of a few milliseconds, not the spread of ordinary calls, decide whether a run is under 1 ms. Finding and removing those stalls is the week's remaining task.
+The throughput half of the goal holds on every run: 5.8 to 6.4 times the decisions of envoyproxy/ratelimit with Redis, at an eighth of its p99, with a peak RSS of 17.6 to 17.7 MiB against 36 to 52 MiB for the service and Redis. The second run's host was slower for both services alike (a third fewer decisions each), and the ratio held. The p99 half does not hold yet: only the fourth run was under 1 ms, two were just over (1.01 and 1.07 ms), and the slow host's was 1.52 ms. The p50 is what 64 calls in flight at that rate imply (64 / 121,000 a second is 0.53 ms), so the p99 is about twice the p50; and three of the four runs have a p99.9 of about 3.4 ms, over six times the p50, against 1.5 ms on the fourth, so a few stalls of a few milliseconds, not the spread of ordinary calls, decide whether a run is under 1 ms. The next part, "The runtime's LIFO slot", finds them and takes most of them out.
+
+**The runtime's LIFO slot.** What decided those stalls was not the decision. Two diagnostic runs on the runner (branch `diag-rls-tail`, runs [48933610658](https://github.com/laiwf94/edgefront/actions/runs/48933610658) and [48935917131](https://github.com/laiwf94/edgefront/actions/runs/48935917131)) read the scheduler counters of the service's CPUs and every host process over each run's 30 s. Steal time was zero. The only CPU used beside the benchmark was the runner's own agent processes. In the one run where the provisioning agent used 1.1 s of CPU, the p99.9 was 2.7 ms. In the runs where it used under 0.2 s, the p99.9 was 0.9 ms. On a 4-core container, a process taking 3 ms of one of the service's two CPUs every 30 ms gave the same signature (p99.9 3.5 ms against 1.1 ms without it). Bursts of 0.5 ms every 5 ms gave 1.5 ms. Bursts of 20 ms every 200 ms gave 3.2 ms, about the scheduler's time slice. A preempted worker holds its work for as long as the host keeps it off the CPU.
+
+What a preempted worker holds is the runtime's choice. tokio's multi-threaded scheduler puts a task woken on a worker in that worker's LIFO slot. The task runs next on that worker, and no other worker can steal it. Two wakes repeat on every call. A decision's stream task wakes its HTTP/2 connection's task when it answers, and the connection's task spawns the next call's stream task. So one worker carries a connection's calls one after another while the other parks and is woken to steal. That costs throughput on a quiet host, and on a busy one the connection's calls wait out the preempted worker's slice. With 1, 3 and 4 workers on the runner, 1 worker gave a flat tail (p99.9 1.27 ms) at 99,000 decisions a second and a p99 of 1.15 ms. 3 and 4 workers gave a p99 of 1.35 to 1.40 ms.
+
+`edgefront rls` now builds its runtime without the slot (`Builder::disable_lifo_slot`). Woken and spawned tasks go to the worker's queue, which notifies a parked worker that can steal them. The setting is behind tokio's `tokio_unstable` cfg, which .cargo/config.toml sets for every build of the workspace. The cfg only adds APIs and leaves every default as it is. The service is the only runtime that changes. A test checks that the build has the cfg, and that on the service's runtime a task spawned by a busy worker starts on the other worker, where tokio's default runtime starts it only when the busy worker is done.
+
+On the runner, the same build ran with and without the slot, alternated, then envoyproxy/ratelimit with Redis once ([48935917131](https://github.com/laiwf94/edgefront/actions/runs/48935917131)). Each run was 64 streams for 30 s after 5 of warm-up, with the service on CPUs 0-1 and the generator on 2-3.
+
+| Runtime | Decisions per second | p50 / p99 / p99.9 (ms) | Peak RSS |
+|---|---|---|---|
+| LIFO slot (before) | 147,641 | 0.43 / 0.80 / 2.76 | 18.3 MiB |
+| no LIFO slot | 208,575 | 0.29 / 0.54 / 0.73 | 19.0 MiB |
+| LIFO slot (before) | 150,202 | 0.43 / 0.77 / 0.93 | 17.9 MiB |
+| no LIFO slot | 213,555 | 0.28 / 0.52 / 0.66 | 19.2 MiB |
+| LIFO slot (before) | 149,476 | 0.43 / 0.77 / 0.90 | 17.9 MiB |
+| no LIFO slot | 207,312 | 0.29 / 0.54 / 0.67 | 19.0 MiB |
+| envoyproxy/ratelimit with Redis | 27,467 | 2.05 / 5.96 / 7.80 | 58.2 MiB |
+
+That is 7.5 to 7.8 times envoyproxy/ratelimit with Redis, at a p99 of 0.52 to 0.54 ms. That runner's two service CPUs were separate cores. The earlier runs had SMT siblings of one core, which is why they were slower for both services.
+
+On the 4-core container, with interleaved runs and the generator on two CPUs:
+- Without interference, the service went from 143,000 to 158,000 decisions a second at a p99 of 0.80 to 0.88 ms, to 223,000 to 239,000 at 0.52 to 0.55 ms.
+- With a process taking 20 ms of one service CPU every 200 ms, the p99.9 went from 3.05 to 1.56 ms.
+- With 3 ms every 30 ms, it went from 3.41 to 3.22 ms, while the p99 stayed at 0.56 ms against 0.91 ms.
+
+So a worker preempted in the middle of a connection's poll still stalls that connection's calls. That cannot be fixed in the service's code. There are now fewer such stalls, and they are short enough to stay out of the p99.
 
 #### One listener for every front end
 

@@ -119,6 +119,8 @@ proptest = { version = "=1.12.0", default-features = false, features = ["std"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+# Set by .cargo/config.toml for tokio's unstable runtime settings.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(tokio_unstable)"] }
 
 [package]
 name = "cachet"

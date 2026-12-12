@@ -1,0 +1,7 @@
+# tokio's unstable runtime settings, for `edgefront rls`, which turns off
+# the multi-threaded scheduler's LIFO slot (crates/edgefront/src/rls.rs,
+# limiter week 10). The cfg only adds tokio APIs; every default stays as it
+# is. RUSTFLAGS in the environment replaces this list (the ThreadSanitizer
+# builds), and the service then keeps the slot.
+[build]
+rustflags = ["--cfg", "tokio_unstable"]

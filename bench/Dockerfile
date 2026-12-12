@@ -22,6 +22,8 @@ WORKDIR /src
 RUN apt-get update -q && apt-get install -y -q --no-install-recommends nasm \
     && rm -rf /var/lib/apt/lists/*
 COPY Cargo.toml Cargo.lock ./
+# The build's rustflags (tokio_unstable, for the decision service's runtime).
+COPY .cargo ./.cargo
 COPY crates ./crates
 COPY src ./src
 COPY benches ./benches

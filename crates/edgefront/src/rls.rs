@@ -223,10 +223,7 @@ pub fn run(args: &[String]) -> ExitCode {
         .with_current_span(false)
         .init();
 
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    {
+    let runtime = match runtime() {
         Ok(r) => r,
         Err(e) => {
             eprintln!("edgefront: cannot start the runtime: {e}");
@@ -268,6 +265,39 @@ pub fn run(args: &[String]) -> ExitCode {
     })
 }
 
+/// The service's runtime: tokio's multi-threaded scheduler, a worker per
+/// CPU, without the LIFO slot.
+///
+/// With the slot, a task woken on a worker runs next on that worker and
+/// cannot be stolen. A decision's stream task waking its HTTP/2
+/// connection's task when it answers is such a wake, and so is the
+/// connection spawning the next call's stream task, so one worker carries
+/// a connection's calls one after another while the other parks, and
+/// whatever that worker holds waits out its whole time slice when the host
+/// preempts it. Without the slot, both go to the worker's queue, where an
+/// idle worker steals them. At 64 streams over 4 connections on the bench
+/// runner's two CPUs this took the service from 148,000 to 150,000
+/// decisions a second at a p99 of 0.77 to 0.80 ms to 207,000 to 214,000
+/// at 0.52 to 0.54 ms, and with a process taking 20 ms of one of the two
+/// CPUs every 200 ms, the p99.9 on a 4-core container from 3.05 to
+/// 1.56 ms (docs/DESIGN.md, "The runtime's LIFO slot").
+///
+/// Turning the slot off needs tokio's `tokio_unstable` cfg, which
+/// .cargo/config.toml sets for every build; a build whose RUSTFLAGS
+/// replace it keeps the slot.
+fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    runtime_builder().build()
+}
+
+/// [`runtime`]'s settings.
+fn runtime_builder() -> tokio::runtime::Builder {
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    builder.enable_all();
+    #[cfg(tokio_unstable)]
+    builder.disable_lifo_slot();
+    builder
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -281,6 +311,58 @@ mod tests {
             .collect();
         let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
         options(&args, |k| env.get(k).cloned())
+    }
+
+    /// When a task spawned by a busy worker starts, measured from the
+    /// spawn, on a runtime of two workers built by `builder`.
+    fn spawned_while_busy(mut builder: tokio::runtime::Builder) -> Duration {
+        const BUSY: Duration = Duration::from_millis(300);
+        let rt = builder.worker_threads(2).build().unwrap();
+        rt.block_on(async {
+            // Both workers up and parked first.
+            for _ in 0..4 {
+                tokio::spawn(async {}).await.unwrap();
+            }
+            tokio::spawn(async {
+                let spawned = std::time::Instant::now();
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                tokio::spawn(async move {
+                    let _ = tx.send(spawned.elapsed());
+                });
+                // The spawning worker stays busy, as one preempted by the
+                // host does.
+                std::thread::sleep(BUSY);
+                rx.await.unwrap()
+            })
+            .await
+            .unwrap()
+        })
+    }
+
+    #[test]
+    fn the_runtime_lets_an_idle_worker_take_a_busy_workers_task() {
+        let started = spawned_while_busy(runtime_builder());
+        assert!(
+            started < Duration::from_millis(150),
+            "the task waited {started:?} for the worker that spawned it"
+        );
+        // The default keeps it in that worker's LIFO slot, where the other
+        // worker cannot steal it.
+        let mut lifo = tokio::runtime::Builder::new_multi_thread();
+        lifo.enable_all();
+        let started = spawned_while_busy(lifo);
+        assert!(
+            started >= Duration::from_millis(300),
+            "with the slot the task started after {started:?}"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::assertions_on_constants)] // the build's flags are the point
+    fn the_build_has_tokio_unstable() {
+        // .cargo/config.toml sets it; without it the service keeps the
+        // LIFO slot.
+        assert!(cfg!(tokio_unstable));
     }
 
     #[test]
