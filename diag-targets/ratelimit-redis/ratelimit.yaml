@@ -1,6 +1,6 @@
 # Every client, by remote_address, with a limit no scenario reaches: what
 # is measured is the decision, not a refusal. The same file as
-# bench/targets/ratelimit-redis/ratelimit.yaml.
+# bench/targets/edgefront-rls/ratelimit.yaml.
 domain: bench
 descriptors:
   - key: remote_address

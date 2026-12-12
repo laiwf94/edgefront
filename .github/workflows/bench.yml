@@ -26,7 +26,7 @@ jobs:
         run: sudo apt-get update -q && sudo apt-get install -y -q nasm
       - uses: Swatinem/rust-cache@v2
       - name: Build edgefront and the harness
-        run: cargo build --release --locked --bin edgefront --bin edgefront-bench
+        run: RUSTFLAGS='--cfg tokio_unstable' cargo build --release --locked --bin edgefront --bin edgefront-bench
       - name: Build the benchmark images
         run: |
           mkdir -p target/bench-images
@@ -37,7 +37,7 @@ jobs:
         run: |
           uname -r; cat /proc/sys/kernel/sched_autogroup_enabled 2>/dev/null; ls /sys/kernel/debug 2>/dev/null | head -0
           nproc; cat /sys/devices/system/cpu/cpu*/topology/thread_siblings_list
-          for t in edgefront-rls edgefront-rls-w1 edgefront-rls-w3 edgefront-rls-w4 edgefront-rls edgefront-rls-w1 edgefront-rls-w3; do
+          for t in edgefront-rls edgefront-rls-nolifo edgefront-rls edgefront-rls-nolifo edgefront-rls edgefront-rls-nolifo ratelimit-redis; do
             n=$((n+1))
             python3 scripts/diag-sched.py 8 30 > target/sched-$n.txt &
             target/release/edgefront-bench run --scenario crates/edgefront-bench/scenarios/rls.toml \

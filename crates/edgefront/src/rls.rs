@@ -223,9 +223,12 @@ pub fn run(args: &[String]) -> ExitCode {
         .with_current_span(false)
         .init();
 
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
+    let mut b = tokio::runtime::Builder::new_multi_thread();
+    b.enable_all();
+    if std::env::var_os("DIAG_NOLIFO").is_some() {
+        b.disable_lifo_slot();
+    }
+    let runtime = match b.build()
     {
         Ok(r) => r,
         Err(e) => {

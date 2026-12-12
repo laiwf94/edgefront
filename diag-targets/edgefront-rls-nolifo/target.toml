@@ -14,7 +14,7 @@ command = ["rls"]
 binary = "/edgefront"
 
 [env]
-TOKIO_WORKER_THREADS = "2"
+DIAG_NOLIFO = "1"
 EDGEFRONT_LOG = "warn"
 GRPC_PORT = "8081"
 # The same layout as ratelimit-redis: /home/nonroot/bench.yaml, a

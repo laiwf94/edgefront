@@ -1,0 +1,35 @@
+# envoyproxy/ratelimit backed by Redis, loaded directly with Envoy's
+# ShouldRateLimit calls on its gRPC port: the decision service the
+# limiter track measures edgefront rls against. Each call is one
+# INCRBY and EXPIRE pipeline to Redis per descriptor. Both containers
+# share the target's CPUs and count as the target.
+product = "envoyproxy/ratelimit + Redis"
+version = "9b8d6515 + 8.8.4"
+kind = "service"
+track = "limiter"
+image = "envoyproxy/ratelimit:9b8d6515@sha256:eb91f04d863adb881e24b41743ec8befd9476f076b4de539c5cfb8979fbd8dc3"
+port = 8081
+
+[env]
+USE_STATSD = "false"
+LOG_LEVEL = "warn"
+REDIS_SOCKET_TYPE = "tcp"
+REDIS_URL = "redis:6379"
+# The service reads <root>/<subdirectory>/<app directory>/*.yaml: here
+# /home/nonroot/bench.yaml, a directory the image already has.
+RUNTIME_ROOT = "/"
+RUNTIME_SUBDIRECTORY = "home"
+RUNTIME_APPDIRECTORY = "nonroot"
+RUNTIME_WATCH_ROOT = "false"
+RUNTIME_IGNOREDOTFILES = "true"
+GRPC_PORT = "8081"
+PORT = "8080"
+DEBUG_PORT = "6070"
+
+[files]
+"/home/nonroot/bench.yaml" = "ratelimit.yaml"
+
+[[sidecars]]
+name = "redis"
+image = "redis:8.8.4-alpine@sha256:1273af45b299d2b8b60d0e400d90aa6c2c5b1794f01d6a7ca60ff3ba6e65efb5"
+command = ["redis-server", "--save", "", "--appendonly", "no"]
