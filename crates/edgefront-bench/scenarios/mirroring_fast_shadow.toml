@@ -1,6 +1,6 @@
 # The control for mirroring.toml: the same load and modes, but the shadow
 # answers at once, so no copy times out and the proxy keeps its shadow
-# connections. Six runs of each mode, 15 s measured. What mirroring to a
+# connections. Twenty runs of each mode, 15 s measured. What mirroring to a
 # slow shadow costs beyond this is the copies that time out.
 #   SCENARIO=crates/edgefront-bench/scenarios/mirroring_fast_shadow.toml \
 #   OUT=docs/benchmarks/data/mirroring/fast-shadow scripts/bench-mirroring.sh
@@ -9,7 +9,7 @@ rate = 5000.0
 connections = 64
 warmup_s = 5.0
 duration_s = 15.0
-runs = 6
+runs = 20
 object_bytes = 1024
 shadow_delay_ms = 0
 mirror_timeout_ms = 250

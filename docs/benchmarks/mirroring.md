@@ -4,9 +4,16 @@ Proxy week 8 (#98) set this target: mirrored requests never affect the primary r
 
 The first measurement (7 December 2026) missed the target by far. Mirroring 10% of requests to a shadow slower than the mirror's timeout raised the primary's p99 by a median of 35%, and mirroring every request raised it by 96%. Each copy that timed out closed its HTTP/1.1 connection, and the next copy opened another.
 
-Since 8 December each mirror has its own bounded set of connections to the shadow, and a copy that times out keeps its connection for the late answer (see [What changed](#what-changed)). Re-measured over 20 interleaved rounds, the primary's p99 change against the same round's baseline has a median of −13% in both mirrored modes. The 95.9% confidence intervals for that median are −39% to +1.5% at 10% and −36% to +8% at 100%. The cost is no longer measurable on this host. The interval rules out a cost above 1.5% at 10%, but not one up to 8% at 100%, because the host's own run-to-run spread is too wide to show 2% there. [What is left](#what-is-left) covers that.
+Since 8 December each mirror has its own bounded set of connections to the shadow, and a copy that times out keeps its connection for the late answer (see [What changed](#what-changed)). Re-measured over 20 interleaved rounds on 8 December, the primary's p99 change against the same round's baseline had a median of −13% in both mirrored modes, with 95.9% confidence intervals of −39% to +1.5% at 10% and −36% to +8% at 100%. That host was too noisy to show 2%: the baseline's own p99 ranged from 214 to 994 µs.
 
-Measured on a 4-vCPU cloud VM (Intel Xeon @ 2.30 GHz, Linux 6.18, rustc 1.97.0, release build) on 8 December 2026, with nothing else running. Raw results: [data/mirroring](data/mirroring).
+On 12 December the same 20 rounds ran on a quieter host, where the baseline's p99 ranged only from 143 to 170 µs, and a real cost shows:
+
+- **Slow shadow.** The median p99 change is +5.2% at 10% mirrored (interval −0.5% to +7.6%) and +2.4% at 100% (+1.0% to +6.4%). At 100% the interval excludes zero, and both intervals reach well past 2%.
+- **A shadow that answers at once**, the control, now also 20 rounds: +6.1% at 10% (+2.2% to +10.7%) and +9.6% at 100% (+8.0% to +17.6%). Mirroring every request to a healthy shadow costs the primary about 10% of its p99 and 13.6 µs of proxy CPU per request.
+
+So the week's target of at most 2% on the primary's p99 is not met. [What is left](#what-is-left) says where the cost goes and what #98 keeps to cut it.
+
+Measured on a 4-vCPU cloud VM (Intel Xeon, Linux 6.18, rustc 1.97.0, release build) with nothing else running: 8 December (the earlier run, kept in the tables below for comparison) and 12 December (the current raw results in [data/mirroring](data/mirroring)).
 
 ```sh
 OUT=docs/benchmarks/data/mirroring scripts/bench-mirroring.sh
@@ -44,20 +51,24 @@ The summary pairs each mirrored run with the baseline run of its own round and t
 
 ## A slow shadow: 20 runs of each mode
 
-The shadow holds each copy for 1 s, four times the mirror's timeout, so every copy that is sent times out (`scenarios/mirroring.toml`). Medians of the 20 runs:
+The shadow holds each copy for 1 s, four times the mirror's timeout, so every copy that is sent times out (`scenarios/mirroring.toml`). Medians of the 20 runs on 12 December:
 
 | mode | p50 (µs) | p99 (µs) | p99.9 (µs) | proxy CPU (µs per request) | proxy peak RSS (MiB) | copies per request |
 |---|---:|---:|---:|---:|---:|---:|
-| no mirror | 132 | 347 | 3,024 | 94.5 | 16.7 | 0 |
-| slow shadow, 10% | 125 | 268 | 2,314 | 91.7 | 21.4 | 0.026 |
-| slow shadow, 100% | 131 | 290 | 2,255 | 96.9 | 21.2 | 0.026 |
+| no mirror | 97 | 153 | 1,258 | 70.4 | 16.4 | 0 |
+| slow shadow, 10% | 100 | 159 | 1,199 | 74.8 | 21.4 | 0.026 |
+| slow shadow, 100% | 98 | 156 | 1,024 | 72.9 | 21.0 | 0.026 |
 
 Each mirrored run's p99 against the baseline run in the same round:
 
-| mode | median change | 95.9% interval of the median | lowest | highest | rounds worse than the baseline |
-|---|---:|---:|---:|---:|---:|
-| slow shadow, 10% | −12.8% | −39.0% to +1.5% | −75.8% | +116.4% | 6 of 20 |
-| slow shadow, 100% | −13.0% | −35.7% to +8.0% | −66.1% | +238.0% | 6 of 20 |
+| run | mode | median change | 95.9% interval of the median | lowest | highest | rounds worse than the baseline |
+|---|---|---:|---:|---:|---:|---:|
+| 12 December | slow shadow, 10% | +5.2% | −0.5% to +7.6% | −10.4% | +15.7% | 13 of 20 |
+| 12 December | slow shadow, 100% | +2.4% | +1.0% to +6.4% | −8.4% | +11.3% | 15 of 20 |
+| 8 December | slow shadow, 10% | −12.8% | −39.0% to +1.5% | −75.8% | +116.4% | 6 of 20 |
+| 8 December | slow shadow, 100% | −13.0% | −35.7% to +8.0% | −66.1% | +238.0% | 6 of 20 |
+
+The 8 December run's medians were a p99 of 347 µs with no mirror, 268 at 10% and 290 at 100%, with 94.5, 91.7 and 96.9 µs of proxy CPU per request.
 
 Before the change (7 December, 8 rounds), the same scenario gave:
 
@@ -66,21 +77,21 @@ Before the change (7 December, 8 rounds), the same scenario gave:
 | slow shadow, 10% | +35.1% | 8 of 8 | 99.1 | 23.3 | 0.10 |
 | slow shadow, 100% | +95.8% | 8 of 8 | 198.9 | 76.4 | 1.00 |
 
-What changed is how many copies reach a shadow that cannot keep up. The mirror's 128 connections each carry one copy at a time and keep it past the 250 ms timeout until the shadow answers at 1 s. So about 128 copies a second are sent, 0.026 per request, in both modes. The other sampled requests are refused before a copy is built. Those copies cost nothing measurable: the mirrored modes used 92 and 97 µs of proxy CPU per request against the baseline's 94.5, and 21 MiB of peak RSS against 17. No connection is opened or closed after the first 128.
+The change cut how many copies reach a shadow that cannot keep up. The mirror's 128 connections each carry one copy at a time and keep it past the 250 ms timeout until the shadow answers at 1 s. So about 128 copies a second are sent, 0.026 per request, in both modes, and the other sampled requests are refused before a copy is built. No connection is opened or closed after the first 128, and peak RSS is 21 MiB against the baseline's 16.
 
-This host was noisier than on 7 December. The baseline's own p99 ranged from 214 to 994 µs across the 20 rounds, against 134 to 271 µs then. The mirrored modes were faster than their round's baseline in 14 of 20 rounds. The method does not explain that, so read it as no measurable cost, not as a gain. Every run answered all 150,000 requests with a 2xx.
+The cost left is small but real. On 12 December the baseline's p99 stayed within 143 to 170 µs across the 20 rounds, where on 8 December it ranged from 214 to 994 µs. With that little noise, the mirrored modes were slower than their round's baseline in 13 and 15 of 20 rounds, and the interval at 100% excludes zero. They used 2.5 to 4.4 µs more proxy CPU per request. Every run answered all 150,000 requests with a 2xx.
 
 ## The control: a shadow that answers at once
 
-The same load and modes, but the shadow answers 500 at once, so no copy times out (`scenarios/mirroring_fast_shadow.toml`). This was 6 runs of each mode, 15 s measured:
+The same load and modes, but the shadow answers 500 at once, so no copy times out (`scenarios/mirroring_fast_shadow.toml`). This was 20 runs of each mode, 15 s measured, on 12 December:
 
-| mode | p50 (µs) | p99 (µs) | proxy CPU (µs per request) | proxy peak RSS (MiB) | copies per request | median p99 change (96.9% interval) |
-|---|---:|---:|---:|---:|---:|---:|
-| no mirror | 130 | 245 | 88.7 | 16.6 | 0 | |
-| fast shadow, 10% | 122 | 227 | 92.2 | 17.0 | 0.100 | +0.1% (−26.2% to +35.2%) |
-| fast shadow, 100% | 122 | 222 | 100.8 | 19.4 | 1.000 | −4.2% (−28.9% to +19.5%) |
+| mode | p50 (µs) | p99 (µs) | proxy CPU (µs per request) | proxy peak RSS (MiB) | copies per request | median p99 change (95.9% interval) | rounds worse than the baseline |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| no mirror | 97 | 154 | 69.7 | 16.4 | 0 | | |
+| fast shadow, 10% | 97 | 161 | 71.9 | 16.8 | 0.099 | +6.1% (+2.2% to +10.7%) | 15 of 20 |
+| fast shadow, 100% | 97 | 171 | 83.3 | 19.0 | 1.000 | +9.6% (+8.0% to +17.6%) | 19 of 20 |
 
-Every copy is sent here: a shadow that keeps up never fills the 128 connections. A copy costs about 12 µs of proxy CPU, against 21 µs on 7 December, since copies reuse the mirror's idle connections instead of sharing the cluster's pool. Six rounds give an interval far too wide to resolve 2%.
+Every copy is sent here: a shadow that keeps up never fills the 128 connections. A copy costs about 13.6 µs of proxy CPU at 100% (83.3 against 69.7 µs per request) and about 22 µs at 10%. On 8 December, 6 rounds of this control gave +0.1% (−26.2% to +35.2%, 96.9%) at 10% and −4.2% (−28.9% to +19.5%) at 100%, too wide to resolve anything. With 20 rounds on the quieter host, both intervals exclude zero, and at 100% the lower bound alone is four times the target. p50 does not move; the cost is in the tail.
 
 ## What changed
 
@@ -101,4 +112,6 @@ Every copy is sent here: a shadow that keeps up never fills the 128 connections.
 
 ## What is left
 
-At 100% mirroring the confidence interval still reaches +8%. The host's run-to-run spread, not mirroring, sets that width. The baseline's p99 alone varied fivefold across rounds. Narrowing the interval below 2% at 100% needs a quieter host or many more rounds, so #98 keeps a task to re-run this scenario on a dedicated host with enough rounds. The fast-shadow control at 100% needs the same, since its 6 rounds are too few to resolve 2%.
+The week's target is not met. Mirroring costs the primary's p99 a few percent with a slow shadow and about 10% with a shadow that takes every copy, and in both cases the cost follows the proxy CPU the copies add: 2.5 to 4.4 µs per request with a slow shadow, 13.6 µs with every request mirrored to a fast one. The proxy here runs on two CPUs, and copies are built, written and read on the same workers as the primaries, so a primary that becomes ready while a worker is busy with a copy waits for it. p50 stays where it was, which fits that reading, but no profile has confirmed it yet.
+
+#98 keeps a task for this: profile the copy path, cut its CPU per copy, keep copy work from delaying the primaries' work, and re-measure both scenarios with 20 rounds on a host as quiet as the 12 December one, until the upper bound of each interval is at most +2%.
