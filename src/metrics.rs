@@ -9,6 +9,8 @@ use std::time::Duration;
 pub use edgefront_core::metrics::Histogram;
 use edgefront_core::metrics::{Kind, counter, family, gauge};
 
+use edgefront_cache::media::image::metrics::ImageMetrics;
+
 use crate::origin::OriginPool;
 use crate::policy::NotStorable;
 use crate::store::Cache;
@@ -45,6 +47,8 @@ pub struct Metrics {
     pub gossip_dropped: AtomicU64,
     pub gossip_rejected: AtomicU64,
     pub latency: Histogram,
+    /// The image pipeline's transforms and refusals.
+    pub images: ImageMetrics,
 }
 
 /// The cache layer's events, counted.
@@ -408,6 +412,7 @@ impl Metrics {
                 get(&o.errors)
             );
         }
+        self.images.render(&mut out, "cachet");
         out
     }
 }
@@ -444,6 +449,13 @@ mod tests {
         m.request(Outcome::Miss, Duration::from_millis(30));
         m.request(Outcome::Error, Duration::from_secs(60));
         m.not_stored(NotStorable::Private);
+        m.images.transformed(
+            edgefront_cache::media::image::options::Format::Webp,
+            9_000,
+            3_000,
+            Duration::from_millis(20),
+        );
+        m.images.refused_for("pixels");
         let dir = TempDir::new("metrics");
         let cache = Cache::new(&CacheSettings {
             disk: Some(DiskSettings {
@@ -487,6 +499,10 @@ mod tests {
         assert!(text.contains("cachet_disk_objects 0"));
         assert!(text.contains("cachet_disk_held_back_total 0"));
         assert!(text.contains("cachet_origin_fetches_in_flight 2"));
+        assert!(text.contains("cachet_image_transforms_total{format=\"webp\"} 1"));
+        assert!(text.contains("cachet_image_saved_bytes_total 6000"));
+        assert!(text.contains("cachet_image_transform_cpu_seconds_count 1"));
+        assert!(text.contains("cachet_image_refused_total{reason=\"pixels\"} 1"));
         assert_eq!(m.requests(Outcome::Hit), 1);
     }
 }

@@ -9,11 +9,13 @@
 //! [`encode`] writes the result as AVIF, WebP or JPEG, the one the client's
 //! `Accept` prefers unless the request names one. [`key`] names the key each
 //! output is cached under, once per distinct output, and the tag that lets a
-//! purge of the source remove every output made from it.
+//! purge of the source remove every output made from it, and [`metrics`]
+//! counts the transforms made and refused for the server's `/metrics`.
 
 #[cfg(feature = "images")]
 pub mod encode;
 pub mod key;
+pub mod metrics;
 pub mod options;
 #[cfg(feature = "images")]
 pub mod pipeline;
