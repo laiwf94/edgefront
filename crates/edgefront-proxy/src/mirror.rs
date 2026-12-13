@@ -34,6 +34,12 @@
 //!   connections, not one per request. The target may refuse a copy too,
 //!   before anything is sent, when it has no connection to spare
 //!   ([`Refused`]); that request is not mirrored either.
+//! - **Off the primaries' workers, where the target allows.** A target
+//!   may name a runtime of its own for its copies
+//!   ([`MirrorTarget::runtime`]); the copy's task then runs there, and
+//!   the primary's worker only builds the copy and hands it over. The
+//!   proxy's HTTP/1.1 shadows use [`crate::shadow::copies`], one thread
+//!   for every mirror in the process.
 //! - **No feedback.** Nothing the mirror does reaches the primary: its
 //!   errors, its status and its body end in [`MirrorStats`].
 //!
@@ -63,6 +69,7 @@ use http::uri::Authority;
 use http::{Request, Response, Uri};
 use http_body_util::BodyExt;
 use hyper::body::{Body as HttpBody, Frame, SizeHint};
+use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 
 use crate::balancer::rng::Rng;
@@ -153,6 +160,13 @@ pub trait MirrorTarget: Send + Sync + 'static {
     /// before it is dropped. Zero drops it at the deadline.
     fn linger(&self) -> Duration {
         Duration::ZERO
+    }
+
+    /// The runtime the copy's task runs on: sending it, reading its
+    /// answer and lingering. `None` runs it on the runtime that called
+    /// [`Mirror::tee`], beside the primaries.
+    fn runtime(&self) -> Option<Handle> {
+        None
     }
 }
 
@@ -393,7 +407,7 @@ impl Mirror {
         let stats = Arc::clone(&self.stats);
         let deadline = tokio::time::Instant::now() + self.policy.timeout;
         let linger = self.target.linger();
-        tokio::spawn(async move {
+        let task = async move {
             let run = async {
                 let resp = sending.await?;
                 let mut body = resp.into_body();
@@ -421,7 +435,11 @@ impl Mirror {
                     }
                 }
             }
-        });
+        };
+        match self.target.runtime() {
+            Some(rt) => drop(rt.spawn(task)),
+            None => drop(tokio::spawn(task)),
+        }
         req
     }
 }
@@ -1419,5 +1437,103 @@ mod tests {
         assert_eq!(m.stats().counts().sampled_out, 1);
         assert_eq!(m.in_flight(), 0);
         assert!(rec.seen.lock().unwrap().is_empty());
+    }
+
+    /// Runs every copy on a runtime of its own, recording the thread the
+    /// copy ran on and the body it got.
+    struct Elsewhere {
+        rt: Handle,
+        ran_on: Mutex<Option<String>>,
+        body: Mutex<Option<Bytes>>,
+    }
+
+    impl MirrorTarget for Arc<Elsewhere> {
+        fn send(&self, req: Request<Body>) -> Result<MirrorFuture, Refused> {
+            let me = Arc::clone(self);
+            Ok(Box::pin(async move {
+                let body = req.into_body().collect().await?.to_bytes();
+                *me.ran_on.lock().unwrap() = std::thread::current().name().map(str::to_owned);
+                *me.body.lock().unwrap() = Some(body);
+                Ok(Response::new(edgefront_core::body::empty()))
+            }))
+        }
+
+        fn runtime(&self) -> Option<Handle> {
+            Some(self.rt.clone())
+        }
+    }
+
+    /// Spins, without yielding to the runtime it is called on, until
+    /// `done` holds or five seconds pass.
+    fn spin_until(done: impl Fn() -> bool) -> bool {
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < until {
+            if done() {
+                return true;
+            }
+            std::thread::yield_now();
+        }
+        done()
+    }
+
+    #[test]
+    fn a_target_runtime_carries_the_copy_while_the_primaries_are_busy() {
+        let copies = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name("copies-test")
+            .enable_all()
+            .build()
+            .unwrap();
+        let target = Arc::new(Elsewhere {
+            rt: copies.handle().clone(),
+            ran_on: Mutex::new(None),
+            body: Mutex::new(None),
+        });
+        let m = Mirror::new(
+            MirrorPolicy::default(),
+            Arc::new(Arc::clone(&target)),
+            Arc::new(SplitMix64::new(7)),
+        )
+        .unwrap();
+        // The primaries' runtime has one thread, kept busy below: a copy
+        // spawned on it could not run until it is free.
+        let primaries = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        primaries.block_on(async {
+            let mut req = get("a.com");
+            *req.body_mut() = Full::new(Bytes::from_static(b"abc"));
+            let out = m.tee(req);
+            assert!(out.body().mirroring());
+            assert_eq!(read(out.into_body()).await, "abc");
+            // Busy: the copy must finish without this thread.
+            assert!(
+                spin_until(|| m.in_flight() == 0),
+                "the copy waited for the primaries' thread"
+            );
+        });
+        assert_eq!(
+            target.ran_on.lock().unwrap().as_deref(),
+            Some("copies-test")
+        );
+        assert_eq!(target.body.lock().unwrap().as_deref(), Some(&b"abc"[..]));
+        assert_eq!(
+            m.stats().counts(),
+            MirrorCounts {
+                started: 1,
+                answered: 1,
+                ..MirrorCounts::default()
+            }
+        );
+        // A retargeted mirror runs its copies where the new target says.
+        let back = Recording::new(Behaviour::Answer);
+        let moved = m.retarget(Arc::new(Arc::clone(&back)));
+        primaries.block_on(async {
+            let _ = read(moved.tee(get("b.com")).into_body()).await;
+            back.done.notified().await;
+            settled(&moved).await;
+        });
+        assert_eq!(back.seen.lock().unwrap().len(), 1);
     }
 }

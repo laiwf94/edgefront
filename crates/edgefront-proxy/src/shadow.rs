@@ -27,13 +27,20 @@
 //!
 //! The pool speaks cleartext or TLS as the shadow cluster does.
 //!
+//! The copies themselves run on [`copies`]: one thread of the process's
+//! own, with a runtime that drives every mirror's copies, their
+//! connections and their late answers. A primary's worker only takes a
+//! lease, builds the copy and hands it over, so a copy's writes, reads
+//! and wake-ups never sit in a worker's queue ahead of a primary's
+//! ([docs/benchmarks/mirroring.md]).
+//!
 //! [docs/benchmarks/mirroring.md]: https://github.com/laiwf94/edgefront/blob/main/docs/benchmarks/mirroring.md
 
 use std::collections::HashMap;
 use std::fmt;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -46,6 +53,7 @@ use hyper::client::conn::http1 as conn_http1;
 use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
 use tokio::net::TcpStream;
+use tokio::runtime::Handle;
 
 /// How long a copy that ran out of time keeps its HTTP/1.1 connection
 /// waiting for the late answer before the connection is closed.
@@ -56,6 +64,40 @@ pub const LINGER: Duration = Duration::from_secs(5);
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 
 type Sender = conn_http1::SendRequest<Body>;
+
+/// The name of the thread [`copies`] runs on.
+pub const COPIES_THREAD: &str = "edgefront-mirror";
+
+/// The runtime every mirror's copies to an HTTP/1.1 shadow run on: a
+/// single-threaded runtime on a thread of its own ([`COPIES_THREAD`]),
+/// started on first use and kept for the life of the process. `None`
+/// when it cannot be started, and the copies then run beside the
+/// primaries as before.
+///
+/// One thread is enough for what it carries: a copy is a write, a read
+/// and a few task polls, about 10 µs of CPU, and every mirror holds its
+/// copies to `max_in_flight` and its connections to `max_connections`,
+/// so a thread that falls behind refuses copies rather than queueing
+/// them.
+pub fn copies() -> Option<Handle> {
+    static COPIES: OnceLock<Option<Handle>> = OnceLock::new();
+    COPIES.get_or_init(start_copies).clone()
+}
+
+fn start_copies() -> Option<Handle> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| tracing::warn!(error = %e, "cannot start the mirror's runtime"))
+        .ok()?;
+    let handle = rt.handle().clone();
+    std::thread::Builder::new()
+        .name(COPIES_THREAD.into())
+        .spawn(move || rt.block_on(std::future::pending::<()>()))
+        .map_err(|e| tracing::warn!(error = %e, "cannot start the mirror's thread"))
+        .ok()?;
+    Some(handle)
+}
 
 /// Connections to one endpoint.
 #[derive(Default)]
@@ -376,5 +418,40 @@ impl HttpBody for LeasedBody {
 
     fn size_hint(&self) -> SizeHint {
         self.body.size_hint()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The thread a task spawned on `rt` runs on.
+    fn ran_on(rt: &Handle) -> (Option<String>, std::thread::ThreadId) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        rt.spawn(async move {
+            let me = std::thread::current();
+            let _ = tx.send((me.name().map(str::to_owned), me.id()));
+        });
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("the copies' runtime runs its tasks")
+    }
+
+    #[test]
+    fn copies_run_on_one_thread_of_their_own() {
+        let rt = copies().expect("the copies' runtime starts");
+        let (name, id) = ran_on(&rt);
+        assert_eq!(name.as_deref(), Some(COPIES_THREAD));
+        assert_ne!(id, std::thread::current().id());
+        // Every call hands out the same runtime, on the same thread.
+        let again = copies().expect("the copies' runtime is kept");
+        assert_eq!(ran_on(&again).1, id);
+        // It has timers and I/O, for deadlines and connections.
+        let (tx, rx) = std::sync::mpsc::channel();
+        rt.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            let bound = tokio::net::TcpListener::bind("127.0.0.1:0").await.is_ok();
+            let _ = tx.send(bound);
+        });
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(true));
     }
 }

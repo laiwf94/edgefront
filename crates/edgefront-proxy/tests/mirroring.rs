@@ -388,13 +388,15 @@ async fn a_reload_keeps_the_counts_of_an_unchanged_mirror() {
     let cfg = |extra: &str| Config::from_json(config(&live, &[&addr], extra).as_bytes()).unwrap();
     let p = start(&config(&live, &[&addr], "")).await;
     let c = client();
-    for _ in 0..3 {
+    // One after another: each copy is answered before the next request,
+    // since copies run on the mirror's thread, not the test's.
+    for n in 1..=3 {
         send(&c, p.addr, "GET", "/", Bytes::new()).await;
+        eventually("the copy", || {
+            p.proxy.mirror_counts(0).unwrap().answered == n
+        })
+        .await;
     }
-    eventually("3 copies", || {
-        p.proxy.mirror_counts(0).unwrap().answered == 3
-    })
-    .await;
 
     // Copies sent one after another share one connection of the mirror's.
     let s = p.proxy.shadow_counts(0).unwrap();

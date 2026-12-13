@@ -553,6 +553,15 @@ impl MirrorTarget for ShadowCluster {
             Duration::ZERO
         }
     }
+
+    /// Copies over the mirror's own HTTP/1.1 connections run on the
+    /// mirror's thread ([`shadow::copies`]), which drives those
+    /// connections too. An HTTP/2 copy stays beside the primaries: its
+    /// stream rides the cluster's pooled connections, which a copy may
+    /// open, and those connections belong on the workers.
+    fn runtime(&self) -> Option<tokio::runtime::Handle> {
+        self.conns.as_ref().and_then(|_| shadow::copies())
+    }
 }
 
 /// What every cluster is built with.
