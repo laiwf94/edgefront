@@ -32,8 +32,9 @@
 //!   once; a request that finds them all busy is simply not mirrored, so a
 //!   shadow that stops answering costs a fixed number of tasks and
 //!   connections, not one per request. The target may refuse a copy too,
-//!   before anything is sent, when it has no connection to spare
-//!   ([`Refused`]); that request is not mirrored either.
+//!   before the copy is built, when it has no connection to spare
+//!   ([`Refused`]); that request is not mirrored either, and costs no
+//!   allocation.
 //! - **Off the primaries' workers, where the target allows.** A target
 //!   may name a runtime of its own for its copies
 //!   ([`MirrorTarget::runtime`]); the copy's task then runs there, and
@@ -66,7 +67,7 @@ use bytes::Bytes;
 use edgefront_core::body::{Body, BoxError};
 use http::header::{self, HeaderValue};
 use http::uri::Authority;
-use http::{Request, Response, Uri};
+use http::{HeaderMap, Request, Response, Uri};
 use http_body_util::BodyExt;
 use hyper::body::{Body as HttpBody, Frame, SizeHint};
 use tokio::runtime::Handle;
@@ -135,6 +136,10 @@ impl MirrorPolicy {
 /// The future a [`MirrorTarget`] answers with.
 pub type MirrorFuture = Pin<Box<dyn Future<Output = Result<Response<Body>, BoxError>> + Send>>;
 
+/// Room a [`MirrorTarget`] took for one copy: called with the copy, it
+/// starts sending it. Dropped uncalled, it gives the room back.
+pub type Reserved = Box<dyn FnOnce(Request<Body>) -> MirrorFuture + Send>;
+
 /// A target had no room for a copy, so it was not sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Refused;
@@ -149,12 +154,16 @@ impl std::error::Error for Refused {}
 
 /// Where mirrored requests go: the shadow cluster.
 pub trait MirrorTarget: Send + Sync + 'static {
-    /// Starts sending the copy, whose URI is in origin form
-    /// (`/path?query`) as the primary's was. The future answers once the
-    /// response head has arrived. Called on the primary's path, so it
-    /// must not wait: it refuses the copy at once when the target cannot
-    /// take it now.
-    fn send(&self, req: Request<Body>) -> Result<MirrorFuture, Refused>;
+    /// Takes room for a copy of a request with the primary's `headers`
+    /// (before the shadow suffix), or refuses it at once when the target
+    /// cannot take it now. Called on the primary's path before the copy
+    /// is built, so a refused copy costs no allocation; it must not wait.
+    ///
+    /// The [`Reserved`] is called with the copy, whose URI is in origin
+    /// form (`/path?query`) as the primary's was, on the runtime the
+    /// copy runs on ([`MirrorTarget::runtime`]); its future answers once
+    /// the response head has arrived.
+    fn reserve(&self, headers: &HeaderMap) -> Result<Reserved, Refused>;
 
     /// How long a copy that ran out of time keeps waiting for its answer
     /// before it is dropped. Zero drops it at the deadline.
@@ -196,18 +205,17 @@ impl fmt::Debug for EndpointTarget {
 }
 
 impl MirrorTarget for EndpointTarget {
-    fn send(&self, mut req: Request<Body>) -> Result<MirrorFuture, Refused> {
-        let pq = req
-            .uri()
-            .path_and_query()
-            .map_or("/", |pq| pq.as_str())
-            .to_owned();
-        let uri = Uri::try_from(format!("http://{}{pq}", self.authority));
+    fn reserve(&self, _: &HeaderMap) -> Result<Reserved, Refused> {
         let upstream = Arc::clone(&self.upstream);
-        Ok(Box::pin(async move {
-            *req.uri_mut() = uri?;
-            let (resp, _) = upstream.send(req).await?;
-            Ok(resp.map(|b| b.boxed()))
+        let authority = self.authority.clone();
+        Ok(Box::new(move |mut req: Request<Body>| {
+            let pq = req.uri().path_and_query().map_or("/", |pq| pq.as_str());
+            let uri = Uri::try_from(format!("http://{authority}{pq}"));
+            Box::pin(async move {
+                *req.uri_mut() = uri?;
+                let (resp, _) = upstream.send(req).await?;
+                Ok(resp.map(|b| b.boxed()))
+            }) as MirrorFuture
         }))
     }
 }
@@ -372,6 +380,11 @@ impl Mirror {
             bump(&self.stats.overflow);
             return req.map(Tee::passthrough);
         };
+        // Before anything is built: a target with no room costs no more.
+        let Ok(reserved) = self.target.reserve(req.headers()) else {
+            bump(&self.stats.refused);
+            return req.map(Tee::passthrough);
+        };
 
         let mut copy = Request::new(());
         *copy.method_mut() = req.method().clone();
@@ -388,13 +401,6 @@ impl Mirror {
             let (tx, rx) = mpsc::unbounded_channel();
             (Some(tx), copy.map(|()| Copied { rx }.boxed()))
         };
-        let sending = match self.target.send(copy) {
-            Ok(sending) => sending,
-            Err(Refused) => {
-                bump(&self.stats.refused);
-                return req.map(Tee::passthrough);
-            }
-        };
         bump(&self.stats.started);
         let req = req.map(|body| Tee {
             inner: body,
@@ -409,7 +415,7 @@ impl Mirror {
         let linger = self.target.linger();
         let task = async move {
             let run = async {
-                let resp = sending.await?;
+                let resp = reserved(copy).await?;
                 let mut body = resp.into_body();
                 while let Some(frame) = body.frame().await {
                     frame?;
@@ -775,56 +781,58 @@ mod tests {
             }
         }
 
-        fn send(&self, req: Request<Body>) -> Result<MirrorFuture, Refused> {
+        fn reserve(&self, _: &HeaderMap) -> Result<Reserved, Refused> {
             let me = Arc::clone(self);
             if let Behaviour::Refuse = me.behaviour {
                 return Err(Refused);
             }
-            Ok(Box::pin(async move {
-                let _ends = Ends(Arc::clone(&me));
-                match me.behaviour {
-                    Behaviour::Stall => std::future::pending().await,
-                    Behaviour::StallBody => {
-                        return Ok(Response::new(Never.boxed()));
+            Ok(Box::new(move |req| {
+                Box::pin(async move {
+                    let _ends = Ends(Arc::clone(&me));
+                    match me.behaviour {
+                        Behaviour::Stall => std::future::pending().await,
+                        Behaviour::StallBody => {
+                            return Ok(Response::new(Never.boxed()));
+                        }
+                        Behaviour::Late(after, _) => tokio::time::sleep(after).await,
+                        Behaviour::Answer | Behaviour::Fail | Behaviour::Refuse => {}
                     }
-                    Behaviour::Late(after, _) => tokio::time::sleep(after).await,
-                    Behaviour::Answer | Behaviour::Fail | Behaviour::Refuse => {}
-                }
-                let (parts, mut body) = req.into_parts();
-                let mut data = Vec::new();
-                let mut trailers = None;
-                let mut failure = None;
-                while let Some(frame) = body.frame().await {
-                    match frame {
-                        Ok(f) => match f.into_data() {
-                            Ok(d) => data.extend_from_slice(&d),
-                            Err(f) => trailers = f.into_trailers().ok(),
-                        },
-                        Err(e) => {
-                            failure = Some(broken(&e).expect("a mirror body error"));
-                            break;
+                    let (parts, mut body) = req.into_parts();
+                    let mut data = Vec::new();
+                    let mut trailers = None;
+                    let mut failure = None;
+                    while let Some(frame) = body.frame().await {
+                        match frame {
+                            Ok(f) => match f.into_data() {
+                                Ok(d) => data.extend_from_slice(&d),
+                                Err(f) => trailers = f.into_trailers().ok(),
+                            },
+                            Err(e) => {
+                                failure = Some(broken(&e).expect("a mirror body error"));
+                                break;
+                            }
                         }
                     }
-                }
-                me.seen.lock().unwrap().push(Seen {
-                    method: parts.method,
-                    uri: parts.uri,
-                    headers: parts.headers,
-                    body: failure.map_or(Ok(Bytes::from(data)), Err),
-                    trailers,
-                });
-                me.done.notify_one();
-                if let Some(f) = failure {
-                    return Err(f.into());
-                }
-                match me.behaviour {
-                    Behaviour::Fail => Err("shadow refused".into()),
-                    _ => {
-                        let mut resp = Response::new(edgefront_core::body::full("ignored"));
-                        *resp.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
-                        Ok(resp)
+                    me.seen.lock().unwrap().push(Seen {
+                        method: parts.method,
+                        uri: parts.uri,
+                        headers: parts.headers,
+                        body: failure.map_or(Ok(Bytes::from(data)), Err),
+                        trailers,
+                    });
+                    me.done.notify_one();
+                    if let Some(f) = failure {
+                        return Err(f.into());
                     }
-                }
+                    match me.behaviour {
+                        Behaviour::Fail => Err("shadow refused".into()),
+                        _ => {
+                            let mut resp = Response::new(edgefront_core::body::full("ignored"));
+                            *resp.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+                            Ok(resp)
+                        }
+                    }
+                })
             }))
         }
     }
@@ -1448,13 +1456,15 @@ mod tests {
     }
 
     impl MirrorTarget for Arc<Elsewhere> {
-        fn send(&self, req: Request<Body>) -> Result<MirrorFuture, Refused> {
+        fn reserve(&self, _: &HeaderMap) -> Result<Reserved, Refused> {
             let me = Arc::clone(self);
-            Ok(Box::pin(async move {
-                let body = req.into_body().collect().await?.to_bytes();
-                *me.ran_on.lock().unwrap() = std::thread::current().name().map(str::to_owned);
-                *me.body.lock().unwrap() = Some(body);
-                Ok(Response::new(edgefront_core::body::empty()))
+            Ok(Box::new(move |req| {
+                Box::pin(async move {
+                    let body = req.into_body().collect().await?.to_bytes();
+                    *me.ran_on.lock().unwrap() = std::thread::current().name().map(str::to_owned);
+                    *me.body.lock().unwrap() = Some(body);
+                    Ok(Response::new(edgefront_core::body::empty()))
+                })
             }))
         }
 
@@ -1535,5 +1545,60 @@ mod tests {
             settled(&moved).await;
         });
         assert_eq!(back.seen.lock().unwrap().len(), 1);
+    }
+
+    /// Records the headers it is asked to take room for, and whether it
+    /// was then handed a copy, refusing every second request.
+    #[derive(Default)]
+    struct Reserving {
+        asked: Mutex<Vec<HeaderMap>>,
+        sent: Mutex<Vec<HeaderMap>>,
+    }
+
+    impl MirrorTarget for Arc<Reserving> {
+        fn reserve(&self, headers: &HeaderMap) -> Result<Reserved, Refused> {
+            let mut asked = self.asked.lock().unwrap();
+            asked.push(headers.clone());
+            if asked.len().is_multiple_of(2) {
+                return Err(Refused);
+            }
+            let me = Arc::clone(self);
+            Ok(Box::new(move |req| {
+                me.sent.lock().unwrap().push(req.headers().clone());
+                Box::pin(async { Ok(Response::new(edgefront_core::body::empty())) })
+            }))
+        }
+    }
+
+    /// The target is asked for room with the primary's headers, before
+    /// the shadow suffix, once the request is sampled and has a place
+    /// under `max_in_flight`; only a copy it took room for is built and
+    /// handed to it, with the suffix.
+    #[tokio::test]
+    async fn the_target_takes_room_before_the_copy_is_built() {
+        let target = Arc::new(Reserving::default());
+        let m = Mirror::new(
+            MirrorPolicy {
+                sample_per_million: MILLION / 2,
+                ..MirrorPolicy::default()
+            },
+            Arc::new(Arc::clone(&target)),
+            Arc::new(SplitMix64::new(11)),
+        )
+        .unwrap();
+        for _ in 0..40 {
+            let _ = read(m.tee(get("a.com")).into_body()).await;
+        }
+        settled(&m).await;
+        let c = m.stats().counts();
+        let asked = target.asked.lock().unwrap();
+        let sent = target.sent.lock().unwrap();
+        assert_eq!(asked.len() as u64, 40 - c.sampled_out, "{c:?}");
+        assert!(asked.iter().all(|h| h[header::HOST] == "a.com"));
+        assert_eq!(c.refused as usize, asked.len() / 2, "{c:?}");
+        assert_eq!(c.started as usize, sent.len(), "{c:?}");
+        assert_eq!(c.answered, c.started, "{c:?}");
+        assert_eq!(sent.len(), asked.len() - asked.len() / 2);
+        assert!(sent.iter().all(|h| h[header::HOST] == "a.com-shadow"));
     }
 }

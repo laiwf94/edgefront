@@ -1,0 +1,23 @@
+# Where a copy's CPU goes (#98, 13 December): the fast-shadow control cut to
+# no mirror and 100% mirrored, 3 rounds, run once with the build before the
+# mirror's thread (860b15a) and once with it, while sample.py read each proxy
+# thread's CPU time from /proc. before.threads.json and after.threads.json
+# hold the last sample of each run's proxy, in run order, in 10 ms ticks.
+#   python3 sample.py BIN scenario.toml OUT   (from the repository root)
+name = "mirroring-threads"
+rate = 5000.0
+connections = 64
+warmup_s = 5.0
+duration_s = 15.0
+runs = 3
+object_bytes = 1024
+shadow_delay_ms = 0
+mirror_timeout_ms = 250
+max_in_flight = 4096
+
+[[modes]]
+name = "no mirror"
+
+[[modes]]
+name = "fast shadow, 100%"
+sample_per_million = 1000000

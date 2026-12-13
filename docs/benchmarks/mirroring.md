@@ -13,7 +13,7 @@ On 12 December the same 20 rounds ran on a quieter host, where the baseline's p9
 
 So the week's target of at most 2% on the primary's p99 is not met. [What is left](#what-is-left) says where the cost goes and what #98 keeps to cut it.
 
-Since 13 December, copies to an HTTP/1.1 shadow run on a thread of their own instead of the primaries' workers ([Copies off the workers](#copies-off-the-workers-13-december)). The host available that day was too noisy to show whether that helps: the baseline's p99 ranged from 166 to 511 µs, and an interleaved comparison of the builds before and after the change could not tell them apart.
+Since 13 December, copies to an HTTP/1.1 shadow run on a thread of their own instead of the primaries' workers ([Copies off the workers](#copies-off-the-workers-13-december)). The host available that day was too noisy to show whether that helps: the baseline's p99 ranged from 166 to 511 µs, and an interleaved comparison of the builds before and after the change could not tell them apart. Sampling each proxy thread's CPU does show what the thread changed ([Refused before it is built, and where a copy's CPU goes](#refused-before-it-is-built-and-where-a-copys-cpu-goes-13-december)): with every request mirrored to a fast shadow, the workers used about 14 µs more per request than with no mirror before, and no more after. A copy the shadow has no connection for is now refused before anything of it is built.
 
 Measured on a 4-vCPU cloud VM (Intel Xeon, Linux 6.18, rustc 1.97.0, release build) with nothing else running: 8 December (the earlier run, kept in the tables below for comparison) and 12 December (the current raw results in [data/mirroring](data/mirroring)).
 
@@ -135,14 +135,41 @@ The proxy's CPU per request moved by up to ±20 µs between rounds of the same m
 
 To compare the builds directly, a third run interleaved them. Each round ran a baseline on the new build, then 100% mirrored to the fast shadow on the build before the change and on the new build ([scenario](data/mirroring/2026-12-13/ab/scenario.toml): a wrapper given as `--edgefront` started the old binary for the mode with `sample_per_million = 999999`). Paired by round, the new build's p99 against the old one's had a median of +5.0%, with a 95.9% interval of −13.8% to +24.8%, and it was better in 9 of 20 rounds. Its proxy CPU per request was +4.0 µs (−7.7 to +6.7). So on this host the change shows neither a gain nor a cost. Against the round's baseline, the old build gave +2.7% and the new one +5.2%. On 12 December the old build gave +9.6%, which this host's noise also hides.
 
+## Refused before it is built, and where a copy's CPU goes (13 December)
+
+`MirrorTarget::send` became `MirrorTarget::reserve`. It runs on the primary's worker once the request is sampled and has its place under `max_in_flight`, with the primary's headers: the proxy's shadow cluster picks the endpoint there and leases its connection. Only when that succeeds is the copy's head cloned and its host rewritten, and the `Reserved` it returns frames and sends the copy on the mirror's thread. Before, the worker cloned the headers, rewrote the host, built the body's queue, framed the copy and boxed its future, and only then did the lease refuse it. At 100% to the slow shadow, 97% of sampled requests are refused this way. `mirror::tests::the_target_takes_room_before_the_copy_is_built` checks that the target is asked with the primary's headers, before the suffix, and that only copies it took room for are built and handed to it.
+
+Without `perf`, the 13 December host could still show where a copy's CPU goes. [sample.py](data/mirroring/2026-12-13/reserve/threads/sample.py) read each proxy thread's CPU time from `/proc/<pid>/task/*/stat` once a second while the fast-shadow control ran 3 rounds of no mirror and 100% mirrored ([scenario](data/mirroring/2026-12-13/reserve/threads/scenario.toml)). It ran once on the build before the mirror's thread (860b15a) and once on this change, whose HTTP/1.1 copies run on the same thread as 69c57b9's. A run is about 100,000 requests, and a tick is 10 ms:
+
+| build | mode | workers (ticks per run) | mirror thread (ticks per run) |
+|---|---|---:|---:|
+| before | no mirror | 673, 741, 755 | |
+| before | fast shadow, 100% | 843, 873, 873 | |
+| after | no mirror | 733, 767, 742 | |
+| after | fast shadow, 100% | 672, 741, 684 | 148, 181, 153 |
+
+Before, mirroring every request added about 140 ticks to the workers, 14 µs per request. After, the workers used no more than with no mirror, and the copies' 15 to 18 µs per request ran on the mirror thread. The total a copy costs did not fall. On two CPUs that thread still takes its CPU from the same cores, at the scheduler's normal priority: lowering one thread's priority needs unsafe code or a new dependency, and the direct dependency budget is full.
+
+Both scenarios ran again with this change, 20 rounds each ([data/mirroring/2026-12-13/reserve](data/mirroring/2026-12-13/reserve)), on a host quieter than the morning's but noisier than 12 December's:
+
+| scenario | mode | median p99 change | 95.9% interval | rounds worse than the baseline | proxy CPU (µs per request) | baseline p99 range (µs) |
+|---|---|---:|---:|---:|---:|---:|
+| slow shadow | no mirror | | | | 77.4 | 138 to 232 |
+| slow shadow | 10% | +0.9% | −3.4% to +4.5% | 12 of 20 | 79.3 | |
+| slow shadow | 100% | +2.6% | −1.3% to +14.3% | 12 of 20 | 78.2 | |
+| fast shadow | no mirror | | | | 74.3 | 129 to 313 |
+| fast shadow | 10% | +4.2% | −7.1% to +12.1% | 11 of 20 | 78.4 | |
+| fast shadow | 100% | +4.8% | −7.7% to +9.8% | 12 of 20 | 90.8 | |
+
+The medians are below 12 December's, and every interval now reaches below zero, but they are two to four times as wide, so the 2% target is neither met nor ruled out. p50 moved by at most 6 µs. The copies' total CPU, 16.5 µs per request at 100% to the fast shadow, is now the larger part of what is left.
+
 ## What is left
 
 The week's target is not met. Mirroring costs the primary's p99 a few percent with a slow shadow and about 10% with a shadow that takes every copy, and in both cases the cost follows the proxy CPU the copies add: 2.5 to 4.4 µs per request with a slow shadow, 13.6 µs with every request mirrored to a fast one. The proxy here runs on two CPUs, and copies are built, written and read on the same workers as the primaries, so a primary that becomes ready while a worker is busy with a copy waits for it. p50 stays where it was, which fits that reading, but no profile has confirmed it yet.
 
-Copies to an HTTP/1.1 shadow have run on a thread of their own since 13 December, but no host quiet enough to judge that has measured it yet. No profile has been taken either: the 13 December host had no `perf`.
+Copies to an HTTP/1.1 shadow have run on a thread of their own since 13 December, and sampling the threads shows their CPU left the workers, but no host quiet enough to show what that does to the p99 has measured it yet. A refused copy no longer builds anything. No profile has been taken: the 13 December hosts had no `perf`.
 
 #98 keeps a task for the rest:
-- re-measure both scenarios, and the interleaved comparison of the builds, with 20 rounds on a host as quiet as the 12 December one;
-- keep the mirror's thread only if it helps;
-- profile the copy path under `perf` and cut its CPU per copy;
+- re-measure both scenarios, and the interleaved comparison of the builds, with 20 rounds on a host as quiet as the 12 December one, and keep the mirror's thread only if it helps;
+- profile the copy path under `perf` and cut its CPU per copy, 13.6 to 16.5 µs; hyper's client connection, with its own task, channels and wake-ups for each exchange, is the likeliest place, though no profile has shown it yet;
 - repeat until the upper bound of each interval is at most +2%.

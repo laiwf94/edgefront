@@ -149,7 +149,9 @@ use crate::endpoint::{Endpoint, InFlight};
 use crate::forwarded;
 use crate::grpc;
 use crate::health::{self, Checker};
-use crate::mirror::{Mirror, MirrorCounts, MirrorFuture, MirrorPolicy, MirrorTarget, Refused, Tee};
+use crate::mirror::{
+    Mirror, MirrorCounts, MirrorFuture, MirrorPolicy, MirrorTarget, Refused, Reserved, Tee,
+};
 use crate::outlier::Detector;
 use crate::path::RequestTarget;
 use crate::protocol::{ResponseBody, Upstream as Way};
@@ -540,8 +542,8 @@ impl ShadowCluster {
 }
 
 impl MirrorTarget for ShadowCluster {
-    fn send(&self, req: Request<Body>) -> Result<MirrorFuture, Refused> {
-        self.cluster.shadow(req, self.conns.as_ref())
+    fn reserve(&self, headers: &HeaderMap) -> Result<Reserved, Refused> {
+        self.cluster.shadow(headers, self.conns.as_ref())
     }
 
     /// An HTTP/1.1 copy that runs out of time keeps its connection for
@@ -2308,74 +2310,81 @@ impl Cluster {
         ))
     }
 
-    /// Starts sending a mirror's copy to the endpoint the balancer picks,
-    /// framed as the primary was, answering once the response head
+    /// Takes room for a mirror's copy at the endpoint the balancer picks
+    /// for the primary's `headers`; the [`Reserved`] frames the copy as
+    /// the primary was and sends it, answering once the response head
     /// arrives. With `conns`, the copy takes one of the mirror's own
-    /// connections to the endpoint, and is refused at once when they are
-    /// all busy; without, it goes as a stream on the cluster's HTTP/2
-    /// connections. The endpoint counts the copy in flight until its
-    /// response body is done, so the least-loaded policy sees shadow
+    /// connections to the endpoint, and is refused at once, before it is
+    /// built, when they are all busy; without, it goes as a stream on the
+    /// cluster's HTTP/2 connections. The endpoint counts the copy in
+    /// flight until its response body is done, so the least-loaded policy sees shadow
     /// traffic; the copy is never retried, observed as latency or reported
     /// to the outlier detector, and takes no place under `max_requests`:
     /// the mirror's own deadline, `max_in_flight` and connections bound it.
     fn shadow(
         self: &Arc<Self>,
-        req: Request<Body>,
+        headers: &HeaderMap,
         conns: Option<&Arc<ShadowConns>>,
-    ) -> Result<MirrorFuture, Refused> {
-        let (mut parts, body) = req.into_parts();
-        let key = self.key(&parts.headers);
+    ) -> Result<Reserved, Refused> {
+        let key = self.key(headers);
         let Some(i) = self.balancer.as_ref().and_then(|b| b.pick(key, &[])) else {
-            return Ok(Box::pin(async {
-                Err("the shadow cluster has no available endpoint".into())
+            return Ok(Box::new(|_| {
+                Box::pin(async { Err("the shadow cluster has no available endpoint".into()) })
             }));
         };
         let endpoint = &self.endpoints()[i];
-        let length = if body.is_end_stream() {
-            Some(0)
-        } else {
-            parts
-                .headers
-                .get(header::CONTENT_LENGTH)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.parse().ok())
+        let lease = match conns {
+            Some(conns) => Some(conns.lease(&endpoint.address).ok_or(Refused)?),
+            None => None,
         };
-        set_framing(&mut parts.headers, &parts.method, length);
-        parts.version = Version::HTTP_11;
-        if let Some(conns) = conns {
-            let lease = conns.lease(&endpoint.address).ok_or(Refused)?;
-            let in_flight = endpoint.state.track();
-            let req = Request::from_parts(parts, body);
-            return Ok(Box::pin(async move {
-                let resp = lease.send(req).await?;
-                Ok(resp.map(move |b| {
-                    b.map_frame(move |f| {
-                        let _held = &in_flight;
-                        f
-                    })
-                    .boxed()
-                }))
-            }));
-        }
-        let target = parts.uri.path_and_query().map_or("/", |p| p.as_str());
-        let uri = Uri::try_from(format!("http://{}{target}", endpoint.address));
         let in_flight = endpoint.state.track();
+        let address = Arc::clone(&endpoint.address);
         let cluster = Arc::clone(self);
-        Ok(Box::pin(async move {
-            parts.uri = uri?;
-            let (resp, _) = cluster
-                .client
-                .send(Request::from_parts(parts, body))
-                .await?;
-            Ok(resp.map(move |b| {
-                b.map_frame(move |f| {
-                    let _held = &in_flight;
-                    f
-                })
-                .boxed()
-            }))
+        Ok(Box::new(move |req: Request<Body>| {
+            let (mut parts, body) = req.into_parts();
+            let length = if body.is_end_stream() {
+                Some(0)
+            } else {
+                parts
+                    .headers
+                    .get(header::CONTENT_LENGTH)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.parse().ok())
+            };
+            set_framing(&mut parts.headers, &parts.method, length);
+            parts.version = Version::HTTP_11;
+            if let Some(lease) = lease {
+                let req = Request::from_parts(parts, body);
+                return Box::pin(async move {
+                    let resp = lease.send(req).await?;
+                    Ok(resp.map(|b| counted(b, in_flight)))
+                }) as MirrorFuture;
+            }
+            let target = parts.uri.path_and_query().map_or("/", |p| p.as_str());
+            let uri = Uri::try_from(format!("http://{address}{target}"));
+            Box::pin(async move {
+                parts.uri = uri?;
+                let (resp, _) = cluster
+                    .client
+                    .send(Request::from_parts(parts, body))
+                    .await?;
+                Ok(resp.map(|b| counted(b, in_flight)))
+            })
         }))
     }
+}
+
+/// A shadow's answer, holding its endpoint's in-flight count until the
+/// body is done.
+fn counted<B>(body: B, in_flight: InFlight) -> Body
+where
+    B: HttpBody<Data = Bytes, Error = BoxError> + Send + Sync + 'static,
+{
+    body.map_frame(move |f| {
+        let _held = &in_flight;
+        f
+    })
+    .boxed()
 }
 
 /// Reads up to 4 KiB of a response that will not be delivered, so a short
