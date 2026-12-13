@@ -2,7 +2,10 @@
 //! the network. Its first front end is Envoy's rate limit service API,
 //! `envoy.service.ratelimit.v3`, whose messages are in [`proto`] and whose
 //! gRPC service is [`rls`], answering from the config files of an
-//! envoyproxy/ratelimit deployment loaded by [`rls_config`].
+//! envoyproxy/ratelimit deployment loaded by [`rls_config`]. [`resp`] is
+//! the wire layer of the Redis front end: RESP2 and RESP3 with
+//! pipelining, bounded buffers and `HELLO` negotiation, over which Redis
+//! limiter clients will ask for decisions.
 //!
 //! # The shared listener
 //!
@@ -79,6 +82,7 @@
 //! timed.
 
 pub mod proto;
+pub mod resp;
 pub mod rls;
 pub mod rls_config;
 
