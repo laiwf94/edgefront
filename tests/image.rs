@@ -292,7 +292,7 @@ async fn the_format_follows_accept_and_each_variant_is_made_once() {
         .await;
     let img = image::load_from_memory(&hinted.body).unwrap();
     assert_eq!(img.width(), 200);
-    assert!(vary(&hinted).contains(&"sec-ch-width".to_string()));
+    assert!(vary(&hinted).iter().any(|v| v == "sec-ch-width"));
 }
 
 /// Summed-area tables, one per function of a pixel pair, of two `width` x
@@ -379,7 +379,7 @@ fn luma(bytes: &[u8]) -> (Vec<f32>, usize, usize) {
     let (w, h) = (img.width() as usize, img.height() as usize);
     let raw = img.as_raw();
     let mut y = Vec::with_capacity(w * h);
-    for p in raw.chunks_exact(3) {
+    for p in raw.as_chunks::<3>().0 {
         y.push(0.299 * f32::from(p[0]) + 0.587 * f32::from(p[1]) + 0.114 * f32::from(p[2]));
     }
     (y, w, h)
