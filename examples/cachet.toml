@@ -36,6 +36,20 @@ queue_limit = 64              # CPU budget: compression jobs at once; past it co
 dictionary_max_bytes = 4194304  # largest response kept as a shared dictionary (Use-As-Dictionary)
 dictionary_max_ttl_secs = 2592000  # 30 days at most, however long it is fresh
 
+# Image variants: a request with width, height, fit, quality, format or dpr
+# in its query gets the cached source resized and converted (AVIF, WebP or
+# JPEG by Accept), each variant cached under its own key. Off by default.
+[cache.images]
+enabled = false
+workers = 0                   # transforms at once; 0 for one per core
+cpu_budget_ms = 200           # a transform over it is refused and the original served
+max_source_pixels = 50000000  # larger sources are served as they are
+max_source_bytes = 33554432   # largest source read when the cache does not hold it
+max_dimension = 8192          # largest output width or height
+avif_quality = 60
+webp_quality = 80
+jpeg_quality = 85
+
 # Not a default: the disk tier is off unless this section is present.
 # [cache.disk]
 # path = "/var/cache/cachet"

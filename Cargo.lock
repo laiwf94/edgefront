@@ -271,6 +271,7 @@ dependencies = [
  "httpdate",
  "hyper",
  "hyper-util",
+ "image",
  "serde",
  "serde_json",
  "sha2",

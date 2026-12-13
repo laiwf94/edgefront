@@ -205,6 +205,9 @@ pub struct CacheConfig {
     pub disk: Option<DiskConfig>,
     /// Compressed variants of stored responses ([`crate::variants`]).
     pub compression: CompressionConfig,
+    /// Image variants: resized and converted images made from cached
+    /// sources ([`crate::media::image`]).
+    pub images: ImagesConfig,
     /// Send `103 Early Hints` from a stored HTML page's preload links
     /// while it is revalidated or fetched again ([`crate::early_hints`]).
     pub early_hints: bool,
@@ -271,6 +274,118 @@ impl CompressionConfig {
     }
 }
 
+/// The `[cache.images]` section: whether requests with image parameters
+/// (`width`, `height`, `fit`, `quality`, `format`, `dpr`) are answered with
+/// the cached source transformed, and the budgets a transform is held to.
+/// Without the `images` feature, `enabled` is refused.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ImagesConfig {
+    pub enabled: bool,
+    /// Transforms that run at once; 0 for one per core.
+    pub workers: usize,
+    /// Transforms that may wait for a worker; past it the original is
+    /// served. Unset, four per worker.
+    pub queue: Option<usize>,
+    /// The most CPU time one transform may use.
+    pub cpu_budget_ms: u64,
+    /// The most pixels a source may have.
+    pub max_source_pixels: u64,
+    /// The largest source read when the cache does not hold it.
+    pub max_source_bytes: usize,
+    /// The largest output width or height.
+    pub max_dimension: u32,
+    /// The quality each format is encoded at when a request gives none.
+    pub avif_quality: u8,
+    pub webp_quality: u8,
+    pub jpeg_quality: u8,
+}
+
+impl Default for ImagesConfig {
+    fn default() -> Self {
+        ImagesConfig {
+            enabled: false,
+            workers: 0,
+            queue: None,
+            cpu_budget_ms: 200,
+            max_source_pixels: 50_000_000,
+            max_source_bytes: 32 << 20,
+            max_dimension: 8192,
+            avif_quality: 60,
+            webp_quality: 80,
+            jpeg_quality: 85,
+        }
+    }
+}
+
+impl ImagesConfig {
+    fn validate(&self) -> Result<(), String> {
+        if self.enabled && !cfg!(feature = "images") {
+            return Err("cache.images needs a build with the images feature".into());
+        }
+        if self.workers > 1024 || self.queue.is_some_and(|q| q > 65_536) {
+            return Err("cache.images.workers must be at most 1024 and queue at most 65536".into());
+        }
+        if !(1..=60_000).contains(&self.cpu_budget_ms) {
+            return Err("cache.images.cpu_budget_ms must be between 1 and 60000".into());
+        }
+        if !(1..=1_000_000_000).contains(&self.max_source_pixels) {
+            return Err("cache.images.max_source_pixels must be between 1 and 1000000000".into());
+        }
+        if !(1..=1 << 30).contains(&self.max_source_bytes) {
+            return Err("cache.images.max_source_bytes must be between 1 and 1 GiB".into());
+        }
+        if !(1..=16_383).contains(&self.max_dimension) {
+            return Err("cache.images.max_dimension must be between 1 and 16383".into());
+        }
+        for (name, q) in [
+            ("avif_quality", self.avif_quality),
+            ("webp_quality", self.webp_quality),
+            ("jpeg_quality", self.jpeg_quality),
+        ] {
+            if !(1..=100).contains(&q) {
+                return Err(format!("cache.images.{name} must be between 1 and 100"));
+            }
+        }
+        Ok(())
+    }
+
+    /// The settings the image pipeline runs with.
+    #[cfg(feature = "images")]
+    pub fn settings(&self) -> crate::media::image::serve::ImageSettings {
+        use crate::media::image::{encode, options, pipeline};
+        let defaults = pipeline::PoolConfig::default();
+        let workers = if self.workers == 0 {
+            defaults.workers
+        } else {
+            self.workers
+        };
+        crate::media::image::serve::ImageSettings {
+            pool: pipeline::PoolConfig {
+                workers,
+                queue: self.queue.unwrap_or(workers * 4),
+            },
+            budget: pipeline::Budget {
+                max_source_pixels: self.max_source_pixels,
+                cpu: Duration::from_millis(self.cpu_budget_ms),
+            },
+            limits: options::Limits {
+                max_dimension: self.max_dimension,
+                max_output_pixels: self.max_source_pixels,
+            },
+            encoder: encode::EncodeConfig {
+                qualities: encode::Qualities {
+                    avif: self.avif_quality,
+                    webp: self.webp_quality,
+                    jpeg: self.jpeg_quality,
+                },
+                ..encode::EncodeConfig::default()
+            },
+            max_source_bytes: self.max_source_bytes,
+        }
+    }
+}
+
 impl Default for CacheConfig {
     fn default() -> Self {
         CacheConfig {
@@ -284,6 +399,7 @@ impl Default for CacheConfig {
             slice_bytes: crate::slice::DEFAULT_SLICE_BYTES,
             disk: None,
             compression: CompressionConfig::default(),
+            images: ImagesConfig::default(),
             early_hints: false,
             routes: Vec::new(),
         }
@@ -737,6 +853,7 @@ impl Config {
         if z.min_bytes == 0 {
             return Err("cache.compression.min_bytes must be positive".into());
         }
+        c.images.validate()?;
         if let Some(d) = &c.disk
             && (d.max_bytes < c.max_object_bytes || d.queue == 0)
         {
@@ -870,6 +987,65 @@ mod tests {
         assert!(c.peers.is_empty());
         assert!(c.validate_secrets(&Secrets::default()).is_ok());
         assert!(Validate::validate(&c).is_ok());
+    }
+
+    #[test]
+    fn images_config_defaults_settings_and_validation() {
+        let c = Config::parse(MINIMAL).unwrap();
+        assert_eq!(c.cache.images, ImagesConfig::default());
+        assert!(!c.cache.images.enabled);
+
+        let text = format!(
+            "{MINIMAL}\n[cache.images]\nenabled = true\nworkers = 3\ncpu_budget_ms = 50\n\
+             max_source_pixels = 1000000\nmax_source_bytes = 4096\nmax_dimension = 2048\n\
+             avif_quality = 40\nwebp_quality = 70\njpeg_quality = 90\n"
+        );
+        #[cfg(not(feature = "images"))]
+        assert!(Config::parse(&text).unwrap_err().contains("images feature"));
+        #[cfg(feature = "images")]
+        {
+            let c = Config::parse(&text).unwrap();
+            let i = &c.cache.images;
+            assert!(i.enabled);
+            let s = i.settings();
+            assert_eq!(s.pool.workers, 3);
+            assert_eq!(s.pool.queue, 12);
+            assert_eq!(s.budget.cpu, Duration::from_millis(50));
+            assert_eq!(s.budget.max_source_pixels, 1_000_000);
+            assert_eq!(s.limits.max_dimension, 2048);
+            assert_eq!(s.limits.max_output_pixels, 1_000_000);
+            assert_eq!(s.encoder.qualities.avif, 40);
+            assert_eq!(s.encoder.qualities.webp, 70);
+            assert_eq!(s.encoder.qualities.jpeg, 90);
+            assert_eq!(s.max_source_bytes, 4096);
+            let auto = ImagesConfig {
+                queue: Some(0),
+                ..ImagesConfig::default()
+            }
+            .settings();
+            assert!(auto.pool.workers >= 1);
+            assert_eq!(auto.pool.queue, 0);
+        }
+
+        for (field, value) in [
+            ("workers", "1025"),
+            ("queue", "65537"),
+            ("cpu_budget_ms", "0"),
+            ("cpu_budget_ms", "60001"),
+            ("max_source_pixels", "0"),
+            ("max_source_bytes", "0"),
+            ("max_dimension", "0"),
+            ("max_dimension", "16384"),
+            ("avif_quality", "0"),
+            ("webp_quality", "101"),
+            ("jpeg_quality", "0"),
+        ] {
+            let text = format!("{MINIMAL}\n[cache.images]\n{field} = {value}\n");
+            let err = Config::parse(&text).unwrap_err();
+            assert!(err.contains(field), "{field}: {err}");
+        }
+        let text = format!("{MINIMAL}\n[cache.images]\nwidth = 3\n");
+        assert!(Config::parse(&text).is_err());
     }
 
     #[test]

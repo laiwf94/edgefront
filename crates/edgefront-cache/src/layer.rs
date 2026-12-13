@@ -38,6 +38,12 @@
 //! while the layer refreshes it upstream in the background
 //! ([`Decision::Refresh`]), one refresh per URL at a time.
 //!
+//! With [`LayerSettings::images`], a request whose server split image
+//! parameters off its target is answered with a variant of the source:
+//! from the store when it was made before, otherwise made from the source,
+//! which goes through the phases above, and stored under its own key
+//! (`images`, the layer's image path).
+//!
 //! The request ID and the forwarding headers belong to the server. `Via`
 //! does too, except on responses that pass through the cache unstored,
 //! which get [`LayerSettings::via`] when it is set.
@@ -73,6 +79,9 @@ use crate::slice::{self, Layout, Progress, SLICES, Slicer};
 use crate::store::Cache;
 use crate::variants::{self, CompressionSettings, Compressor};
 use edgefront_core::interim::Interim;
+
+#[cfg(feature = "images")]
+mod images;
 
 /// Wall-clock time, replaceable in tests.
 pub trait Clock: Send + Sync {
@@ -214,6 +223,13 @@ pub struct LayerSettings {
     /// Send `103 Early Hints` from a stored HTML page's preload links
     /// while it is fetched or revalidated ([`crate::early_hints`]).
     pub early_hints: bool,
+    /// Serve image variants with this pipeline: requests whose server
+    /// split their image parameters off
+    /// ([`crate::media::image::serve::Images::split`]) are answered with
+    /// the transformed source, cached under its own key. `None` serves
+    /// every request as it is.
+    #[cfg(feature = "images")]
+    pub images: Option<Arc<crate::media::image::serve::Images>>,
 }
 
 impl Default for LayerSettings {
@@ -225,6 +241,8 @@ impl Default for LayerSettings {
             compression: CompressionSettings::default(),
             dictionaries: DictionarySettings::default(),
             early_hints: false,
+            #[cfg(feature = "images")]
+            images: None,
         }
     }
 }
@@ -258,6 +276,12 @@ struct Shared {
     compressor: Arc<Compressor>,
     dictionaries: Arc<Dictionaries>,
     early_hints: bool,
+    /// The image pipeline, when the layer serves image variants.
+    #[cfg(feature = "images")]
+    images: Option<Arc<crate::media::image::serve::Images>>,
+    /// Image transforms under way, by variant key.
+    #[cfg(feature = "images")]
+    image_flights: Arc<Collapser<images::Stored>>,
 }
 
 /// What a leading fill got from upstream, as its followers see it.
@@ -328,6 +352,10 @@ impl CacheLayer {
                 compressor: Arc::new(Compressor::new(settings.compression)),
                 dictionaries: Arc::new(Dictionaries::new(settings.dictionaries)),
                 early_hints: settings.early_hints,
+                #[cfg(feature = "images")]
+                images: settings.images,
+                #[cfg(feature = "images")]
+                image_flights: Arc::default(),
             }),
         })
     }
@@ -548,6 +576,27 @@ impl Shared {
     }
 
     async fn request(self: &Arc<Self>, req: RequestHead<'_>) -> Decision {
+        #[cfg(feature = "images")]
+        if let Some(images) = &self.images
+            && let Some(image) = req
+                .extensions
+                .get::<crate::media::image::serve::ImageRequest>()
+            && let Some(policy) = self.policies.get(req.route)
+        {
+            let image = image.clone();
+            return images::request(self, images, image, policy, req).await;
+        }
+        self.source_request(req, false).await
+    }
+
+    /// The request phase for the URL as it is. With `whole`, a body is
+    /// read whole and stored before the response goes on, as an image
+    /// transform needs the stored source.
+    pub(crate) async fn source_request(
+        self: &Arc<Self>,
+        req: RequestHead<'_>,
+        whole: bool,
+    ) -> Decision {
         let Some(policy) = self.policies.get(req.route) else {
             return Decision::Forward(None);
         };
@@ -671,6 +720,7 @@ impl Shared {
                 failure: None,
                 lead,
                 manifest: slice_fetch.as_ref().map(|(obj, _)| obj.clone()),
+                whole,
             })
         };
         if let Some(obj) = swr {
@@ -718,6 +768,7 @@ impl Shared {
                 req_cc: &req_cc,
                 stored: stored.as_ref(),
                 fwd,
+                whole,
             };
             return match follower.answer(fetched).await {
                 Some(resp) => Decision::Respond(resp),
@@ -915,6 +966,8 @@ struct Follower<'a> {
     req_cc: &'a CacheControl,
     stored: Option<&'a Arc<CachedObject>>,
     fwd: &'static str,
+    /// Wait for the whole object rather than read a stream.
+    whole: bool,
 }
 
 impl Follower<'_> {
@@ -923,7 +976,10 @@ impl Follower<'_> {
     async fn answer(&self, fetched: Fetched) -> Option<Response<Body>> {
         let fetched = match fetched {
             Fetched::Streaming { head, fill } => {
-                if !needs_whole(self.client_headers) && head.selected_by(self.client_headers) {
+                if !self.whole
+                    && !needs_whole(self.client_headers)
+                    && head.selected_by(self.client_headers)
+                {
                     let now = self.shared.clock.now();
                     let len = fill.expected().unwrap_or(0);
                     let mut resp = streamed(&head, &fill, len, now);
@@ -1127,6 +1183,9 @@ struct Fill {
     lead: Option<Lead<Fetched>>,
     /// The manifest whose missing slices this fill fetches, if it does.
     manifest: Option<Arc<CachedObject>>,
+    /// Read the body whole before answering, never streaming it: the
+    /// source of an image transform, which needs the stored object.
+    whole: bool,
 }
 
 impl Fill {
@@ -1316,6 +1375,7 @@ impl Fill {
         }
         if let Some(len) = declared
             && len > STREAM_ABOVE
+            && !self.whole
             && !needs_whole(&self.client_headers)
         {
             return self.stream(parts, body, len, &resp_cc);

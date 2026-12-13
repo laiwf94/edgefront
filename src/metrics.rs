@@ -3,6 +3,7 @@
 //! helpers in `edgefront_core::metrics`.
 
 use std::fmt::Write as _;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -48,7 +49,7 @@ pub struct Metrics {
     pub gossip_rejected: AtomicU64,
     pub latency: Histogram,
     /// The image pipeline's transforms and refusals.
-    pub images: ImageMetrics,
+    pub images: Arc<ImageMetrics>,
 }
 
 /// The cache layer's events, counted.

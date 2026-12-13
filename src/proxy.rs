@@ -46,6 +46,7 @@ use crate::origin::{OriginError, OriginPool, OutBody, Outbound};
 use crate::purge::PurgeTarget;
 use crate::respond::{Body, BoxError, text};
 use crate::store::Cache;
+use edgefront_cache::media::image::serve::{ImageSettings, Images};
 use edgefront_cache::tier::peer::{self, HOP};
 use edgefront_cache::tier::{Next, Tier, Transient};
 
@@ -87,6 +88,10 @@ pub struct ProxySettings {
     pub dictionaries: edgefront_cache::dictionary::DictionarySettings,
     /// Send 103 Early Hints from stored HTML's preload links.
     pub early_hints: bool,
+    /// Answer requests with image parameters with transformed variants of
+    /// the cached source ([`edgefront_cache::media::image`]); `None`
+    /// passes the parameters to the origin like any other.
+    pub images: Option<ImageSettings>,
 }
 
 impl Default for ProxySettings {
@@ -102,6 +107,7 @@ impl Default for ProxySettings {
             compression: Default::default(),
             dictionaries: Default::default(),
             early_hints: false,
+            images: None,
         }
     }
 }
@@ -111,6 +117,8 @@ pub struct Proxy {
     pub pool: Arc<OriginPool>,
     pub metrics: Arc<Metrics>,
     layer: Arc<CacheLayer>,
+    /// The image pipeline, when the node serves image variants.
+    images: Option<Arc<Images>>,
     settings: ProxySettings,
     via: HeaderValue,
     cache_name: String,
@@ -145,6 +153,9 @@ impl Proxy {
             .expect("token is a valid header value");
         let cache = Arc::new(cache);
         let metrics = Arc::new(Metrics::default());
+        let images = settings
+            .images
+            .map(|s| Arc::new(Images::new(s, metrics.images.clone())));
         // One route, every request on it, with the store's own limits:
         // `store_limited` holds variants to the store's maximum.
         let policy = RoutePolicy {
@@ -168,6 +179,7 @@ impl Proxy {
                 compression: settings.compression.clone(),
                 dictionaries: settings.dictionaries.clone(),
                 early_hints: settings.early_hints,
+                images: images.clone(),
             },
             clock,
             metrics.clone(),
@@ -177,6 +189,7 @@ impl Proxy {
             pool,
             metrics,
             layer,
+            images,
             settings,
             via,
             cache_name,
@@ -292,6 +305,20 @@ impl Proxy {
             );
         }
         let mut req = req;
+        // Image parameters are the cache's, not the origin's: the source
+        // is fetched and cached under its URL without them.
+        if let Some(images) = &self.images
+            && let Err(e) = images.split(&mut req)
+        {
+            let mut resp = self.error(
+                StatusCode::BAD_REQUEST,
+                "invalid image options\n",
+                "detail=image-options",
+            );
+            *resp.body_mut() = edgefront_core::body::full(format!("invalid image options: {e}\n"));
+            resp.headers_mut().remove(header::CONTENT_LENGTH);
+            return resp;
+        }
         if let Some(link) = self.tier.get() {
             self.tier_observe(link, &mut req).await;
         }

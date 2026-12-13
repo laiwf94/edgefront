@@ -11,6 +11,8 @@
 //! output is cached under, once per distinct output, and the tag that lets a
 //! purge of the source remove every output made from it, and [`metrics`]
 //! counts the transforms made and refused for the server's `/metrics`.
+//! [`serve`] is what a server sets up for the cache layer to answer image
+//! requests with variants ([`crate::layer`]'s image path).
 
 #[cfg(feature = "images")]
 pub mod encode;
@@ -19,3 +21,5 @@ pub mod metrics;
 pub mod options;
 #[cfg(feature = "images")]
 pub mod pipeline;
+#[cfg(feature = "images")]
+pub mod serve;

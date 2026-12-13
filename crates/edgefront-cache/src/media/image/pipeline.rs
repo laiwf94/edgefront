@@ -1326,17 +1326,28 @@ mod tests {
             cpu: Duration::from_nanos(1),
             ..Budget::default()
         });
-        let r = p.transform_blocking(&jpeg(&bands(1024, 1024)), &options("width=100"));
-        let Err(Refusal::CpuBudget {
-            stage,
-            spent,
-            budget,
-        }) = r
-        else {
-            panic!("{r:?}");
-        };
-        assert_eq!(stage, Stage::Decode);
-        assert!(spent > budget);
+        // The clock moves at the scheduler's tick, so the source takes
+        // several ticks to decode, even with the decoder optimised, and the
+        // check is retried in case the decode still lands inside one.
+        let source = jpeg(&bands(2048, 2048));
+        let mut refused_at_decode = false;
+        for _ in 0..5 {
+            let r = p.transform_blocking(&source, &options("width=100"));
+            let Err(Refusal::CpuBudget {
+                stage,
+                spent,
+                budget,
+            }) = r
+            else {
+                panic!("{r:?}");
+            };
+            assert!(spent > budget);
+            if stage == Stage::Decode {
+                refused_at_decode = true;
+                break;
+            }
+        }
+        assert!(refused_at_decode);
 
         // A budget a small source's decode fits in and enlarging it to
         // 2,000 x 2,000 does not. The clock is read at the scheduler's

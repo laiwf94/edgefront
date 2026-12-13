@@ -153,6 +153,8 @@ tokio.workspace = true
 [dev-dependencies]
 criterion.workspace = true
 edgefront-proxy.workspace = true
+# Decodes what the image tests get back, to check sizes and measure SSIM.
+image.workspace = true
 
 [[bench]]
 name = "hit_path"
@@ -174,6 +176,24 @@ workspace = true
 opt-level = 3
 
 [profile.dev.package.libwebp-sys]
+opt-level = 3
+
+# The decoders and the resizer too, for the image tests that go through the
+# whole pipeline on real-sized fixtures (tests/image.rs): unoptimised, a
+# 1,600 pixel JPEG takes most of a second to decode.
+[profile.dev.package.zune-jpeg]
+opt-level = 3
+
+[profile.dev.package.png]
+opt-level = 3
+
+[profile.dev.package.image-webp]
+opt-level = 3
+
+[profile.dev.package.fast_image_resize]
+opt-level = 3
+
+[profile.dev.package.image]
 opt-level = 3
 
 [profile.release]

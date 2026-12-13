@@ -78,6 +78,11 @@ impl Settings for Config {
             compression: self.cache.compression.settings(),
             dictionaries: self.cache.compression.dictionaries(),
             early_hints: self.cache.early_hints,
+            images: self
+                .cache
+                .images
+                .enabled
+                .then(|| self.cache.images.settings()),
         }
     }
 }
@@ -110,6 +115,14 @@ mod tests {
         assert_eq!(cache.purge_log, 4096);
         assert!(cache.disk.is_none());
         assert_eq!(c.gossip_settings().queue, 1024);
+        assert!(c.proxy_settings().images.is_none());
+        let images = format!("{MINIMAL}\n[cache.images]\nenabled = true\ncpu_budget_ms = 75\n");
+        let images = Config::parse(&images)
+            .unwrap()
+            .proxy_settings()
+            .images
+            .unwrap();
+        assert_eq!(images.budget.cpu, Duration::from_millis(75));
     }
 
     #[test]
