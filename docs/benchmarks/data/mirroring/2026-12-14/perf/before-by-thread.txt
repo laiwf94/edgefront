@@ -1,0 +1,23 @@
+# To display the perf.data header info, please use --header/--header-only options.
+#
+#
+# Total Lost Samples: 0
+#
+# Samples: 21K of event 'cpu-clock'
+# Event count (approx.): 7167378780
+#
+# Overhead       Samples  Command          Shared Object    
+# ........  ............  ...............  .................
+#
+    47.68%         10249  tokio-rt-worker  [kernel.kallsyms]
+    22.31%          4796  tokio-rt-worker  edgefront        
+    13.45%          2892  edgefront-mirro  [kernel.kallsyms]
+     7.82%          1680  tokio-rt-worker  libc.so.6        
+     5.54%          1191  edgefront-mirro  edgefront        
+     2.16%           464  edgefront-mirro  libc.so.6        
+     0.71%           153  tokio-rt-worker  [vdso]           
+     0.18%            38  tokio-rt-worker  libm.so.6        
+     0.15%            32  edgefront-mirro  [vdso]           
+#
+# (Cannot load tips.txt file, please install perf!)
+#

@@ -150,7 +150,7 @@ use crate::forwarded;
 use crate::grpc;
 use crate::health::{self, Checker};
 use crate::mirror::{
-    Mirror, MirrorCounts, MirrorFuture, MirrorPolicy, MirrorTarget, Refused, Reserved, Tee,
+    Mirror, MirrorCounts, MirrorFuture, MirrorPolicy, MirrorTarget, Refused, Reserved, Spawn, Tee,
 };
 use crate::outlier::Detector;
 use crate::path::RequestTarget;
@@ -561,8 +561,9 @@ impl MirrorTarget for ShadowCluster {
     /// connections too. An HTTP/2 copy stays beside the primaries: its
     /// stream rides the cluster's pooled connections, which a copy may
     /// open, and those connections belong on the workers.
-    fn runtime(&self) -> Option<tokio::runtime::Handle> {
-        self.conns.as_ref().and_then(|_| shadow::copies())
+    fn runtime(&self) -> Option<&dyn Spawn> {
+        self.conns.as_ref()?;
+        shadow::copies().map(|c| c as &dyn Spawn)
     }
 }
 

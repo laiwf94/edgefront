@@ -171,11 +171,27 @@ pub trait MirrorTarget: Send + Sync + 'static {
         Duration::ZERO
     }
 
-    /// The runtime the copy's task runs on: sending it, reading its
-    /// answer and lingering. `None` runs it on the runtime that called
+    /// Where the copy's task runs: sending it, reading its answer and
+    /// lingering. `None` runs it on the runtime that called
     /// [`Mirror::tee`], beside the primaries.
-    fn runtime(&self) -> Option<Handle> {
+    fn runtime(&self) -> Option<&dyn Spawn> {
         None
+    }
+}
+
+/// A copy's task, boxed to cross to the runtime it runs on.
+pub type CopyTask = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// A runtime a [`MirrorTarget`] runs its copies on.
+pub trait Spawn: Send + Sync {
+    /// Runs `task`, a copy whose time runs out at `deadline`. It must
+    /// not wait, and the task must start well before the deadline.
+    fn spawn(&self, task: CopyTask, deadline: tokio::time::Instant);
+}
+
+impl Spawn for Handle {
+    fn spawn(&self, task: CopyTask, _: tokio::time::Instant) {
+        drop(Handle::spawn(self, task));
     }
 }
 
@@ -443,7 +459,7 @@ impl Mirror {
             }
         };
         match self.target.runtime() {
-            Some(rt) => drop(rt.spawn(task)),
+            Some(rt) => rt.spawn(Box::pin(task), deadline),
             None => drop(tokio::spawn(task)),
         }
         req
@@ -1468,8 +1484,8 @@ mod tests {
             }))
         }
 
-        fn runtime(&self) -> Option<Handle> {
-            Some(self.rt.clone())
+        fn runtime(&self) -> Option<&dyn Spawn> {
+            Some(&self.rt)
         }
     }
 
