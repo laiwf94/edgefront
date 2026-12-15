@@ -1,0 +1,72 @@
+# Both cuts (also the hand-over: the mirror thread stays awake), against 3520076
+after-10-1.data: workers 17395, under tee 55, mirror thread 728
+after-10-2.data: workers 17541, under tee 72, mirror thread 750
+after-10-3.data: workers 16396, under tee 73, mirror thread 690
+after-10-4.data: workers 16064, under tee 51, mirror thread 600
+after-100-1.data: workers 17938, under tee 423, mirror thread 2978
+after-100-2.data: workers 17239, under tee 402, mirror thread 2607
+after-100-3.data: workers 16756, under tee 394, mirror thread 2288
+after-100-4.data: workers 17679, under tee 386, mirror thread 2573
+before-10-1.data: workers 15945, under tee 175, mirror thread 556
+before-10-2.data: workers 17786, under tee 190, mirror thread 716
+before-10-3.data: workers 17334, under tee 178, mirror thread 674
+before-10-4.data: workers 16742, under tee 168, mirror thread 653
+before-100-1.data: workers 16218, under tee 494, mirror thread 2435
+before-100-2.data: workers 17726, under tee 550, mirror thread 2696
+before-100-3.data: workers 16695, under tee 523, mirror thread 2522
+before-100-4.data: workers 17929, under tee 543, mirror thread 3026
+
+| build | mirrored | workers (samples) | under tee (samples) | under tee (ns a request) | mirror thread (samples) |
+|---|---:|---|---|---:|---|
+| before | 10% | 15945, 17786, 17334, 16742 | 175, 190, 178, 168 | 1177 | 556, 716, 674, 653 |
+| after | 10% | 17395, 17541, 16396, 16064 | 55, 72, 73, 51 | 423 | 728, 750, 690, 600 |
+| before | 100% | 16218, 17726, 16695, 17929 | 494, 550, 523, 543 | 3555 | 2435, 2696, 2522, 3026 |
+| after | 100% | 17938, 17239, 16756, 17679 | 423, 402, 394, 386 | 2654 | 2978, 2607, 2288, 2573 |
+
+before, 10%: under tee, by the function it called (all runs)
+    305  SOXRrf_5tokio7runtime4task5waker11wake_by_val
+    134  (tee itself)
+     88  _NtCsgWbs2YsKg3O_15edgefront_proxy6serverNtB5_13ShadowClusterNtNtB7_6mirror12MirrorTarget7reserve
+     42  xuMeBx_4http3uriNtB2_3Uri11from_shared
+     33  malloc
+     27  YsKg3O_15edgefront_proxy6mirror13shadowed_host
+     18  _NtCsgWbs2YsKg3O_15edgefront_proxy6shadowNtB5_6CopiesNtNtB7_6mirror5Spawn5spawn
+     11  d9CVNmLh_4core3ptr9drop_glueNtNtNtCsLHG9xuMeBx_4http6header3map9HeaderMapECsgWbs2YsKg3O_15edgefront_proxy
+      9  cfree@GLIBC_2.2.5
+      4  d9CVNmLh_4core3ptr9drop_glueSINtNtNtCsLHG9xuMeBx_4http6header3map6BucketNtNtBH_5value11HeaderValueEECsgWbs2YsKg3O_15edgefront_proxy
+
+after, 10%: under tee, by the function it called (all runs)
+     94  _NtCsgWbs2YsKg3O_15edgefront_proxy6serverNtB5_13ShadowClusterNtNtB7_6mirror12MirrorTarget7reserve
+     87  (tee itself)
+     15  malloc
+     14  YsKg3O_15edgefront_proxy6mirror13shadowed_host
+     10  _NtCsgWbs2YsKg3O_15edgefront_proxy6shadowNtB5_6CopiesNtNtB7_6mirror5Spawn5spawn
+      5  xuMeBx_4http3uriNtB2_3Uri11from_shared
+      4  xuMeBx_4http6header5valueNtB2_11HeaderValue11from_shared
+      4  _NtNtCsLHG9xuMeBx_4http6header3mapNtB6_9HeaderMap3getNtNtB8_4name10HeaderNameECsgWbs2YsKg3O_15edgefront_proxy
+      4  xuMeBx_4http3uriNtB5_3UriNtNtCscI6d9CVNmLh_4core5clone5Clone5clone
+      2  xuMeBx_4http3uri4pathNtB2_12PathAndQuery11from_shared
+
+before, 100%: under tee, by the function it called (all runs)
+    743  _NtCsgWbs2YsKg3O_15edgefront_proxy6serverNtB5_13ShadowClusterNtNtB7_6mirror12MirrorTarget7reserve
+    276  (tee itself)
+    270  SOXRrf_5tokio7runtime4task5waker11wake_by_val
+    238  YsKg3O_15edgefront_proxy6mirror13shadowed_host
+    199  malloc
+    130  _NtCsgWbs2YsKg3O_15edgefront_proxy6shadowNtB5_6CopiesNtNtB7_6mirror5Spawn5spawn
+     40  xuMeBx_4http3uriNtB2_3Uri11from_shared
+     37  xuMeBx_4http3uriNtB5_3UriNtNtCscI6d9CVNmLh_4core5clone5Clone5clone
+     32  MmQE7z5fx_5bytes5bytes21promotable_even_clone
+     20  MmQE7z5fx_5bytes5bytesNtB2_5Bytes15copy_from_slice
+
+after, 100%: under tee, by the function it called (all runs)
+    703  _NtCsgWbs2YsKg3O_15edgefront_proxy6serverNtB5_13ShadowClusterNtNtB7_6mirror12MirrorTarget7reserve
+    274  (tee itself)
+    159  malloc
+    118  _NtCsgWbs2YsKg3O_15edgefront_proxy6shadowNtB5_6CopiesNtNtB7_6mirror5Spawn5spawn
+    103  YsKg3O_15edgefront_proxy6mirror13shadowed_host
+     72  xuMeBx_4http3uriNtB2_3Uri11from_shared
+     35  xuMeBx_4http3uriNtB5_3UriNtNtCscI6d9CVNmLh_4core5clone5Clone5clone
+     24  MmQE7z5fx_5bytes5bytes21promotable_even_clone
+     17  xuMeBx_4http6header5valueNtB2_11HeaderValue11from_shared
+     11  _NtNtCsLHG9xuMeBx_4http6header3mapNtB6_9HeaderMap11try_insert2NtNtB8_4name10HeaderNameECsgWbs2YsKg3O_15edgefront_proxy

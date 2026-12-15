@@ -1,0 +1,72 @@
+# The first cut alone (sampling first, shadowed host in one buffer), against 3520076
+after-10-1.data: workers 19300, under tee 144, mirror thread 777
+after-10-2.data: workers 18648, under tee 140, mirror thread 792
+after-10-3.data: workers 17017, under tee 125, mirror thread 622
+after-10-4.data: workers 16719, under tee 143, mirror thread 650
+after-100-1.data: workers 17861, under tee 515, mirror thread 3028
+after-100-2.data: workers 17037, under tee 433, mirror thread 2489
+after-100-3.data: workers 17283, under tee 451, mirror thread 2411
+after-100-4.data: workers 16603, under tee 490, mirror thread 2562
+before-10-1.data: workers 16740, under tee 165, mirror thread 632
+before-10-2.data: workers 17751, under tee 186, mirror thread 670
+before-10-3.data: workers 19772, under tee 242, mirror thread 824
+before-10-4.data: workers 15979, under tee 182, mirror thread 581
+before-100-1.data: workers 18837, under tee 578, mirror thread 3088
+before-100-2.data: workers 20076, under tee 613, mirror thread 3175
+before-100-3.data: workers 17389, under tee 494, mirror thread 2587
+before-100-4.data: workers 17909, under tee 562, mirror thread 2877
+
+| build | mirrored | workers (samples) | under tee (samples) | under tee (ns a request) | mirror thread (samples) |
+|---|---:|---|---|---:|---|
+| before | 10% | 16740, 17751, 19772, 15979 | 165, 186, 242, 182 | 1227 | 632, 670, 824, 581 |
+| after | 10% | 19300, 18648, 17017, 16719 | 144, 140, 125, 143 | 944 | 777, 792, 622, 650 |
+| before | 100% | 18837, 20076, 17389, 17909 | 578, 613, 494, 562 | 3801 | 3088, 3175, 2587, 2877 |
+| after | 100% | 17861, 17037, 17283, 16603 | 515, 433, 451, 490 | 3138 | 3028, 2489, 2411, 2562 |
+
+before, 10%: under tee, by the function it called (all runs)
+    315  SOXRrf_5tokio7runtime4task5waker11wake_by_val
+    142  (tee itself)
+    108  _NtCsgWbs2YsKg3O_15edgefront_proxy6serverNtB5_13ShadowClusterNtNtB7_6mirror12MirrorTarget7reserve
+     45  xuMeBx_4http3uriNtB2_3Uri11from_shared
+     40  YsKg3O_15edgefront_proxy6mirror13shadowed_host
+     32  malloc
+     25  _NtCsgWbs2YsKg3O_15edgefront_proxy6shadowNtB5_6CopiesNtNtB7_6mirror5Spawn5spawn
+     10  d9CVNmLh_4core3ptr9drop_glueNtNtNtCsLHG9xuMeBx_4http6header3map9HeaderMapECsgWbs2YsKg3O_15edgefront_proxy
+      7  cfree@GLIBC_2.2.5
+      6  MmQE7z5fx_5bytes5bytesNtB2_5Bytes15copy_from_slice
+
+after, 10%: under tee, by the function it called (all runs)
+    301  SOXRrf_5tokio7runtime4task5waker11wake_by_val
+     85  _NtCsgWbs2YsKg3O_15edgefront_proxy6serverNtB5_13ShadowClusterNtNtB7_6mirror12MirrorTarget7reserve
+     70  (tee itself)
+     20  _NtCsgWbs2YsKg3O_15edgefront_proxy6shadowNtB5_6CopiesNtNtB7_6mirror5Spawn5spawn
+     16  YsKg3O_15edgefront_proxy6mirror13shadowed_host
+     12  malloc
+      6  _NtNtCsLHG9xuMeBx_4http6header3mapNtB6_9HeaderMap11try_insert2NtNtB8_4name10HeaderNameECsgWbs2YsKg3O_15edgefront_proxy
+      6  xuMeBx_4http3uriNtB2_3Uri11from_shared
+      5  _NtNtNtCsaGwF2SOXRrf_5tokio7runtime9scheduler14current_threadINtNtCs40k4W9msRzi_5alloc4sync3ArcNtB5_6HandleENtNtB9_4task8Schedule8schedule
+      4  _NtNtCsaGwF2SOXRrf_5tokio4sync6notifyNtB5_6Notify20notify_with_strategy
+
+before, 100%: under tee, by the function it called (all runs)
+    754  _NtCsgWbs2YsKg3O_15edgefront_proxy6serverNtB5_13ShadowClusterNtNtB7_6mirror12MirrorTarget7reserve
+    311  SOXRrf_5tokio7runtime4task5waker11wake_by_val
+    280  (tee itself)
+    270  YsKg3O_15edgefront_proxy6mirror13shadowed_host
+    179  malloc
+    127  _NtCsgWbs2YsKg3O_15edgefront_proxy6shadowNtB5_6CopiesNtNtB7_6mirror5Spawn5spawn
+     55  xuMeBx_4http3uriNtB2_3Uri11from_shared
+     42  xuMeBx_4http3uriNtB5_3UriNtNtCscI6d9CVNmLh_4core5clone5Clone5clone
+     31  MmQE7z5fx_5bytes5bytes21promotable_even_clone
+     26  MmQE7z5fx_5bytes5bytesNtB2_5Bytes15copy_from_slice
+
+after, 100%: under tee, by the function it called (all runs)
+    648  _NtCsgWbs2YsKg3O_15edgefront_proxy6serverNtB5_13ShadowClusterNtNtB7_6mirror12MirrorTarget7reserve
+    317  SOXRrf_5tokio7runtime4task5waker11wake_by_val
+    274  (tee itself)
+    126  malloc
+    123  _NtCsgWbs2YsKg3O_15edgefront_proxy6shadowNtB5_6CopiesNtNtB7_6mirror5Spawn5spawn
+    101  YsKg3O_15edgefront_proxy6mirror13shadowed_host
+     48  xuMeBx_4http3uriNtB2_3Uri11from_shared
+     39  xuMeBx_4http3uriNtB5_3UriNtNtCscI6d9CVNmLh_4core5clone5Clone5clone
+     22  MmQE7z5fx_5bytes5bytes21promotable_even_clone
+     20  _NtNtCsLHG9xuMeBx_4http6header3mapNtB6_9HeaderMap11try_insert2NtNtB8_4name10HeaderNameECsgWbs2YsKg3O_15edgefront_proxy

@@ -1,0 +1,20 @@
+# The workers' share of a copy (#98, 15 December): a baseline, then 10% mirrored
+# to a shadow that answers at once, which record.sh profiles with call
+# graphs for 10 s after 4 s. run.sh takes turns between the builds.
+name = "workers-10"
+rate = 5000.0
+connections = 64
+warmup_s = 3.0
+duration_s = 15.0
+runs = 1
+object_bytes = 1024
+shadow_delay_ms = 0
+mirror_timeout_ms = 250
+max_in_flight = 4096
+
+[[modes]]
+name = "no mirror"
+
+[[modes]]
+name = "fast shadow, 10%"
+sample_per_million = 100000

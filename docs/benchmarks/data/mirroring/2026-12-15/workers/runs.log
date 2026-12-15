@@ -1,0 +1,32 @@
+before 1 round 1 no mirror: p50 120 us, p99 3443 us, p99.9 5837 us, 0 failed, 0.000 copies per request
+before 1 round 1 fast shadow, 10%: p50 120 us, p99 404 us, p99.9 3963 us, 0 failed, 0.098 copies per request
+before 1 round 1 no mirror: p50 119 us, p99 3754 us, p99.9 7467 us, 0 failed, 0.000 copies per request
+before 1 round 1 fast shadow, 100%: p50 127 us, p99 465 us, p99.9 4514 us, 0 failed, 1.000 copies per request
+after 1 round 1 no mirror: p50 120 us, p99 4411 us, p99.9 7954 us, 0 failed, 0.000 copies per request
+after 1 round 1 fast shadow, 10%: p50 132 us, p99 667 us, p99.9 4202 us, 0 failed, 0.102 copies per request
+after 1 round 1 no mirror: p50 113 us, p99 3574 us, p99.9 6738 us, 0 failed, 0.000 copies per request
+after 1 round 1 fast shadow, 100%: p50 137 us, p99 796 us, p99.9 3797 us, 0 failed, 1.000 copies per request
+after 2 round 1 no mirror: p50 119 us, p99 3475 us, p99.9 6246 us, 0 failed, 0.000 copies per request
+after 2 round 1 fast shadow, 10%: p50 132 us, p99 1186 us, p99.9 4526 us, 0 failed, 0.100 copies per request
+after 2 round 1 no mirror: p50 126 us, p99 3406 us, p99.9 6111 us, 0 failed, 0.000 copies per request
+after 2 round 1 fast shadow, 100%: p50 133 us, p99 977 us, p99.9 4219 us, 0 failed, 1.000 copies per request
+before 2 round 1 no mirror: p50 114 us, p99 3168 us, p99.9 6423 us, 0 failed, 0.000 copies per request
+before 2 round 1 fast shadow, 10%: p50 132 us, p99 932 us, p99.9 4506 us, 0 failed, 0.101 copies per request
+before 2 round 1 no mirror: p50 122 us, p99 2963 us, p99.9 5800 us, 0 failed, 0.000 copies per request
+before 2 round 1 fast shadow, 100%: p50 138 us, p99 1083 us, p99.9 4968 us, 0 failed, 1.000 copies per request
+before 3 round 1 no mirror: p50 121 us, p99 3373 us, p99.9 6689 us, 0 failed, 0.000 copies per request
+before 3 round 1 fast shadow, 10%: p50 130 us, p99 656 us, p99.9 4096 us, 0 failed, 0.100 copies per request
+before 3 round 1 no mirror: p50 115 us, p99 3553 us, p99.9 7066 us, 0 failed, 0.000 copies per request
+before 3 round 1 fast shadow, 100%: p50 135 us, p99 689 us, p99.9 4329 us, 0 failed, 1.000 copies per request
+after 3 round 1 no mirror: p50 125 us, p99 3713 us, p99.9 7422 us, 0 failed, 0.000 copies per request
+after 3 round 1 fast shadow, 10%: p50 127 us, p99 834 us, p99.9 4813 us, 0 failed, 0.101 copies per request
+after 3 round 1 no mirror: p50 122 us, p99 4436 us, p99.9 7864 us, 0 failed, 0.000 copies per request
+after 3 round 1 fast shadow, 100%: p50 134 us, p99 773 us, p99.9 4252 us, 0 failed, 1.000 copies per request
+after 4 round 1 no mirror: p50 125 us, p99 3619 us, p99.9 6857 us, 0 failed, 0.000 copies per request
+after 4 round 1 fast shadow, 10%: p50 125 us, p99 733 us, p99.9 4035 us, 0 failed, 0.100 copies per request
+after 4 round 1 no mirror: p50 127 us, p99 3783 us, p99.9 7541 us, 0 failed, 0.000 copies per request
+after 4 round 1 fast shadow, 100%: p50 132 us, p99 984 us, p99.9 4059 us, 0 failed, 1.000 copies per request
+before 4 round 1 no mirror: p50 116 us, p99 3324 us, p99.9 6103 us, 0 failed, 0.000 copies per request
+before 4 round 1 fast shadow, 10%: p50 122 us, p99 440 us, p99.9 3920 us, 0 failed, 0.100 copies per request
+before 4 round 1 no mirror: p50 110 us, p99 3746 us, p99.9 6672 us, 0 failed, 0.000 copies per request
+before 4 round 1 fast shadow, 100%: p50 136 us, p99 1015 us, p99.9 4301 us, 0 failed, 1.000 copies per request

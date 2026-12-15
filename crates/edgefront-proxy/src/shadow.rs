@@ -39,7 +39,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -79,6 +79,13 @@ pub const GATHER: Duration = Duration::from_millis(1);
 /// copy's time.
 pub const GATHER_FLOOR: Duration = Duration::from_millis(50);
 
+/// How long the mirror's thread keeps gathering, one [`GATHER`] after
+/// another, once copies stop arriving. While it does, a copy handed over
+/// joins the next gather without waking it, so a steady stream of copies
+/// costs the primaries' workers no wake-ups, and an idle proxy's thread
+/// sleeps until the next copy.
+pub const STAY_AWAKE: Duration = Duration::from_millis(10);
+
 /// The runtime every mirror's copies to an HTTP/1.1 shadow run on: a
 /// single-threaded runtime on a thread of its own ([`COPIES_THREAD`]),
 /// started on first use and kept for the life of the process. `None`
@@ -95,12 +102,15 @@ pub const GATHER_FLOOR: Duration = Duration::from_millis(50);
 /// start with it, so the thread wakes, and sleeps again, once for a few
 /// copies rather than once for each. Waking and sleeping cost a copy
 /// more than its own user-space work ([docs/benchmarks/mirroring.md]).
+/// The thread then keeps gathering for [`STAY_AWAKE`] after the last
+/// copy, so while copies keep coming no worker has to wake it.
 pub fn copies() -> Option<&'static Copies> {
     static COPIES: OnceLock<Option<Copies>> = OnceLock::new();
-    COPIES.get_or_init(start_copies).as_ref()
+    COPIES.get_or_init(|| start_copies(COPIES_THREAD)).as_ref()
 }
 
-fn start_copies() -> Option<Copies> {
+/// A runtime for copies on a new thread called `name`.
+fn start_copies(name: &str) -> Option<Copies> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -112,7 +122,7 @@ fn start_copies() -> Option<Copies> {
     };
     let gathered = Arc::clone(&copies.gathered);
     std::thread::Builder::new()
-        .name(COPIES_THREAD.into())
+        .name(name.into())
         // The hand-out runs as a task, not as block_on's own future: a
         // task spawned from block_on's future wakes the runtime's driver
         // (an eventfd write), one spawned from a task only queues it.
@@ -143,13 +153,17 @@ impl Copies {
         &self.handle
     }
 
-    /// Copies handed over so far and the times the thread woke to start
-    /// gathered ones.
+    /// Copies handed over so far and the gathers that started some.
     pub fn counts(&self) -> (u64, u64) {
         (
             self.gathered.copies.load(Ordering::Relaxed),
             self.gathered.wakes.load(Ordering::Relaxed),
         )
+    }
+
+    /// The times a copy handed over woke the thread from its sleep.
+    pub fn woken(&self) -> u64 {
+        self.gathered.woken.load(Ordering::Relaxed)
     }
 }
 
@@ -171,9 +185,13 @@ impl Spawn for Copies {
             q.push(task);
             q.len() == 1
         };
-        // Only the first copy into an empty queue wakes the thread; the
-        // rest wait for the gather it starts.
-        if first {
+        // Only the first copy into an empty queue can need to wake the
+        // thread, and only when it has stopped gathering; the rest wait
+        // for the gather that is coming. The thread clears `awake` before
+        // it looks at the queue a last time, so a copy that saw it set
+        // was queued in time for that look.
+        if first && !self.gathered.awake.load(Ordering::SeqCst) {
+            self.gathered.woken.fetch_add(1, Ordering::Relaxed);
             self.gathered.wake.notify_one();
         }
     }
@@ -190,28 +208,52 @@ fn gathers(left: Duration) -> bool {
 struct Gathered {
     queue: Mutex<Vec<CopyTask>>,
     wake: tokio::sync::Notify,
+    /// The thread is gathering, and will look at the queue again within
+    /// a [`GATHER`] without being woken.
+    awake: AtomicBool,
     copies: AtomicU64,
     wakes: AtomicU64,
+    woken: AtomicU64,
 }
 
 impl Gathered {
     /// Runs on the mirror's thread for the life of the process: wakes
     /// when the first copy arrives, gathers for [`GATHER`], and starts
     /// what has arrived as tasks of its own runtime, which needs no wake.
+    /// It goes on gathering, one [`GATHER`] after another, until none
+    /// has brought a copy for [`STAY_AWAKE`], then sleeps.
     async fn hand_out(self: Arc<Self>) {
+        let idle_gathers = (STAY_AWAKE.as_micros() / GATHER.as_micros()).max(1);
         let mut batch = Vec::new();
         loop {
             self.wake.notified().await;
-            tokio::time::sleep(GATHER).await;
-            self.wakes.fetch_add(1, Ordering::Relaxed);
-            std::mem::swap(
-                &mut *self.queue.lock().unwrap_or_else(|p| p.into_inner()),
-                &mut batch,
-            );
-            for task in batch.drain(..) {
-                drop(tokio::spawn(task));
+            self.awake.store(true, Ordering::SeqCst);
+            let mut idle = 0;
+            while idle < idle_gathers {
+                tokio::time::sleep(GATHER).await;
+                std::mem::swap(&mut *self.lock(), &mut batch);
+                if batch.is_empty() {
+                    idle += 1;
+                    continue;
+                }
+                idle = 0;
+                self.wakes.fetch_add(1, Ordering::Relaxed);
+                for task in batch.drain(..) {
+                    drop(tokio::spawn(task));
+                }
+            }
+            self.awake.store(false, Ordering::SeqCst);
+            // A copy queued before `awake` was cleared did not wake the
+            // thread; one queued after it did, and its permit waits in
+            // `wake`. Either way the queue is not left behind.
+            if !self.lock().is_empty() {
+                self.wake.notify_one();
             }
         }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<CopyTask>> {
+        self.queue.lock().unwrap_or_else(|p| p.into_inner())
     }
 }
 
@@ -615,6 +657,107 @@ mod tests {
             }
         }
         panic!("eight copies handed over at once never started on one wake");
+    }
+
+    /// Waits until `copies` has run `n` copies handed over with `ran`.
+    fn all_ran(rx: &std::sync::mpsc::Receiver<String>, n: usize) {
+        for i in 0..n {
+            let name = rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap_or_else(|_| panic!("copy {i} of {n} never ran"));
+            assert!(name.starts_with("test-copies"), "{name}");
+        }
+    }
+
+    fn hand(copies: &Copies, tx: &std::sync::mpsc::Sender<String>) {
+        let tx = tx.clone();
+        copies.spawn(
+            Box::pin(async move {
+                let name = std::thread::current().name().map(str::to_owned);
+                let _ = tx.send(name.unwrap_or_default());
+            }),
+            tokio::time::Instant::now() + Duration::from_secs(1),
+        );
+    }
+
+    #[test]
+    fn a_steady_stream_of_copies_wakes_the_thread_about_once() {
+        let copies = start_copies("test-copies-steady").expect("a copies runtime starts");
+        let (tx, rx) = std::sync::mpsc::channel();
+        // A copy every 250 us for 30 ms: the thread, gathering every
+        // GATHER while copies come, never goes back to sleep, so the
+        // workers wake it once rather than once a gather. It sleeps only
+        // after STAY_AWAKE with nothing queued, so each gap that long the
+        // test thread was held off the CPU for may cost one wake more.
+        // A copy is queued between `start` and `end` of its hand-over, so
+        // the time from one's start to the next one's end bounds the gap.
+        let mut long_gaps = 0;
+        let mut last_start = Instant::now();
+        for _ in 0..120 {
+            let start = Instant::now();
+            hand(&copies, &tx);
+            if Instant::now().duration_since(last_start) >= STAY_AWAKE {
+                long_gaps += 1;
+            }
+            last_start = start;
+            std::thread::sleep(Duration::from_micros(250));
+        }
+        all_ran(&rx, 120);
+        let (handed, gathers) = copies.counts();
+        assert_eq!(handed, 120);
+        assert!(gathers >= 2, "{gathers} gathers");
+        let woken = copies.woken();
+        assert!(
+            (1..=1 + long_gaps).contains(&woken),
+            "woken {woken} times for 120 copies with {long_gaps} gaps of STAY_AWAKE"
+        );
+
+        // Once copies stop for STAY_AWAKE the thread sleeps, and the next
+        // copy wakes it and still runs at once.
+        let asleep = Instant::now();
+        while copies.gathered.awake.load(Ordering::SeqCst) {
+            assert!(
+                asleep.elapsed() < Duration::from_secs(5),
+                "the thread never sleeps"
+            );
+            std::thread::sleep(STAY_AWAKE);
+        }
+        let sent = Instant::now();
+        hand(&copies, &tx);
+        all_ran(&rx, 1);
+        assert!(sent.elapsed() < Duration::from_millis(500));
+        assert_eq!(copies.woken(), woken + 1);
+    }
+
+    #[test]
+    fn copies_racing_the_thread_to_sleep_are_never_left_behind() {
+        let copies = Arc::new(start_copies("test-copies-race").expect("a copies runtime starts"));
+        let (tx, rx) = std::sync::mpsc::channel();
+        // Gaps from nothing to past STAY_AWAKE, so copies land in every
+        // part of the thread's cycle, the moment it goes to sleep among
+        // them, from four threads at once.
+        let senders: Vec<_> = (0..4u64)
+            .map(|t| {
+                let (copies, tx) = (Arc::clone(&copies), tx.clone());
+                std::thread::spawn(move || {
+                    let mut x = t + 1;
+                    for _ in 0..60 {
+                        hand(&copies, &tx);
+                        x = x
+                            .wrapping_mul(6364136223846793005)
+                            .wrapping_add(1442695040888963407);
+                        let gap = (x >> 33) % (STAY_AWAKE.as_micros() as u64 * 3 / 2);
+                        std::thread::sleep(Duration::from_micros(gap));
+                    }
+                })
+            })
+            .collect();
+        for s in senders {
+            s.join().unwrap();
+        }
+        all_ran(&rx, 240);
+        assert_eq!(copies.counts().0, 240);
+        assert!(copies.woken() >= 1);
     }
 
     #[test]

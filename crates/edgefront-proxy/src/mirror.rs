@@ -377,6 +377,18 @@ impl Mirror {
         }
     }
 
+    /// Draws whether this request is mirrored, and counts it as sampled
+    /// out when it is not. A caller that has to build the request for
+    /// [`Mirror::tee_sampled`] asks this first, so a request left out
+    /// costs only the draw.
+    pub fn sample(&self) -> bool {
+        let sampled = self.sampled();
+        if !sampled {
+            bump(&self.stats.sampled_out);
+        }
+        sampled
+    }
+
     /// The request to forward, and when it is mirrored, the start of its
     /// mirror. Never waits; must be called inside a tokio runtime.
     pub fn tee<B>(&self, req: Request<B>) -> Request<Tee<B>>
@@ -384,10 +396,19 @@ impl Mirror {
         B: HttpBody<Data = Bytes> + Unpin,
         B::Error: fmt::Display,
     {
-        if !self.sampled() {
-            bump(&self.stats.sampled_out);
+        if !self.sample() {
             return req.map(Tee::passthrough);
         }
+        self.tee_sampled(req)
+    }
+
+    /// [`Mirror::tee`] for a request [`Mirror::sample`] has already drawn
+    /// into the sample: no second draw, and not counted as sampled out.
+    pub fn tee_sampled<B>(&self, req: Request<B>) -> Request<Tee<B>>
+    where
+        B: HttpBody<Data = Bytes> + Unpin,
+        B::Error: fmt::Display,
+    {
         if declared_length(&req).is_some_and(|n| n > self.policy.max_body_bytes as u64) {
             bump(&self.stats.too_large);
             return req.map(Tee::passthrough);
@@ -480,25 +501,29 @@ fn declared_length<B: HttpBody>(req: &Request<B>) -> Option<u64> {
 /// Appends [`SHADOW_SUFFIX`] to the host name of the copy's `Host`, or of
 /// its URI's authority when it has no `Host` (an HTTP/2 request).
 fn shadow_host<T>(req: &mut Request<T>) {
-    let host = match req.headers().get(header::HOST) {
-        Some(h) => h.to_str().ok().map(str::to_owned),
-        None => req.uri().authority().map(|a| a.as_str().to_owned()),
+    // Built once, as the header's own bytes, from the borrowed host: no
+    // owned copy of the host, and no second copy into the HeaderValue.
+    let shadowed = match req.headers().get(header::HOST) {
+        Some(h) => h.to_str().ok().and_then(shadowed_host_bytes),
+        None => req
+            .uri()
+            .authority()
+            .and_then(|a| shadowed_host_bytes(a.as_str())),
     };
-    let Some(host) = host.filter(|h| !h.is_empty()) else {
+    let Some(shadowed) = shadowed else {
         return;
     };
-    let shadowed = shadowed_host(&host);
-    if let Ok(v) = HeaderValue::try_from(shadowed.as_str()) {
-        req.headers_mut().insert(header::HOST, v);
-    }
     if req.uri().authority().is_some() {
         let mut parts = req.uri().clone().into_parts();
-        if let Ok(a) = Authority::try_from(shadowed.as_str()) {
+        if let Ok(a) = Authority::from_maybe_shared(shadowed.clone()) {
             parts.authority = Some(a);
             if let Ok(uri) = Uri::from_parts(parts) {
                 *req.uri_mut() = uri;
             }
         }
+    }
+    if let Ok(v) = HeaderValue::from_maybe_shared(shadowed) {
+        req.headers_mut().insert(header::HOST, v);
     }
 }
 
@@ -506,6 +531,25 @@ fn shadow_host<T>(req: &mut Request<T>) {
 /// Envoy's `shadowAppendedHost` writes it: `a.com` is `a.com-shadow`,
 /// `a.com:80` is `a.com-shadow:80` and `[::1]:80` is `[::1]-shadow:80`.
 pub fn shadowed_host(host: &str) -> String {
+    let (name, port) = split_port(host);
+    let mut s = String::with_capacity(host.len() + SHADOW_SUFFIX.len());
+    s.push_str(name);
+    s.push_str(SHADOW_SUFFIX);
+    s.push_str(port);
+    s
+}
+
+/// [`shadowed_host`] as one buffer for a header value or an authority,
+/// or `None` for an empty host, which is left as it is.
+fn shadowed_host_bytes(host: &str) -> Option<Bytes> {
+    if host.is_empty() {
+        return None;
+    }
+    Some(Bytes::from(shadowed_host(host).into_bytes()))
+}
+
+/// `host` split before its `:port`, when it has one.
+fn split_port(host: &str) -> (&str, &str) {
     let port_start = match host.rfind(':') {
         // A colon inside brackets belongs to an IPv6 address.
         Some(i) if host[i..].contains(']') => None,
@@ -516,8 +560,8 @@ pub fn shadowed_host(host: &str) -> String {
         _ => None,
     };
     match port_start {
-        Some(i) => format!("{}{SHADOW_SUFFIX}{}", &host[..i], &host[i..]),
-        None => format!("{host}{SHADOW_SUFFIX}"),
+        Some(i) => host.split_at(i),
+        None => (host, ""),
     }
 }
 
@@ -1461,6 +1505,94 @@ mod tests {
         assert_eq!(m.stats().counts().sampled_out, 1);
         assert_eq!(m.in_flight(), 0);
         assert!(rec.seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn sampling_first_then_teeing_is_the_same_as_teeing() {
+        // The same seed, the same draws: asking `sample` and then
+        // `tee_sampled` mirrors exactly the requests `tee` does, with the
+        // same counts, and `tee_sampled` draws nothing of its own.
+        let policy = MirrorPolicy {
+            sample_per_million: 300_000,
+            ..MirrorPolicy::default()
+        };
+        let whole = mirror(policy.clone(), Recording::new(Behaviour::Answer));
+        let split = mirror(policy, Recording::new(Behaviour::Answer));
+        for i in 0..400 {
+            drop(whole.tee(get("a.com")));
+            if split.sample() {
+                drop(split.tee_sampled(get("a.com")));
+            }
+            let (w, s) = (whole.stats().counts(), split.stats().counts());
+            assert_eq!(w.started, s.started, "request {i}");
+        }
+        let (w, s) = (whole.stats().counts(), split.stats().counts());
+        assert_eq!(w.sampled_out, s.sampled_out);
+        assert_eq!(w.started, s.started);
+        assert!(w.started > 80 && w.started < 160, "{w:?}");
+        assert_eq!(w.started + w.sampled_out, 400);
+
+        // Nothing is drawn for a request already in the sample, even at a
+        // share of zero.
+        let rec = Recording::new(Behaviour::Answer);
+        let none = mirror(
+            MirrorPolicy {
+                sample_per_million: 0,
+                ..MirrorPolicy::default()
+            },
+            Arc::clone(&rec),
+        );
+        assert!(!none.sample());
+        let _ = read(none.tee_sampled(get("a.com")).into_body()).await;
+        rec.done.notified().await;
+        settled(&none).await;
+        let c = none.stats().counts();
+        assert_eq!((c.sampled_out, c.started, c.answered), (1, 1, 1));
+        assert_eq!(
+            rec.seen.lock().unwrap()[0].headers[header::HOST],
+            "a.com-shadow"
+        );
+    }
+
+    #[test]
+    fn shadow_hosts_on_requests() {
+        let host = |h: &[u8]| {
+            let mut req = Request::builder().uri("/x").body(()).unwrap();
+            req.headers_mut()
+                .insert(header::HOST, HeaderValue::from_bytes(h).unwrap());
+            shadow_host(&mut req);
+            (
+                req.headers()[header::HOST].as_bytes().to_vec(),
+                req.uri().clone(),
+            )
+        };
+        assert_eq!(host(b"a.com:80").0, b"a.com-shadow:80");
+        assert_eq!(host(b"[::1]:80").0, b"[::1]-shadow:80");
+        // An empty Host, or one that is not text, is left as it came.
+        assert_eq!(host(b"").0, b"");
+        assert_eq!(host(b"caf\xe9.com").0, b"caf\xe9.com");
+        assert_eq!(host(b"a.com").1, "/x", "an origin-form URI stays");
+
+        // With no Host, the authority gets the suffix and becomes the Host;
+        // with both, both get it.
+        for (uri, with_host) in [("https://[::1]:8443/x", false), ("http://b.com/y", true)] {
+            let mut req = Request::builder().uri(uri).body(()).unwrap();
+            if with_host {
+                req.headers_mut()
+                    .insert(header::HOST, HeaderValue::from_static("b.com"));
+            }
+            shadow_host(&mut req);
+            let want = if with_host {
+                ("http://b.com-shadow/y", "b.com-shadow")
+            } else {
+                ("https://[::1]-shadow:8443/x", "[::1]-shadow:8443")
+            };
+            assert_eq!(req.uri(), want.0);
+            assert_eq!(req.headers()[header::HOST], want.1);
+        }
+        let mut no_host = Request::builder().uri("/x").body(()).unwrap();
+        shadow_host(&mut no_host);
+        assert!(no_host.headers().get(header::HOST).is_none());
     }
 
     /// Runs every copy on a runtime of its own, recording the thread the

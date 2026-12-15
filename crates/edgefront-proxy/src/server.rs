@@ -2008,6 +2008,11 @@ fn tee(
     headers: &mut HeaderMap,
     body: Incoming,
 ) -> Tee<Incoming> {
+    // Drawn first: a request left out of the sample parses and moves
+    // nothing.
+    if !mirror.sample() {
+        return Tee::passthrough(body);
+    }
     let Ok(uri) = Uri::try_from(target) else {
         return Tee::passthrough(body);
     };
@@ -2019,7 +2024,7 @@ fn tee(
     *req.method_mut() = method.clone();
     *req.uri_mut() = uri;
     *req.headers_mut() = std::mem::take(headers);
-    let (parts, body) = mirror.tee(req).into_parts();
+    let (parts, body) = mirror.tee_sampled(req).into_parts();
     *headers = parts.headers;
     if added {
         headers.remove(header::HOST);
