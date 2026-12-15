@@ -29,10 +29,16 @@
 //! write amplification.
 //!
 //! **Crashes.** A torn write leaves a frame at a segment's end that is
-//! short or fails its checksum. The scan at startup stops at the first such
-//! frame and truncates the segment there. Reads check the frame checksum
-//! and the record's own checksums again, and a record that fails them is
-//! dropped, so a corrupt object is never served.
+//! short or fails its checksum. Only the newest segment can have one: a
+//! segment is synced to disk when the next one starts. So the scan at
+//! startup checks every frame of the newest segment in full, stops at the
+//! first that is short or fails its checksum, and truncates the segment
+//! there. In the sealed segments it reads each frame's header and the
+//! record's own checksummed header, and skips the body, so a crash with a
+//! large disk tier does not hold the node down while every body is hashed
+//! (#274). Reads check the frame checksum and the record's own checksums
+//! again, and a record that fails them is dropped, so a corrupt object is
+//! never served.
 //!
 //! **Warm restart.** On a clean shutdown [`SegmentStore::shutdown`] writes
 //! the index to `index.snap` ([`super::index`]). The next start loads it,
@@ -118,6 +124,9 @@ pub struct SegmentStore {
     pub evicted_segments: AtomicU64,
     /// Whether the last start loaded a snapshot.
     pub warm: bool,
+    /// Bytes the start's scan read from the segments: whole frames of the
+    /// newest, headers alone of the sealed ones.
+    pub scanned_bytes: AtomicU64,
 }
 
 fn frame_sum(kind: u8, body: &[u8]) -> [u8; 16] {
@@ -150,6 +159,22 @@ fn parse_header(bytes: &[u8; FRAME_HEADER]) -> Option<(u8, u64, [u8; 16])> {
     let mut sum = [0u8; 16];
     sum.copy_from_slice(&bytes[9..25]);
     Some((bytes[4], len, sum))
+}
+
+/// The start of a put's body, as far as its record header reaches
+/// ([`codec::header_span`]), and never past the body's `body_len`. A
+/// prefix that names no header is returned as it is, for
+/// [`codec::decode_header`] to refuse.
+fn read_record_header(reader: &mut impl Read, body_len: u64) -> io::Result<Vec<u8>> {
+    let mut head = vec![0u8; (codec::PREFIX as u64).min(body_len) as usize];
+    reader.read_exact(&mut head)?;
+    if let Ok(span) = codec::header_span(&head) {
+        let span = (span as u64).min(body_len) as usize;
+        let have = head.len();
+        head.resize(span.max(have), 0);
+        reader.read_exact(&mut head[have..])?;
+    }
+    Ok(head)
 }
 
 fn segment_name(n: u64) -> String {
@@ -188,6 +213,7 @@ impl SegmentStore {
             compacted_bytes: AtomicU64::new(0),
             evicted_segments: AtomicU64::new(0),
             warm: false,
+            scanned_bytes: AtomicU64::new(0),
         };
         store.remove_old_layout()?;
         let mut on_disk: BTreeMap<u64, u64> = BTreeMap::new();
@@ -249,8 +275,11 @@ impl SegmentStore {
             }
             None => on_disk.keys().map(|&n| (n, 0)).collect(),
         };
+        // Only the newest segment can end in a torn write.
+        let newest = replay_from.keys().next_back().copied();
         for (n, from) in replay_from {
-            store.replay(&mut index, n, from)?;
+            let sealed = Some(n) != newest;
+            store.replay(&mut index, n, from, sealed)?;
         }
         *store
             .index
@@ -280,8 +309,10 @@ impl SegmentStore {
     }
 
     /// Replays segment `n` from `from`, truncating it at the first frame
-    /// that is short or fails its checksum.
-    fn replay(&self, index: &mut Index, n: u64, from: u64) -> io::Result<()> {
+    /// that is short or fails its checksum. In a `sealed` segment, synced
+    /// before the next one started, a put's body is not read past its
+    /// record header: reads check the frame's checksum.
+    fn replay(&self, index: &mut Index, n: u64, from: u64, sealed: bool) -> io::Result<()> {
         let path = self.segment_path(n);
         let mut file = OpenOptions::new().read(true).write(true).open(&path)?;
         let len = file.metadata()?.len();
@@ -302,11 +333,44 @@ impl SegmentStore {
             if offset + FRAME_HEADER as u64 + body_len > len {
                 break offset;
             }
+            self.scanned_bytes
+                .fetch_add(FRAME_HEADER as u64, Ordering::Relaxed);
+            let frame_len = FRAME_HEADER as u64 + body_len;
+            if sealed && kind == PUT {
+                let Ok(head) = read_record_header(&mut reader, body_len) else {
+                    break offset;
+                };
+                self.scanned_bytes
+                    .fetch_add(head.len() as u64, Ordering::Relaxed);
+                match codec::decode_header(&head) {
+                    Ok(header) => {
+                        let tags = tags_of(&header);
+                        let loc = Loc {
+                            segment: n,
+                            offset,
+                            frame: frame_len,
+                            tags,
+                        };
+                        index_put(index, header.key, loc);
+                    }
+                    Err(_) => {
+                        self.dropped.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                if reader
+                    .seek_relative((body_len - head.len() as u64) as i64)
+                    .is_err()
+                {
+                    break offset;
+                }
+                offset += frame_len;
+                continue;
+            }
             let mut body = vec![0u8; body_len as usize];
             if reader.read_exact(&mut body).is_err() || frame_sum(kind, &body) != sum {
                 break offset;
             }
-            let frame_len = FRAME_HEADER as u64 + body_len;
+            self.scanned_bytes.fetch_add(body_len, Ordering::Relaxed);
             match kind {
                 PUT => match codec::decode_header(&body) {
                     Ok(header) => {
@@ -916,6 +980,119 @@ pub(crate) mod tests {
         assert!(store.get("h/a").is_none());
         assert!(store.is_empty());
         assert_eq!(store.dropped.load(Ordering::Relaxed), 2);
+    }
+
+    fn segments_of(dir: &TempDir) -> Vec<PathBuf> {
+        let mut segs: Vec<PathBuf> = fs::read_dir(dir.0.join("segments"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        segs.sort();
+        segs
+    }
+
+    /// Eight 3,000-byte objects in segments of at most 8 KiB: two to a
+    /// segment, the last two in the newest.
+    fn sealed_store(name: &str) -> (TempDir, &'static str) {
+        let dir = TempDir::new(name);
+        let body: &'static str = "abcdefghij".repeat(300).leak();
+        let store = SegmentStore::open_with(&dir.0, 1 << 20, 8 << 10).unwrap();
+        for i in 0..8 {
+            store
+                .put(&format!("h/{i}").into(), &entry(&format!("t{i}"), body))
+                .unwrap();
+        }
+        assert_eq!(store.segments(), 4);
+        (dir, body)
+    }
+
+    #[test]
+    fn sealed_segments_are_scanned_by_their_headers() {
+        let (dir, body) = sealed_store("seg-sealed-scan");
+        let segs = segments_of(&dir);
+        let disk: u64 = segs.iter().map(|p| fs::metadata(p).unwrap().len()).sum();
+        let newest = fs::metadata(segs.last().unwrap()).unwrap().len();
+        let store = SegmentStore::open_with(&dir.0, 1 << 20, 8 << 10).unwrap();
+        assert!(!store.warm);
+        assert_eq!(store.len(), 8);
+        for i in 0..8 {
+            assert_eq!(store.get(&format!("h/{i}")).unwrap().variants[0].body, body);
+        }
+        assert_eq!(store.purge_tag("t3"), 1);
+        // The newest segment is read whole, the six sealed objects only as
+        // far as their record headers.
+        let scanned = store.scanned_bytes.load(Ordering::Relaxed);
+        let sealed_frames = 6 * frame_len_tagged("h/0", "t0", body);
+        assert!(scanned >= newest, "{scanned} < {newest}");
+        assert!(
+            scanned - newest < sealed_frames / 4,
+            "{scanned} of {disk} bytes scanned"
+        );
+        assert_eq!(store.dropped.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_flipped_bit_in_a_sealed_body_is_caught_on_read() {
+        let (dir, body) = sealed_store("seg-sealed-flip");
+        let oldest = segments_of(&dir)[0].clone();
+        let mut bytes = fs::read(&oldest).unwrap();
+        let first = frame_len_tagged("h/0", "t0", body) as usize;
+        bytes[first - 3] ^= 0x40;
+        fs::write(&oldest, &bytes).unwrap();
+        let store = SegmentStore::open_with(&dir.0, 1 << 20, 8 << 10).unwrap();
+        // The scan does not read that body, so it keeps the segment whole:
+        // the object after it in the same segment is still served.
+        assert_eq!(store.len(), 8);
+        assert_eq!(fs::metadata(&oldest).unwrap().len(), bytes.len() as u64);
+        assert_eq!(store.get("h/1").unwrap().variants[0].body, body);
+        // The read checks the frame and drops the object.
+        assert!(store.get("h/0").is_none());
+        assert_eq!(store.len(), 7);
+        assert_eq!(store.dropped.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_damaged_record_header_in_a_sealed_segment_is_dropped_at_the_scan() {
+        let (dir, body) = sealed_store("seg-sealed-header");
+        let oldest = segments_of(&dir)[0].clone();
+        let mut bytes = fs::read(&oldest).unwrap();
+        // Inside the record's header: its own checksum fails at the scan.
+        bytes[FRAME_HEADER + codec::PREFIX + 2] ^= 0x01;
+        // And the second record's header claims more than its body holds.
+        let second = frame_len_tagged("h/0", "t0", body) as usize;
+        bytes[second + FRAME_HEADER + codec::PREFIX - 2] = 0x7f;
+        fs::write(&oldest, &bytes).unwrap();
+        let store = SegmentStore::open_with(&dir.0, 1 << 20, 8 << 10).unwrap();
+        assert_eq!(store.len(), 6);
+        assert!(store.get("h/0").is_none());
+        assert!(store.get("h/1").is_none());
+        assert_eq!(store.get("h/2").unwrap().variants[0].body, body);
+        assert_eq!(store.dropped.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn a_torn_tail_after_sealed_segments_is_still_truncated() {
+        let (dir, body) = sealed_store("seg-sealed-torn");
+        let newest = segments_of(&dir).pop().unwrap();
+        let full = fs::metadata(&newest).unwrap().len();
+        let last = frame_len_tagged("h/7", "t7", body);
+        let file = OpenOptions::new().write(true).open(&newest).unwrap();
+        file.set_len(full - last / 2).unwrap();
+        drop(file);
+        let store = SegmentStore::open_with(&dir.0, 1 << 20, 8 << 10).unwrap();
+        assert_eq!(store.len(), 7);
+        assert!(store.get("h/7").is_none());
+        assert_eq!(fs::metadata(&newest).unwrap().len(), full - last);
+        // A flipped bit in the newest segment's body still stops the scan.
+        drop(store);
+        let mut bytes = fs::read(&newest).unwrap();
+        let n = bytes.len();
+        bytes[n - 3] ^= 0x40;
+        fs::write(&newest, &bytes).unwrap();
+        let store = SegmentStore::open_with(&dir.0, 1 << 20, 8 << 10).unwrap();
+        assert_eq!(store.len(), 6);
+        assert!(store.get("h/6").is_none());
+        assert_eq!(store.get("h/5").unwrap().variants[0].body, body);
     }
 
     #[test]
