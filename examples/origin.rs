@@ -8,6 +8,8 @@
 //!   /js/app.v1.js          a JavaScript bundle offered as a shared dictionary
 //!                          (Use-As-Dictionary) for later releases
 //!   /js/app.v2.js          the next release of the bundle
+//!   /img/landscape.jpg     a 1600 x 1067 photo (tests/fixtures/images), tagged
+//!                          "images", for the image variants demo
 //!   /stats                 JSON count of requests per path
 //!   /healthz               200
 //!   POST /bump             changes the /versioned and /news content
@@ -32,6 +34,8 @@ use tokio::net::TcpListener;
 /// Two releases of a JavaScript bundle (tests/fixtures/compression).
 const APP_V1: &str = include_str!("../tests/fixtures/compression/app.v1.js");
 const APP_V2: &str = include_str!("../tests/fixtures/compression/app.v2.js");
+/// A photo-like JPEG at quality 90 (tests/fixtures/images/gen.py).
+const LANDSCAPE: &[u8] = include_bytes!("../tests/fixtures/images/landscape.jpg");
 
 #[derive(Default)]
 struct State {
@@ -129,6 +133,15 @@ async fn answer(state: Arc<State>, req: Request<Incoming>) -> Response<Full<Byte
                 ("content-type", "text/javascript".to_string()),
             ];
             reply(StatusCode::OK, &headers, APP_V2)
+        }
+        (&Method::GET, "/img/landscape.jpg") => {
+            let headers = [
+                ("cache-control", "public, max-age=3600".to_string()),
+                ("content-type", "image/jpeg".to_string()),
+                ("etag", "\"landscape-1\"".to_string()),
+                ("surrogate-key", "images".to_string()),
+            ];
+            reply(StatusCode::OK, &headers, LANDSCAPE)
         }
         (&Method::GET, p) if p.starts_with("/static/") => {
             let size = req

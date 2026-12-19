@@ -599,6 +599,23 @@ dictionary_max_ttl_secs = 2592000
 
 `examples/compression.sh` runs the release binary in front of the example origin. It loads a 160 KiB JavaScript bundle, then its next release twice, and prints the bytes on the wire: 163,532 as identity, 24,934 as br and 24,378 as gzip without the dictionary, then 892 as dcb and 965 as dcz with it, 96% under brotli. `/metrics` reports per coding the bytes in and out, the time spent per MiB (in a release build here about 9 to 13 ms for br, 15 ms for gzip, 1.5 to 2 ms for zstd, 2 ms for dcb and 1.4 ms for dcz), a compression ratio histogram, and the compressions skipped because the queue was full. In `tests/compression.rs`, the 103 reaches the client 0.2 to 1.0 ms after the request, while the page's revalidation takes 300 ms at the origin. Routes that do not compress keep cachet 0.1's raw Vary matching. See [docs/DESIGN.md](docs/DESIGN.md#compressed-variants-shared-dictionaries-and-early-hints).
 
+## Image variants
+
+With `[cache.images] enabled = true`, a request for a cached image may ask for another size and format in its query: `width`, `height`, `dpr`, `fit` (`scale-down`, `contain`, `cover`, `fill`), `quality` and `format` (`auto`, `avif`, `webp`, `jpeg`). `width=auto` and `dpr=auto` read the `Sec-CH-Width` and `Sec-CH-DPR` client hints. The origin is asked for the plain URL, and the source is cached under it, shared with plain requests. The cache decodes the source (JPEG, PNG or WebP), resizes it and encodes it as AVIF, WebP or JPEG. `format=auto` picks the format the client's `Accept` prefers among those it names, AVIF before WebP before JPEG when their weights tie, and the response varies on `Accept`. Each output is stored once under its own key, with sizes in device pixels and the quality resolved, so `width=400&dpr=2` and `width=800` are one variant, and a hit does no decode. Purging the source, by URL or by one of its surrogate keys, purges every variant made from it. Options that do not validate get a `400`.
+
+Transforms run on a bounded worker pool, one per core by default with four waiting per worker. A transform is refused, and the original served, when the pool is full, the source is over 50 megapixels (read from its header before anything is decoded), or the transform uses more than its CPU budget, 200 ms of thread CPU time by default. `Cache-Status` names the refusal (`detail=image-refused-cpu`, `-pixels`, `-busy`, `-unsupported` and so on).
+
+```toml
+[cache.images]
+enabled = true
+workers = 0                   # transforms at once; 0 for one per core
+cpu_budget_ms = 200
+max_source_pixels = 50000000
+avif_quality = 60             # webp_quality = 80, jpeg_quality = 85
+```
+
+`examples/images.sh` runs the release binary in front of the example origin and asks for one 1600 x 1067 JPEG of 217,139 bytes at `width=800` as three clients would: one that takes AVIF, one that takes WebP and one that takes only JPEG. It got 5,112 bytes of AVIF, 13,064 of WebP and 47,985 of JPEG, each 800 x 534, from one origin fetch. The same three requests again are hits with no transform. A purge of the source URL makes the next request transform again from a fresh fetch. `/metrics` reports transforms by format, source and output bytes, the bytes saved, a histogram of each transform's CPU time and refusals by reason (`cachet_image_*`). In `tests/image.rs`, WebP at luma SSIM 0.95 is 73.3% smaller than the source JPEGs over the fixture set, and 37.1% smaller than the same encoder's JPEG at that SSIM. On one core of a 2.3 GHz Xeon, a 2-megapixel JPEG to WebP at 1,024 px takes 24 ms at the median and 27 to 37 ms at p99 over 1,000 runs. See [docs/DESIGN.md](docs/DESIGN.md#the-media-pipeline-image-variants).
+
 ## Eviction and disk admission
 
 The memory tier evicts with S3-FIFO by default, or SIEVE or W-TinyLFU (`[cache] eviction`, and `PUT /eviction` switches it while the node serves, keeping every object). The disk tier writes every miss, or with `[cache.disk] admission = "second-hit"` only an object asked for a second time within a window, which keeps one-hit objects off the disk. [docs/benchmarks/eviction.md](docs/benchmarks/eviction.md) compares the policies and the filter on three public CDN traces of 45 to 208 million requests: S3-FIFO leads on Wikimedia's by 4.3 to 7.4 points of hit ratio over LRU, and second-hit cuts writes by 42 to 83% for under a point of byte hit ratio from 0.3% of the footprint up.

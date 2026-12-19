@@ -208,6 +208,8 @@ jobs:
         run: examples/tiered.sh
       - name: Compression demo (variants and a shared dictionary)
         run: examples/compression.sh
+      - name: Image variants demo (AVIF, WebP and JPEG from one source)
+        run: examples/images.sh
       - name: Eviction demo (cache_sim on two small public traces)
         run: examples/cache-sim.sh
 
