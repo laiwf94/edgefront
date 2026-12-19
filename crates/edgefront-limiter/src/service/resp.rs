@@ -90,6 +90,29 @@
 //! - Until a connection has authenticated, every other command is
 //!   answered `NOAUTH Authentication required.`
 //! - `QUIT` is answered `OK` and the connection closed.
+//!
+//! # Transactions
+//!
+//! [`serve`] also answers `MULTI`, `EXEC` and `DISCARD`, since client
+//! libraries wrap `INCR` and `EXPIRE` in them (redis-py's default
+//! pipeline, go-redis's `TxPipelined`):
+//!
+//! - after `MULTI`, each command is checked with
+//!   [`CommandHandler::check`] and answered `QUEUED`, or with the check's
+//!   error, which marks the transaction failed;
+//! - `EXEC` answers an array holding each queued command's answer in
+//!   order, or `EXECABORT` when one failed its check, and `DISCARD` drops
+//!   the queue;
+//! - `HELLO`, `AUTH`, `MULTI` and `WATCH` inside a transaction are
+//!   refused as Redis refuses them, and a queue over [`Limits::max_query`]
+//!   bytes fails the transaction rather than growing.
+//!
+//! The queued commands run one after another with nothing in between
+//! from this connection. Each is atomic on its own, as every command the
+//! handler answers is, but another connection's commands may run between
+//! two of them: `INCR` then `EXPIRE` in one transaction still counts and
+//! expires a window correctly, while a `WATCH`-based compare and set is
+//! not offered.
 
 use std::fmt;
 use std::io;
@@ -430,7 +453,7 @@ fn find_crlf(
 /// Parses a decimal integer as Redis's `string2ll` does: an optional `-`,
 /// then digits with no leading zero (unless the number is `0`), nothing
 /// else, no overflow.
-fn parse_int(s: &[u8]) -> Option<i64> {
+pub(crate) fn parse_int(s: &[u8]) -> Option<i64> {
     let (neg, digits) = match s {
         [b'-', rest @ ..] => (true, rest),
         _ => (false, s),
@@ -1006,8 +1029,8 @@ const WRONGPASS: &str = "WRONGPASS invalid username-password pair or user is dis
 const NO_PASSWORD: &str = "ERR AUTH <password> called without any password configured for the \
     default user. Are you sure your configuration is correct?";
 
-/// One connection's state: its protocol, name and whether it has
-/// authenticated.
+/// One connection's state: its protocol, name, whether it has
+/// authenticated, and the transaction it is queueing.
 #[derive(Debug, Clone)]
 pub struct Session {
     id: u64,
@@ -1015,6 +1038,40 @@ pub struct Session {
     name: Option<Vec<u8>>,
     authenticated: bool,
     credentials: Option<Arc<Credentials>>,
+    multi: Option<Transaction>,
+}
+
+/// The commands queued after `MULTI`: their arguments' bytes in one
+/// buffer, each argument's place in it, and each command's arguments.
+#[derive(Debug, Clone, Default)]
+struct Transaction {
+    data: Vec<u8>,
+    ranges: Vec<Range<usize>>,
+    commands: Vec<Range<usize>>,
+    failed: bool,
+}
+
+/// What a queued argument costs against [`Limits::max_query`] besides
+/// its bytes: its place in the queue.
+const QUEUED_ARG_COST: usize = std::mem::size_of::<Range<usize>>();
+
+impl Transaction {
+    /// Queues `cmd`, unless the queue would pass `max` bytes.
+    fn queue(&mut self, cmd: &Command<'_>, max: usize) -> bool {
+        let cost: usize = cmd.args().map(|a| a.len() + QUEUED_ARG_COST).sum();
+        let held = self.data.len() + (self.ranges.len() + self.commands.len()) * QUEUED_ARG_COST;
+        if held + cost + QUEUED_ARG_COST > max {
+            return false;
+        }
+        let first = self.ranges.len();
+        for a in cmd.args() {
+            let start = self.data.len();
+            self.data.extend_from_slice(a);
+            self.ranges.push(start..self.data.len());
+        }
+        self.commands.push(first..self.ranges.len());
+        true
+    }
 }
 
 impl Session {
@@ -1027,6 +1084,7 @@ impl Session {
             name: None,
             authenticated: credentials.is_none(),
             credentials,
+            multi: None,
         }
     }
 
@@ -1059,6 +1117,11 @@ impl Session {
     /// Whether the connection may run commands.
     pub fn authenticated(&self) -> bool {
         self.authenticated
+    }
+
+    /// Whether the connection is queueing a transaction, after `MULTI`.
+    pub fn in_transaction(&self) -> bool {
+        self.multi.is_some()
     }
 
     /// Answers `AUTH [username] password`.
@@ -1168,6 +1231,15 @@ pub trait CommandHandler {
     /// Answers `cmd`, which has at least one argument, with exactly one
     /// value written to `out`.
     fn call(&self, session: &mut Session, cmd: &Command<'_>, out: &mut Encoder<'_>);
+
+    /// Whether `cmd` may be queued in a transaction, or the error that
+    /// refuses it (an unknown command, the wrong number of arguments), as
+    /// Redis checks a command before answering `QUEUED`. By default every
+    /// command may.
+    fn check(&self, cmd: &Command<'_>) -> Result<(), String> {
+        let _ = cmd;
+        Ok(())
+    }
 }
 
 impl<F> CommandHandler for F
@@ -1230,7 +1302,7 @@ where
                         continue;
                     }
                     commands += 1;
-                    if dispatch(session, handler, &cmd, &mut out) {
+                    if dispatch(session, handler, &cmd, &mut out, limits) {
                         close = Some(Close::Quit);
                         break;
                     }
@@ -1274,10 +1346,24 @@ where
 }
 
 /// Answers one command, returning whether the connection is to close.
-fn dispatch<H>(session: &mut Session, handler: &H, cmd: &Command<'_>, out: &mut BytesMut) -> bool
+fn dispatch<H>(
+    session: &mut Session,
+    handler: &H,
+    cmd: &Command<'_>,
+    out: &mut BytesMut,
+    limits: &Limits,
+) -> bool
 where
     H: CommandHandler + ?Sized,
 {
+    if cmd.is("QUIT") {
+        Encoder::new(out, session.protocol).simple("OK");
+        return true;
+    }
+    if session.multi.is_some() {
+        queue(session, handler, cmd, out, limits);
+        return false;
+    }
     if cmd.is("HELLO") {
         session.hello(cmd, out);
         return false;
@@ -1285,15 +1371,100 @@ where
     let mut enc = Encoder::new(out, session.protocol);
     if cmd.is("AUTH") {
         session.auth(cmd, &mut enc);
-    } else if cmd.is("QUIT") {
-        enc.simple("OK");
-        return true;
     } else if !session.authenticated {
         enc.error(NOAUTH);
+    } else if cmd.is("MULTI") {
+        if cmd.len() == 1 {
+            session.multi = Some(Transaction::default());
+            enc.simple("OK");
+        } else {
+            enc.error("ERR wrong number of arguments for 'multi' command");
+        }
+    } else if cmd.is("EXEC") {
+        enc.error("ERR EXEC without MULTI");
+    } else if cmd.is("DISCARD") {
+        enc.error("ERR DISCARD without MULTI");
     } else {
         handler.call(session, cmd, &mut enc);
     }
     false
+}
+
+/// Answers a command sent after `MULTI`: `EXEC` and `DISCARD` end the
+/// transaction, anything else is queued or refused.
+fn queue<H>(
+    session: &mut Session,
+    handler: &H,
+    cmd: &Command<'_>,
+    out: &mut BytesMut,
+    limits: &Limits,
+) where
+    H: CommandHandler + ?Sized,
+{
+    let protocol = session.protocol;
+    let mut enc = Encoder::new(out, protocol);
+    if cmd.is("EXEC") || cmd.is("DISCARD") {
+        if cmd.len() != 1 {
+            let name = if cmd.is("EXEC") { "exec" } else { "discard" };
+            return fail(
+                session,
+                &mut enc,
+                &format!("ERR wrong number of arguments for '{name}' command"),
+            );
+        }
+        let Some(tx) = session.multi.take() else {
+            return;
+        };
+        if cmd.is("DISCARD") {
+            return enc.simple("OK");
+        }
+        if tx.failed {
+            return enc.error("EXECABORT Transaction discarded because of previous errors.");
+        }
+        enc.array(tx.commands.len());
+        for r in &tx.commands {
+            let queued = Command {
+                data: &tx.data,
+                ranges: &tx.ranges[r.clone()],
+            };
+            handler.call(session, &queued, &mut Encoder::new(out, session.protocol));
+        }
+        return;
+    }
+    let refused = if cmd.is("MULTI") {
+        Some("ERR MULTI calls can not be nested".to_owned())
+    } else if cmd.is("WATCH") {
+        Some("ERR WATCH inside MULTI is not allowed".to_owned())
+    } else if cmd.is("HELLO") || cmd.is("AUTH") {
+        Some("ERR Command not allowed inside a transaction".to_owned())
+    } else {
+        handler.check(cmd).err()
+    };
+    if let Some(e) = refused {
+        return fail(session, &mut enc, &e);
+    }
+    let queued = session
+        .multi
+        .as_mut()
+        .is_some_and(|tx| tx.queue(cmd, limits.max_query));
+    if queued {
+        enc.simple("QUEUED");
+    } else {
+        fail(
+            session,
+            &mut enc,
+            "ERR Transaction too large: the queued commands would pass the query buffer limit",
+        );
+    }
+}
+
+/// Refuses a command in a transaction with `message`, so that `EXEC`
+/// aborts it.
+fn fail(session: &mut Session, out: &mut Encoder<'_>, message: &str) {
+    if let Some(tx) = session.multi.as_mut() {
+        tx.failed = true;
+    }
+    out.error(message);
 }
 
 #[cfg(test)]

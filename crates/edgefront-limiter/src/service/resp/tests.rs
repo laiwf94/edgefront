@@ -963,3 +963,40 @@ async fn socket_errors_are_returned() {
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn a_transaction_queues_for_any_handler_and_answers_in_one_array() {
+    let requests = b"MULTI\r\nECHO a\r\nPING\r\nEXEC\r\nMULTI\r\nQUIT\r\n";
+    let (answers, report, session) = run(requests, None, Limits::default()).await;
+    assert_eq!(report.close, Close::Quit);
+    assert!(session.in_transaction());
+    let queued = Value::Simple(b"QUEUED".to_vec());
+    let ok = Value::Simple(b"OK".to_vec());
+    assert_eq!(
+        replies(&answers),
+        vec![
+            ok.clone(),
+            queued.clone(),
+            queued,
+            Value::Array(vec![
+                Value::Array(vec![bulk("ECHO"), bulk("a")]),
+                Value::Array(vec![bulk("PING")]),
+            ]),
+            ok.clone(),
+            ok,
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_transaction_needs_authentication_first() {
+    let requests = b"MULTI\r\nEXEC\r\n";
+    let (answers, _, session) = run(
+        requests,
+        Some(Credentials::password("pw")),
+        Limits::default(),
+    )
+    .await;
+    assert!(!session.in_transaction());
+    assert_eq!(replies(&answers), vec![err(NOAUTH), err(NOAUTH)]);
+}

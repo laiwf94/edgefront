@@ -4,8 +4,10 @@
 //! gRPC service is [`rls`], answering from the config files of an
 //! envoyproxy/ratelimit deployment loaded by [`rls_config`]. [`resp`] is
 //! the wire layer of the Redis front end: RESP2 and RESP3 with
-//! pipelining, bounded buffers and `HELLO` negotiation, over which Redis
-//! limiter clients will ask for decisions.
+//! pipelining, bounded buffers, `HELLO` negotiation and `MULTI`
+//! transactions; [`resp_cmds`] answers its commands (redis-cell's
+//! `CL.THROTTLE`, `INCR` and `EXPIRE` windows) from an in-process
+//! keyspace, so Redis limiter clients get decisions with no Redis to run.
 //!
 //! # The shared listener
 //!
@@ -83,6 +85,7 @@
 
 pub mod proto;
 pub mod resp;
+pub mod resp_cmds;
 pub mod rls;
 pub mod rls_config;
 
