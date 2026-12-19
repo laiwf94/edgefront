@@ -38,6 +38,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -257,6 +258,34 @@ impl Gathered {
     }
 }
 
+/// The hasher of [`ShadowConns`]'s map: 64-bit FNV-1a over the address.
+/// Every lease looks its endpoint up on a worker, under the map's mutex;
+/// std's SipHash took about a tenth of a lease there (#98). The addresses
+/// come from the configuration and discovery, not from clients, so the
+/// map needs no defence against chosen collisions.
+type ByAddress = BuildHasherDefault<Fnv1a>;
+
+/// 64-bit FNV-1a.
+struct Fnv1a(u64);
+
+impl Default for Fnv1a {
+    fn default() -> Fnv1a {
+        Fnv1a(0xcbf2_9ce4_8422_2325)
+    }
+}
+
+impl Hasher for Fnv1a {
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
 /// Connections to one endpoint.
 #[derive(Default)]
 struct Slots {
@@ -284,7 +313,7 @@ pub struct ShadowConns {
     connect_timeout: Duration,
     max_buf: usize,
     tls: Option<TlsTo>,
-    endpoints: Mutex<HashMap<Arc<str>, Slots>>,
+    endpoints: Mutex<HashMap<Arc<str>, Slots, ByAddress>>,
     opened: AtomicU64,
     reused: AtomicU64,
     refused: AtomicU64,
@@ -315,7 +344,7 @@ impl ShadowConns {
             connect_timeout,
             max_buf: max_header_bytes.max(MIN_BUFFER),
             tls,
-            endpoints: Mutex::new(HashMap::new()),
+            endpoints: Mutex::new(HashMap::default()),
             opened: AtomicU64::new(0),
             reused: AtomicU64::new(0),
             refused: AtomicU64::new(0),
@@ -353,7 +382,12 @@ impl ShadowConns {
     /// `None` when every connection to it is busy. Never waits.
     pub fn lease(self: &Arc<Self>, endpoint: &Arc<str>) -> Option<Lease> {
         let mut map = self.endpoints.lock().unwrap_or_else(|p| p.into_inner());
-        let slots = map.entry(Arc::clone(endpoint)).or_default();
+        // Only an endpoint's first copy takes a reference to its address
+        // for the map; `entry` would take one for every lease.
+        if !map.contains_key(endpoint) {
+            map.insert(Arc::clone(endpoint), Slots::default());
+        }
+        let slots = map.get_mut(endpoint).expect("inserted above");
         while let Some((sender, since)) = slots.idle.pop() {
             if sender.is_closed() || since.elapsed() >= IDLE_TIMEOUT {
                 slots.open -= 1;
@@ -605,6 +639,51 @@ mod tests {
             .recv_timeout(Duration::from_secs(5))
             .expect("the copies' runtime runs its tasks");
         (name, id)
+    }
+
+    #[test]
+    fn the_address_hash_is_fnv_1a() {
+        // FNV-1a's published 64-bit values.
+        let hash = |s: &[u8]| {
+            let mut h = Fnv1a::default();
+            h.write(s);
+            h.finish()
+        };
+        assert_eq!(hash(b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(hash(b"a"), 0xaf63_dc4c_8601_ec8c);
+        assert_eq!(hash(b"foobar"), 0x8594_4171_f739_67e8);
+    }
+
+    #[test]
+    fn each_endpoint_keeps_its_own_limit() {
+        // Two places to each of 300 endpoints, the map holding every
+        // address once: the third lease of each is refused, and dropping
+        // a lease that never sent frees its place.
+        let conns = Arc::new(ShadowConns::new(2, Duration::from_secs(1), 0, None));
+        let addrs: Vec<Arc<str>> = (0..300)
+            .map(|i| Arc::from(format!("10.0.{}.{}:80", i / 250, i % 250 + 1)))
+            .collect();
+        let mut held = Vec::new();
+        for a in &addrs {
+            held.push(conns.lease(a).expect("a first place"));
+            held.push(conns.lease(a).expect("a second place"));
+            assert!(conns.lease(a).is_none(), "{a}: a third place");
+        }
+        // A lookup by an equal address that is another allocation finds
+        // the same slots.
+        let copy: Arc<str> = Arc::from(&*addrs[7]);
+        assert!(conns.lease(&copy).is_none());
+        for a in &addrs {
+            assert_eq!(conns.open(a), (2, 0), "{a}");
+            // Only the map's key and the two leases share the address.
+            assert_eq!(Arc::strong_count(a), 4, "{a}");
+        }
+        assert_eq!(conns.counts().refused, 301);
+        drop(held);
+        for a in &addrs {
+            assert_eq!(conns.open(a), (0, 0), "{a}");
+            assert_eq!(Arc::strong_count(a), 2, "{a}");
+        }
     }
 
     #[test]

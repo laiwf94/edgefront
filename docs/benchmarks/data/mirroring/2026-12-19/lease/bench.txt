@@ -1,0 +1,18 @@
+# cargo bench -p edgefront-proxy --bench shadow, two runs of main and four of the change on
+# the 19 December host (4-vCPU VM, rustc 1.97.0). "before" is main's
+# shadow.rs (f854cd7) with the same bench; "after" is the change.
+# shadow_lease/take_and_give_back/N: one lease taken and dropped, the
+# endpoint alone in the map (1) or among 100.
+
+before run 1  take_and_give_back/1    [99.316 ns 99.554 ns 99.783 ns]
+before run 1  take_and_give_back/100  [98.668 ns 98.915 ns 99.154 ns]
+before run 2  take_and_give_back/1    [99.089 ns 99.326 ns 99.550 ns]
+before run 2  take_and_give_back/100  [98.640 ns 98.878 ns 99.105 ns]
+after run 1   take_and_give_back/1    [79.469 ns 79.684 ns 79.904 ns]
+after run 1   take_and_give_back/100  [101.16 ns 101.51 ns 101.97 ns]
+after run 2   take_and_give_back/1    [79.536 ns 79.703 ns 79.856 ns]
+after run 2   take_and_give_back/100  [80.380 ns 80.541 ns 80.698 ns]
+after run 3   take_and_give_back/1    [79.348 ns 79.542 ns 79.731 ns]
+after run 3   take_and_give_back/100  [80.072 ns 80.245 ns 80.408 ns]
+after run 4   take_and_give_back/1    [79.597 ns 79.795 ns 79.999 ns]
+after run 4   take_and_give_back/100  [80.179 ns 80.339 ns 80.496 ns]

@@ -247,15 +247,35 @@ On the proxy, four interleaved rounds of [run.sh](data/mirroring/2026-12-15/work
 
 At 100% mirrored, every run of the change spent less under `reserve` than every run before it, 1.25 to 0.88 µs a copy (−30%), and less in the copy's pick. The primaries' own picks fell in both modes with no overlap, by 38 to 46%, a saving every request gets, mirrored or not. The copy's whole share under `tee` fell from 2.91 to 2.53 µs at 100% (−13%), but one run of each build overlaps, so that is not resolved, and neither is the whole proxy's CPU per request: the workers' total samples moved by up to 28% between runs of the same build. What is left in `reserve` is mostly the lease: a lock, a hash of the endpoint's address and a clock read for the idle connection's age.
 
+## The lease's hash (19 December)
+
+A second run on 19 December, on a host as noisy as the first, took the next piece of `reserve`: `ShadowConns::lease`. Each lease, and each place given back, took the map's lock and hashed the endpoint's address with std's SipHash, and each lease also took a reference to the address for the map's `entry`, which a lease of an endpoint already in the map then dropped again.
+
+- **The connection map hashes with FNV-1a**, written out in `shadow.rs`. The addresses come from the configuration and discovery, not from clients, so the map needs no defence against chosen collisions. `shadow::tests::the_address_hash_is_fnv_1a` checks FNV-1a's published values.
+- **Only an endpoint's first lease adds its address to the map.** Later ones look it up and take no reference for it. `shadow::tests::each_endpoint_keeps_its_own_limit` holds 300 endpoints to two places each, finds an endpoint by an equal address in another allocation, and counts the references to each address: the map's one and each lease's.
+
+`benches/shadow.rs` takes a place and gives it back on one thread, the endpoint alone in the map or among 100. That went from 99 ns to 80 ns either way (−19%; two runs of main and four of the change, one of whose 100-endpoint runs gave 102 ns, [steps](data/mirroring/2026-12-19/lease/bench.txt)).
+
+On the proxy, the same four interleaved rounds of [run.sh](data/mirroring/2026-12-15/workers/run.sh), main (f854cd7) against the change ([summary.py](data/mirroring/2026-12-19/lease/summary.py), [summary](data/mirroring/2026-12-19/lease/summary.txt), [runs](data/mirroring/2026-12-19/lease/runs.log)), in ns a request:
+
+| build | mirrored | under `tee` | `reserve` | `lease` |
+|---|---:|---:|---:|---:|
+| before | 10% | 453 | 137 | 57 |
+| after | 10% | 353 | 123 | 37 |
+| before | 100% | 2,544 | 950 | 370 |
+| after | 100% | 2,497 | 870 | 323 |
+
+The lease's median fell by 13% at 100% mirrored, but the runs of the two builds overlap (47 to 64 samples before, 45 to 53 after), so the change on the proxy is not resolved. What is left of the lease is the lock, which the mirror's thread also takes whenever a copy's connection goes back, and the reference counts a lease holds.
+
 ## What is left
 
 The week's target is not met. Mirroring costs the primary's p99 a few percent with a slow shadow and about 10% with a shadow that takes every copy, and in both cases the cost follows the proxy CPU the copies add: 2.5 to 4.4 µs per request with a slow shadow, 13.6 µs with every request mirrored to a fast one. The proxy here runs on two CPUs, and copies are built, written and read on the same workers as the primaries, so a primary that becomes ready while a worker is busy with a copy waits for it. p50 stays where it was, which fits that reading, but no profile has confirmed it yet.
 
 Copies to an HTTP/1.1 shadow have run on a thread of their own since 13 December, and sampling the threads shows their CPU left the workers, but no host quiet enough to show what that does to the p99 has measured it yet. A refused copy no longer builds anything. Since 14 December the copy path has a `perf` profile: two thirds of a copy is the kernel's `writev` and `recvfrom`, already the fewest calls HTTP/1.1 allows, and the user-space rest is spread thin over hyper's client and tokio. Gathering copies cut the mirror thread's CPU per copy by 22% (17.5 to 13.6 µs on that host) by waking the thread once for a few copies.
 
-Since 15 December the workers' share of a copy is profiled and cut: the sampling draw comes before anything is built, the shadow host takes one allocation, and the mirror's thread stays awake while copies come, so the workers no longer wake it. That took the workers' time under `tee` from 1.18 to 0.42 µs a request at 10% mirrored and from 3.56 to 2.65 µs at 100%. Since 19 December the balancer's pick allocates nothing for up to 32 endpoints and reads no time for endpoints never ejected, which took the shadow's pick and lease on the workers from 1.25 to 0.88 µs a copy and the primaries' own picks from 0.38 to 0.24 µs a request. What is left on the workers is mostly the lease.
+Since 15 December the workers' share of a copy is profiled and cut: the sampling draw comes before anything is built, the shadow host takes one allocation, and the mirror's thread stays awake while copies come, so the workers no longer wake it. That took the workers' time under `tee` from 1.18 to 0.42 µs a request at 10% mirrored and from 3.56 to 2.65 µs at 100%. Since 19 December the balancer's pick allocates nothing for up to 32 endpoints and reads no time for endpoints never ejected, which took the shadow's pick and lease on the workers from 1.25 to 0.88 µs a copy and the primaries' own picks from 0.38 to 0.24 µs a request. What is left on the workers is mostly the lease. A second change that day hashes the lease's addresses with FNV-1a and takes no reference to the address on a lease of a known endpoint: 99 to 80 ns a lease on one thread, and 370 to 323 ns a copy at 100% mirrored on the proxy, not resolved on that host. The lease's lock is what is left.
 
 #98 keeps a task for the rest:
 - re-measure both scenarios, and the interleaved comparison of the builds, with 20 rounds on a host as quiet as the 12 December one, and keep the mirror's thread only if it helps;
-- if a cost still shows, cut the shadow's lease on the workers (most of the 0.88 µs `reserve` now costs a copy), or move it to the mirror's thread;
+- if a cost still shows, cut the lease's lock, which the mirror's thread also takes when a connection goes back, or move the lease to the mirror's thread;
 - repeat until the upper bound of each interval is at most +2%.

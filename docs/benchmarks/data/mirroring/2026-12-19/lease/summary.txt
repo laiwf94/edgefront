@@ -1,0 +1,23 @@
+after-10-1.data: workers 16115, tee 47, reserve 14, lease 4
+after-10-2.data: workers 16175, tee 49, reserve 18, lease 7
+after-10-3.data: workers 16047, tee 74, reserve 23, lease 9
+after-10-4.data: workers 16261, tee 57, reserve 19, lease 3
+after-100-1.data: workers 16550, tee 374, reserve 120, lease 45
+after-100-2.data: workers 16663, tee 375, reserve 135, lease 52
+after-100-3.data: workers 16379, tee 336, reserve 126, lease 45
+after-100-4.data: workers 16877, tee 399, reserve 149, lease 53
+before-10-1.data: workers 16456, tee 78, reserve 23, lease 11
+before-10-2.data: workers 18028, tee 74, reserve 22, lease 10
+before-10-3.data: workers 16505, tee 62, reserve 14, lease 6
+before-10-4.data: workers 16218, tee 60, reserve 19, lease 7
+before-100-1.data: workers 16036, tee 369, reserve 139, lease 51
+before-100-2.data: workers 17259, tee 365, reserve 131, lease 60
+before-100-3.data: workers 16263, tee 394, reserve 146, lease 47
+before-100-4.data: workers 16285, tee 395, reserve 151, lease 64
+
+| build | mirrored | workers | under tee | under reserve | under lease | tee (ns a request) | reserve (ns a request) | lease (ns a request) |
+|---|---:|---|---|---|---|---:|---:|---:|
+| before | 10% | 16456, 18028, 16505, 16218 | 78, 74, 62, 60 | 23, 22, 14, 19 | 11, 10, 6, 7 | 453 | 137 | 57 |
+| after | 10% | 16115, 16175, 16047, 16261 | 47, 49, 74, 57 | 14, 18, 23, 19 | 4, 7, 9, 3 | 353 | 123 | 37 |
+| before | 100% | 16036, 17259, 16263, 16285 | 369, 365, 394, 395 | 139, 131, 146, 151 | 51, 60, 47, 64 | 2544 | 950 | 370 |
+| after | 100% | 16550, 16663, 16379, 16877 | 374, 375, 336, 399 | 120, 135, 126, 149 | 45, 52, 45, 53 | 2497 | 870 | 323 |
