@@ -1,7 +1,11 @@
 //! One pick of each balancing policy over 10 and 100 endpoints: a first
 //! attempt (every endpoint a candidate, nothing tried) and a retry (one
 //! endpoint already tried). For Maglev also a full table build at the
-//! default 65,537 slots, and the key hash.
+//! default 65,537 slots, and the key hash. Then a whole cluster's pick,
+//! [`Balancer::pick`], over 1 to 1,000 round-robin endpoints in two
+//! priority levels: reading each endpoint's availability, the priority
+//! decision and the policy's pick, as every request and every mirrored
+//! copy pays for it.
 
 use std::hint::black_box;
 use std::sync::Arc;
@@ -11,11 +15,13 @@ use std::time::{Duration, Instant};
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use edgefront_core::chunked::Chunked;
 use edgefront_core::clock::MonotonicClock;
-use edgefront_proxy::balancer::Policy;
+use edgefront_core::config::Policy as PolicyName;
 use edgefront_proxy::balancer::ewma::{Cost, LeastLoaded, PeakEwma, cost};
 use edgefront_proxy::balancer::maglev::{self, DEFAULT_TABLE_SIZE, Endpoint, Maglev};
 use edgefront_proxy::balancer::rng::SplitMix64;
 use edgefront_proxy::balancer::rr::RoundRobin;
+use edgefront_proxy::balancer::{Balancer, Options, Policy};
+use edgefront_proxy::endpoint::Endpoint as ClusterEndpoint;
 
 /// An endpoint as the least-loaded policy sees it.
 struct Load {
@@ -124,5 +130,28 @@ fn maglev(c: &mut Criterion) {
     g.finish();
 }
 
-criterion_group!(benches, round_robin, peak_ewma, maglev);
+fn cluster(c: &mut Criterion) {
+    let mut g = c.benchmark_group("cluster");
+    for n in [1, 10, 100, 1000] {
+        let epoch = Instant::now();
+        // Nine in ten endpoints at priority 0, the rest backups at 1.
+        let eps = (0..n).map(|i| {
+            let priority = u32::from(i % 10 == 9);
+            ClusterEndpoint::new(
+                &format!("10.0.{}.{}:80", i / 250, i % 250 + 1),
+                1,
+                priority,
+                epoch,
+            )
+        });
+        let opts = Options::new(PolicyName::RoundRobin).rng(Arc::new(SplitMix64::new(n as u64)));
+        let lb = Balancer::new(eps, opts).unwrap();
+        g.bench_with_input(BenchmarkId::new("pick", n), &n, |b, _| {
+            b.iter(|| lb.pick(black_box(None), black_box(&[])))
+        });
+    }
+    g.finish();
+}
+
+criterion_group!(benches, round_robin, peak_ewma, maglev, cluster);
 criterion_main!(benches);

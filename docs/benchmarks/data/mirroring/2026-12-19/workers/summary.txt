@@ -1,0 +1,23 @@
+after-10-1.data: workers 17535, tee 72, reserve 26, copy pick 7, primary pick 58
+after-10-2.data: workers 17014, tee 74, reserve 17, copy pick 9, primary pick 52
+after-10-3.data: workers 16408, tee 60, reserve 17, copy pick 5, primary pick 49
+after-10-4.data: workers 16677, tee 56, reserve 20, copy pick 8, primary pick 35
+after-100-1.data: workers 18790, tee 417, reserve 158, copy pick 49, primary pick 27
+after-100-2.data: workers 17348, tee 379, reserve 123, copy pick 38, primary pick 45
+after-100-3.data: workers 17108, tee 380, reserve 130, copy pick 45, primary pick 39
+after-100-4.data: workers 16896, tee 360, reserve 133, copy pick 47, primary pick 32
+before-10-1.data: workers 16866, tee 62, reserve 18, copy pick 7, primary pick 70
+before-10-2.data: workers 21014, tee 90, reserve 26, copy pick 15, primary pick 102
+before-10-3.data: workers 21606, tee 95, reserve 42, copy pick 21, primary pick 123
+before-10-4.data: workers 17586, tee 77, reserve 17, copy pick 9, primary pick 84
+before-100-1.data: workers 17117, tee 423, reserve 188, copy pick 70, primary pick 58
+before-100-2.data: workers 17540, tee 450, reserve 188, copy pick 76, primary pick 56
+before-100-3.data: workers 19887, tee 475, reserve 203, copy pick 99, primary pick 68
+before-100-4.data: workers 17072, tee 400, reserve 161, copy pick 57, primary pick 53
+
+| build | mirrored | workers (samples) | tee (samples) | reserve (samples) | copy pick (samples) | primary pick (samples) | tee (ns a request) | reserve (ns a request) | primary pick (ns a request) |
+|---|---:|---|---|---|---|---|---:|---:|---:|
+| before | 10% | 16866, 21014, 21606, 17586 | 62, 90, 95, 77 | 18, 26, 42, 17 | 7, 15, 21, 9 | 70, 102, 123, 84 | 557 | 147 | 620 |
+| after | 10% | 17535, 17014, 16408, 16677 | 72, 74, 60, 56 | 26, 17, 17, 20 | 7, 9, 5, 8 | 58, 52, 49, 35 | 440 | 123 | 337 |
+| before | 100% | 17117, 17540, 19887, 17072 | 423, 450, 475, 400 | 188, 188, 203, 161 | 70, 76, 99, 57 | 58, 56, 68, 53 | 2911 | 1254 | 380 |
+| after | 100% | 18790, 17348, 17108, 16896 | 417, 379, 380, 360 | 158, 123, 130, 133 | 49, 38, 45, 47 | 27, 45, 39, 32 | 2531 | 877 | 237 |

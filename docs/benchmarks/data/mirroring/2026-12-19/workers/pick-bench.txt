@@ -1,0 +1,21 @@
+Balancer::pick, criterion (crates/edgefront-proxy/benches/balancer.rs,
+group "cluster"): round robin over N endpoints, nine in ten at priority 0
+and the rest at 1, all available, first attempts. One thread pinned to
+CPUs 0-1, release build, 19 December 2026. Medians of criterion's
+estimate, then its 95% interval:
+
+  taskset -c 0-1 cargo bench -p edgefront-proxy --bench balancer -- cluster
+
+| step | 1 | 10 | 100 | 1,000 |
+|---|---:|---:|---:|---:|
+| before (2b8a19b) | 125.9 ns | 219.6 ns | 1.158 us | 11.03 us |
+| scratch lists on the stack up to 32 endpoints | 108.1 ns | 199.1 ns | 1.265 us | 11.14 us |
+| Census::levels a u32 (no store-forwarding stall) | 106.0 ns | 177.6 ns | 1.095 us | 10.50 us |
+| ejected() answers zero before reading the time | 102.2 ns | 143.2 ns | 719.3 ns | 5.920 us |
+
+Change of the last step against the one before, criterion's interval:
+-4.3% to -3.2% (1), -20.6% to -19.3% (10), -34.0% to -32.9% (100),
+-46.9% to -43.6% (1,000). Against the first row: -19%, -35%, -38%, -46%.
+The second row's +9% at 100 endpoints is the same code path as before
+(a cluster past 32 endpoints takes the heap); the run-to-run spread of
+this host covers it.

@@ -171,6 +171,49 @@ impl fmt::Debug for Balancer {
     }
 }
 
+/// Up to this many endpoints, a pick's scratch lists live on the stack.
+const INLINE: usize = 32;
+
+/// A pick's scratch list of `len` entries: on the stack for up to
+/// [`INLINE`] of them, on the heap past that. Every pick of every request,
+/// and of every mirrored copy, makes two, so a small cluster's pick takes
+/// no allocation.
+enum Scratch<T> {
+    Inline([T; INLINE], usize),
+    Heap(Vec<T>),
+}
+
+impl<T: Copy> Scratch<T> {
+    /// `len` entries of `fill`.
+    fn new(len: usize, fill: T) -> Scratch<T> {
+        if len <= INLINE {
+            Scratch::Inline([fill; INLINE], len)
+        } else {
+            Scratch::Heap(vec![fill; len])
+        }
+    }
+}
+
+impl<T> std::ops::Deref for Scratch<T> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        match self {
+            Scratch::Inline(a, len) => &a[..*len],
+            Scratch::Heap(v) => v,
+        }
+    }
+}
+
+impl<T> std::ops::DerefMut for Scratch<T> {
+    fn deref_mut(&mut self) -> &mut [T] {
+        match self {
+            Scratch::Inline(a, len) => &mut a[..*len],
+            Scratch::Heap(v) => v,
+        }
+    }
+}
+
 /// The checked priority of `e`, as a level index.
 fn level_of(e: &Endpoint) -> Result<usize, Error> {
     match u8::try_from(e.priority) {
@@ -397,16 +440,18 @@ impl Balancer {
     /// request's hash key, used by Maglev.
     pub fn pick(&self, key: Option<u64>, tried: &[usize]) -> Option<usize> {
         let now = self.opts.clock.now();
+        let n = self.endpoints.len();
         // The available endpoints grouped by level, in configuration order
-        // within each level, as steer's per-level lists are.
+        // within each level, as steer's per-level lists are. The lists are
+        // on the stack for a cluster of up to INLINE endpoints, so a pick
+        // there allocates nothing.
         let mut census = Census::new(self.levels);
-        let mut avail = vec![0usize; self.endpoints.len()];
+        let mut avail = Scratch::new(n, 0usize);
         let mut ends = [0usize; LEVELS];
-        let mut available = Vec::with_capacity(self.endpoints.len());
-        for e in &self.endpoints {
-            let a = e.state.available(now);
-            census.add(priority(e), a);
-            available.push(a);
+        let mut available = Scratch::new(n, false);
+        for (e, a) in self.endpoints.iter().zip(available.iter_mut()) {
+            *a = e.state.available(now);
+            census.add(priority(e), *a);
         }
         let mut start = 0;
         for (p, end) in ends.iter_mut().enumerate().take(self.levels) {
@@ -415,7 +460,7 @@ impl Balancer {
         }
         let mut next = [0usize; LEVELS];
         next[1..self.levels].copy_from_slice(&ends[..self.levels - 1]);
-        for (i, (e, &a)) in self.endpoints.iter().zip(&available).enumerate() {
+        for (i, (e, &a)) in self.endpoints.iter().zip(available.iter()).enumerate() {
             if a {
                 let slot = &mut next[usize::from(priority(e))];
                 avail[*slot] = i;
@@ -437,7 +482,10 @@ impl Balancer {
         let policy = self.picker.policy();
         decision.route(roll, |c| match c {
             Candidates::All => {
-                let all: Vec<usize> = (0..self.endpoints.len()).collect();
+                let mut all = Scratch::new(n, 0usize);
+                for (i, slot) in all.iter_mut().enumerate() {
+                    *slot = i;
+                }
                 policy.pick(&all, tried, key)
             }
             Candidates::Level(p) => policy.pick(level(p), tried, key),
@@ -846,5 +894,66 @@ mod tests {
             .maglev_table_size(13);
         let lb = Balancer::new(e, opts).unwrap();
         assert_eq!(lb.pick(None, &[]), Some(start));
+    }
+
+    #[test]
+    fn scratch_lists_hold_their_length_on_the_stack_and_past_it() {
+        for len in [0, 1, INLINE, INLINE + 1, 3 * INLINE] {
+            let mut s = Scratch::new(len, 7u16);
+            assert_eq!(s.len(), len);
+            assert!(s.iter().all(|&x| x == 7));
+            assert_eq!(matches!(s, Scratch::Inline(..)), len <= INLINE);
+            for (i, x) in s.iter_mut().enumerate() {
+                *x = i as u16;
+            }
+            assert!(s.iter().enumerate().all(|(i, &x)| x == i as u16));
+        }
+    }
+
+    #[test]
+    fn picks_are_the_same_either_side_of_the_inline_lists() {
+        // A cluster just within the stack lists, one just past them and a
+        // large one, in two levels, with every third endpoint down: the
+        // policy only ever sees the available endpoints of the level the
+        // roll chose, and in panic every endpoint.
+        let clock = Arc::new(ManualClock::new());
+        for n in [INLINE - 1, INLINE, INLINE + 1, 4 * INLINE] {
+            let specs: Vec<(u32, u32)> = (0..n).map(|i| (1, u32::from(i % 8 == 7))).collect();
+            let e = eps(&specs, clock.start());
+            for ep in e.iter().step_by(3) {
+                ep.state.set_healthy(false);
+            }
+            let up: Vec<usize> = (0..n).filter(|i| i % 3 != 0).collect();
+            let primary: Vec<usize> = up.iter().copied().filter(|i| i % 8 != 7).collect();
+            let spread = lb(&e, PolicyName::RoundRobin, 0, &clock);
+            let mut seen = vec![0usize; n];
+            for _ in 0..20 * n {
+                seen[spread.pick(None, &[]).expect("a pick")] += 1;
+            }
+            // Two in three of level 0 up is 93% of its load with Envoy's
+            // overprovisioning, so the backups take about 7%.
+            for (i, &c) in seen.iter().enumerate() {
+                assert_eq!(c > 0, up.contains(&i), "n {n}, endpoint {i}: {seen:?}");
+            }
+            let to_primary: usize = primary.iter().map(|&i| seen[i]).sum();
+            let share = to_primary as f64 / (20 * n) as f64;
+            assert!((0.88..=0.98).contains(&share), "n {n}: {share}");
+            // Retries skip what was tried and fall through to the backups.
+            let next = spread.pick(None, &primary).expect("a backup");
+            assert!(up.contains(&next) && next % 8 == 7, "n {n}: {next}");
+            // Panic: with one endpoint left up the health is far below a
+            // threshold of 50, so the policy picks from every endpoint,
+            // down ones included.
+            for ep in &e[2..] {
+                ep.state.set_healthy(false);
+            }
+            let panic = lb(&e, PolicyName::RoundRobin, 50, &clock);
+            assert!(panic.state().panic, "n {n}");
+            let mut seen = vec![false; n];
+            for _ in 0..20 * n {
+                seen[panic.pick(None, &[]).expect("a pick")] = true;
+            }
+            assert!(seen.iter().all(|&s| s), "n {n}: {seen:?}");
+        }
     }
 }

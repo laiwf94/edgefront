@@ -182,7 +182,11 @@ pub fn priority_load(healthy: &[u32], total: &[u32], panic_threshold: u8) -> Dec
 /// one endpoint at a time.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Census {
-    levels: u8,
+    /// A `u32` like the counts, not a `u8`: [`Census::add`] reads and
+    /// writes it once per endpoint, and a byte stored then read back with
+    /// its neighbours stalls on store forwarding at every endpoint of
+    /// every pick.
+    levels: u32,
     healthy: [u32; LEVELS],
     total: [u32; LEVELS],
 }
@@ -198,7 +202,7 @@ impl Census {
     pub fn new(levels: usize) -> Census {
         assert!(levels <= LEVELS, "at most {LEVELS} priority levels");
         Census {
-            levels: levels as u8,
+            levels: levels as u32,
             ..Census::default()
         }
     }
@@ -212,7 +216,7 @@ impl Census {
     pub fn add(&mut self, priority: u8, available: bool) {
         assert!(priority <= MAX_PRIORITY, "priority {priority} out of range");
         let p = usize::from(priority);
-        self.levels = self.levels.max(priority + 1);
+        self.levels = self.levels.max(u32::from(priority) + 1);
         self.total[p] += 1;
         if available {
             self.healthy[p] += 1;
@@ -221,7 +225,7 @@ impl Census {
 
     /// How many levels the census covers.
     pub fn levels(&self) -> usize {
-        usize::from(self.levels)
+        self.levels as usize
     }
 
     /// Available endpoints per level.

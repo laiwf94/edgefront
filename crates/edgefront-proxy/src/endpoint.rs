@@ -191,8 +191,13 @@ impl State {
     /// Whether outlier detection has the endpoint ejected at `now`.
     pub fn ejected(&self, now: Instant) -> bool {
         // Stored as nanoseconds plus one, so `now + 1 < stored` is
-        // `now < until`, and zero is never ejected.
-        self.nanos(now).saturating_add(1) < self.ejected_until.load(Ordering::Acquire)
+        // `now < until`, and zero is never ejected. Every pick asks this of
+        // every endpoint, and most were never ejected, so zero answers
+        // before `now` is turned into nanoseconds.
+        match self.ejected_until.load(Ordering::Acquire) {
+            0 => false,
+            until => self.nanos(now).saturating_add(1) < until,
+        }
     }
 
     /// When the current or last ejection ends; `None` when there has been
@@ -516,6 +521,24 @@ mod tests {
         }
         assert!(s.ejected_until().unwrap() > t0);
         assert_eq!(s.times_ejected(), 1000);
+    }
+
+    #[test]
+    fn never_ejected_is_never_ejected_at_any_time() {
+        // Zero answers before the time is read, so no instant changes it:
+        // not the epoch, not one before it, not one far past it.
+        let t0 = epoch() + SEC;
+        let s = State::new(t0);
+        for now in [t0, t0 - SEC, t0 + Duration::from_secs(1 << 40)] {
+            assert!(!s.ejected(now));
+            assert!(s.available(now));
+        }
+        // Cleared after an ejection, it is back to zero and the same.
+        s.eject(t0, SEC, SEC, "x");
+        assert!(s.ejected(t0) && !s.available(t0));
+        s.clear_ejection();
+        assert_eq!(s.ejected_until(), None);
+        assert!(!s.ejected(t0) && s.available(t0));
     }
 
     #[test]

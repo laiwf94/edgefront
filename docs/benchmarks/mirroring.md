@@ -13,7 +13,7 @@ On 12 December the same 20 rounds ran on a quieter host, where the baseline's p9
 
 So the week's target of at most 2% on the primary's p99 is not met. [What is left](#what-is-left) says where the cost goes and what #98 keeps to cut it.
 
-Since 13 December, copies to an HTTP/1.1 shadow run on a thread of their own instead of the primaries' workers ([Copies off the workers](#copies-off-the-workers-13-december)). The host available that day was too noisy to show whether that helps: the baseline's p99 ranged from 166 to 511 µs, and an interleaved comparison of the builds before and after the change could not tell them apart. Sampling each proxy thread's CPU does show what the thread changed ([Refused before it is built, and where a copy's CPU goes](#refused-before-it-is-built-and-where-a-copys-cpu-goes-13-december)): with every request mirrored to a fast shadow, the workers used about 14 µs more per request than with no mirror before, and no more after. A copy the shadow has no connection for is now refused before anything of it is built. Since 14 December the copy path has a `perf` profile, and copies handed to the mirror's thread are gathered so it wakes once for a few of them, which cut its CPU per copy by 22% ([Profiled, and copies gathered](#profiled-and-copies-gathered-14-december)). On 15 December a profile with call graphs cut the workers' share of a copy by a quarter at 100% mirrored and by nearly two thirds at 10% ([The workers' share](#the-workers-share-15-december)).
+Since 13 December, copies to an HTTP/1.1 shadow run on a thread of their own instead of the primaries' workers ([Copies off the workers](#copies-off-the-workers-13-december)). The host available that day was too noisy to show whether that helps: the baseline's p99 ranged from 166 to 511 µs, and an interleaved comparison of the builds before and after the change could not tell them apart. Sampling each proxy thread's CPU does show what the thread changed ([Refused before it is built, and where a copy's CPU goes](#refused-before-it-is-built-and-where-a-copys-cpu-goes-13-december)): with every request mirrored to a fast shadow, the workers used about 14 µs more per request than with no mirror before, and no more after. A copy the shadow has no connection for is now refused before anything of it is built. Since 14 December the copy path has a `perf` profile, and copies handed to the mirror's thread are gathered so it wakes once for a few of them, which cut its CPU per copy by 22% ([Profiled, and copies gathered](#profiled-and-copies-gathered-14-december)). On 15 December a profile with call graphs cut the workers' share of a copy by a quarter at 100% mirrored and by nearly two thirds at 10% ([The workers' share](#the-workers-share-15-december)). On 19 December the balancer's pick, which the workers make for every copy and every request, stopped allocating and stopped reading the time for endpoints never ejected, which cut the shadow's pick and lease on the workers by 30% ([The balancer's pick](#the-balancers-pick-19-december)).
 
 Measured on a 4-vCPU cloud VM (Intel Xeon, Linux 6.18, rustc 1.97.0, release build) with nothing else running: 8 December (the earlier run, kept in the tables below for comparison) and 12 December (the current raw results in [data/mirroring](data/mirroring)).
 
@@ -215,15 +215,47 @@ The same four interleaved rounds, the build before against both changes ([summar
 
 Every run of the change spent less under `tee` than every run before it: −64% at 10% and −25% at 100%. The worker-side wake-up is gone from the profile. The mirror thread's own samples did not rise. Gathering every millisecond while copies come costs it no more than being woken for them did. An earlier pass with only the first two changes gave 1,227 to 944 ns at 10% and 3,801 to 3,138 ns at 100% ([summary](data/mirroring/2026-12-15/workers/summary-sampling-and-host.txt)). What the workers still pay at 100% is mostly `reserve`: the shadow cluster's balancer pick and the lease, about 1.2 µs a copy. The workers' total samples moved by up to 12% between runs of the same build, so the change in the whole proxy's CPU per request is not resolved here, and neither is the p99.
 
+## The balancer's pick (19 December)
+
+The 19 December host (same 4-vCPU VM shape, rustc 1.97.0) was too noisy for the p99 runs again. Two probes of six baseline runs gave a p99 from 228 to 326 µs and from 288 to 421 µs, against 143 to 170 µs on 12 December, with steal time at 0.3% ([probes](data/mirroring/2026-12-19/host/probes.txt), [scenario](data/mirroring/2026-12-19/host/probe.toml)). So this host took the other half of the task: what the workers still pay for a copy, mostly `reserve`.
+
+The same `perf` setup as 15 December, on the build before (2b8a19b), split `reserve`'s samples: about half were `Balancer::pick` for the shadow cluster, and a third `ShadowConns::lease`. A pick over the shadow's one endpoint called `calloc` and `malloc` for its two per-level lists, read each endpoint's ejection against the time even when it had never been ejected, and on the bench stalled on store forwarding at every endpoint: `Census::add` wrote the level count as one byte and read it back as four for the next endpoint. Every primary request makes the same pick, on the same workers.
+
+Three changes cut it:
+
+- **No allocation up to 32 endpoints.** The pick's two lists, and the candidate list of a pick in panic, are `lb::Scratch`: on the stack for up to 32 entries, a `Vec` past that. `lb::tests::picks_are_the_same_either_side_of_the_inline_lists` checks clusters of 31, 32, 33 and 128 endpoints in two levels with a third of them down: picks land on exactly the available endpoints, about 93% on level 0 as the overprovisioning gives, retries fall through to the backups, and in panic every endpoint is picked.
+- **`Census::levels` is a `u32`.** It is read and written once per endpoint, and a byte stored, then read back with its neighbours, cannot be forwarded from the store buffer.
+- **A never-ejected endpoint skips the time.** `State::ejected` loads `ejected_until` first; zero, which is every endpoint never ejected or cleared, answers before `now` is turned into nanoseconds since the epoch. `endpoint::tests::never_ejected_is_never_ejected_at_any_time` checks instants before, at and long after the epoch, and after an ejection is cleared.
+
+`benches/balancer.rs` has a new `cluster` group, a whole round-robin `Balancer::pick` over 1 to 1,000 endpoints in two levels ([steps](data/mirroring/2026-12-19/workers/pick-bench.txt)):
+
+| endpoints | before | after | change |
+|---:|---:|---:|---:|
+| 1 | 125.9 ns | 102.2 ns | −19% |
+| 10 | 219.6 ns | 143.2 ns | −35% |
+| 100 | 1.158 µs | 719.3 ns | −38% |
+| 1,000 | 11.03 µs | 5.92 µs | −46% |
+
+On the proxy, four interleaved rounds of [run.sh](data/mirroring/2026-12-15/workers/run.sh), the build before against this one, counted the workers' samples ([summary.py](data/mirroring/2026-12-19/workers/summary.py), [summary](data/mirroring/2026-12-19/workers/summary.txt), [runs](data/mirroring/2026-12-19/workers/runs.log)). A sample is 6.7 ns a request:
+
+| build | mirrored | under `tee` | under `reserve` | pick for the copy | the primaries' own pick | `tee` (ns a request) | `reserve` (ns a request) | primaries' pick (ns a request) |
+|---|---:|---|---|---|---|---:|---:|---:|
+| before | 10% | 62, 90, 95, 77 | 18, 26, 42, 17 | 7, 15, 21, 9 | 70, 102, 123, 84 | 557 | 147 | 620 |
+| after | 10% | 72, 74, 60, 56 | 26, 17, 17, 20 | 7, 9, 5, 8 | 58, 52, 49, 35 | 440 | 123 | 337 |
+| before | 100% | 423, 450, 475, 400 | 188, 188, 203, 161 | 70, 76, 99, 57 | 58, 56, 68, 53 | 2,911 | 1,254 | 380 |
+| after | 100% | 417, 379, 380, 360 | 158, 123, 130, 133 | 49, 38, 45, 47 | 27, 45, 39, 32 | 2,531 | 877 | 237 |
+
+At 100% mirrored, every run of the change spent less under `reserve` than every run before it, 1.25 to 0.88 µs a copy (−30%), and less in the copy's pick. The primaries' own picks fell in both modes with no overlap, by 38 to 46%, a saving every request gets, mirrored or not. The copy's whole share under `tee` fell from 2.91 to 2.53 µs at 100% (−13%), but one run of each build overlaps, so that is not resolved, and neither is the whole proxy's CPU per request: the workers' total samples moved by up to 28% between runs of the same build. What is left in `reserve` is mostly the lease: a lock, a hash of the endpoint's address and a clock read for the idle connection's age.
+
 ## What is left
 
 The week's target is not met. Mirroring costs the primary's p99 a few percent with a slow shadow and about 10% with a shadow that takes every copy, and in both cases the cost follows the proxy CPU the copies add: 2.5 to 4.4 µs per request with a slow shadow, 13.6 µs with every request mirrored to a fast one. The proxy here runs on two CPUs, and copies are built, written and read on the same workers as the primaries, so a primary that becomes ready while a worker is busy with a copy waits for it. p50 stays where it was, which fits that reading, but no profile has confirmed it yet.
 
 Copies to an HTTP/1.1 shadow have run on a thread of their own since 13 December, and sampling the threads shows their CPU left the workers, but no host quiet enough to show what that does to the p99 has measured it yet. A refused copy no longer builds anything. Since 14 December the copy path has a `perf` profile: two thirds of a copy is the kernel's `writev` and `recvfrom`, already the fewest calls HTTP/1.1 allows, and the user-space rest is spread thin over hyper's client and tokio. Gathering copies cut the mirror thread's CPU per copy by 22% (17.5 to 13.6 µs on that host) by waking the thread once for a few copies.
 
-Since 15 December the workers' share of a copy is profiled and cut: the sampling draw comes before anything is built, the shadow host takes one allocation, and the mirror's thread stays awake while copies come, so the workers no longer wake it. That took the workers' time under `tee` from 1.18 to 0.42 µs a request at 10% mirrored and from 3.56 to 2.65 µs at 100%. What is left on the workers is mostly the shadow cluster's balancer pick and connection lease.
+Since 15 December the workers' share of a copy is profiled and cut: the sampling draw comes before anything is built, the shadow host takes one allocation, and the mirror's thread stays awake while copies come, so the workers no longer wake it. That took the workers' time under `tee` from 1.18 to 0.42 µs a request at 10% mirrored and from 3.56 to 2.65 µs at 100%. Since 19 December the balancer's pick allocates nothing for up to 32 endpoints and reads no time for endpoints never ejected, which took the shadow's pick and lease on the workers from 1.25 to 0.88 µs a copy and the primaries' own picks from 0.38 to 0.24 µs a request. What is left on the workers is mostly the lease.
 
 #98 keeps a task for the rest:
 - re-measure both scenarios, and the interleaved comparison of the builds, with 20 rounds on a host as quiet as the 12 December one, and keep the mirror's thread only if it helps;
-- if a cost still shows, cut the shadow's pick and lease on the workers (about 1.2 µs a copy), or move them to the mirror's thread;
+- if a cost still shows, cut the shadow's lease on the workers (most of the 0.88 µs `reserve` now costs a copy), or move it to the mirror's thread;
 - repeat until the upper bound of each interval is at most +2%.
