@@ -1,6 +1,7 @@
 //! `edgefront rls`: the decision service, answering Envoy's rate limit
-//! service API (`envoy.service.ratelimit.v3.RateLimitService`) over gRPC
-//! from the config files of an envoyproxy/ratelimit deployment.
+//! service API (`envoy.service.ratelimit.v3.RateLimitService`) over gRPC,
+//! and the same decisions as JSON over HTTP, from the config files of an
+//! envoyproxy/ratelimit deployment.
 //!
 //! ```text
 //! edgefront rls [--listen ADDR] [--counters N] [--max-in-flight N]
@@ -23,7 +24,9 @@
 //! (`edgefront_limiter::service::DecisionServer`): HTTP/2 with prior
 //! knowledge (as gRPC clients do) beside HTTP/1.1 on one port, or h2 and
 //! HTTP/1.1 over TLS, with `GET /healthcheck` and `GET /metrics` beside
-//! the gRPC service. At most `--max-in-flight` decisions run at once
+//! the gRPC service, and the HTTP JSON API (`POST /v1/decide` and
+//! `/v1/decide/batch`, `edgefront_limiter::service::http_api`) deciding
+//! from the same limits and counters. At most `--max-in-flight` decisions run at once
 //! (default 1,024), `--max-queued` more wait (default 4,096) for at most
 //! `--queue-timeout` (default `100ms`, a Go duration), and the rest are
 //! refused with `UNAVAILABLE`. Counters live in this process, for at most
@@ -43,6 +46,7 @@ use std::time::Duration;
 
 use edgefront_core::config::go::parse_duration;
 use edgefront_limiter::descriptor::DescriptorLimiter;
+use edgefront_limiter::service::http_api::HttpApi;
 use edgefront_limiter::service::rls::{RateLimitService, ResponseHeaders};
 use edgefront_limiter::service::rls_config::{self, RlsSettings};
 use edgefront_limiter::service::{
@@ -251,7 +255,12 @@ pub fn run(args: &[String]) -> ExitCode {
         }
         tracing::info!(rls = %bound, tls = acceptor.is_some(), "listening");
         tracing::info!(files = loaded.files.len(), stats = %loaded.stats, "rls config loaded");
-        let server = Arc::new(DecisionServer::new(options.service).with_frontend(service));
+        let api = HttpApi::new(service.clone());
+        let server = Arc::new(
+            DecisionServer::new(options.service)
+                .with_frontend(service)
+                .with_frontend(api),
+        );
         let report = server
             .serve(
                 socket,

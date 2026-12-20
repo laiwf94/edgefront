@@ -14,8 +14,9 @@ default = ["http", "service"]
 http = ["dep:edgefront-core", "dep:edgefront-proxy", "dep:http", "dep:tokio", "dep:tracing"]
 # The decision service (`service` module): the Envoy rate limit service API's
 # messages, generated from proto/ into src/service/proto/, its gRPC service
-# on tonic's framing, and the listener every decision front end shares, on
-# edgefront-core's HTTP/1.1, HTTP/2 and TLS.
+# on tonic's framing, the HTTP JSON API's bodies on serde_json, and the
+# listener every decision front end shares, on edgefront-core's HTTP/1.1,
+# HTTP/2 and TLS.
 service = [
     "dep:bytes",
     "dep:edgefront-core",
@@ -23,6 +24,7 @@ service = [
     "dep:http-body-util",
     "dep:hyper",
     "dep:prost",
+    "dep:serde_json",
     "dep:tokio",
     "dep:tonic",
     "dep:tracing",
@@ -39,6 +41,7 @@ hyper = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 tracing = { workspace = true, optional = true }
 prost = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
 tonic = { workspace = true, optional = true }
 
 [dev-dependencies]
@@ -92,3 +95,8 @@ harness = false
 name = "replay"
 harness = false
 required-features = ["http"]
+
+[[bench]]
+name = "http_api"
+harness = false
+required-features = ["service"]

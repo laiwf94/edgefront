@@ -454,6 +454,17 @@ impl RateLimitService {
         req: &RateLimitRequest,
         now_secs: u64,
     ) -> Result<RateLimitResponse, Status> {
+        self.decide_into(req, now_secs, None)
+    }
+
+    /// [`decide_at`](Self::decide_at), writing each descriptor's quota
+    /// group into `groups` when it is set.
+    fn decide_into(
+        &self,
+        req: &RateLimitRequest,
+        now_secs: u64,
+        groups: Option<&mut Vec<Option<usize>>>,
+    ) -> Result<RateLimitResponse, Status> {
         if req.domain.is_empty() {
             return Err(Status::invalid_argument(
                 "rate limit domain must not be empty",
@@ -498,14 +509,39 @@ impl RateLimitService {
             });
         }
         let decision = self.limiter.decide(&req.domain, &queries, now_secs);
-        Ok(self.response(req, &decision))
+        Ok(self.response(req, &decision, groups))
     }
 
-    /// The v3 response for a decision on `req`.
+    /// [`decide`](Self::decide), with the quota group of each descriptor:
+    /// `None` outside quota groups (no limit, unlimited, or limited
+    /// without quota mode), else the group's index in the order groups
+    /// first appear. The HTTP JSON API (`service::http_api`) works out
+    /// when an over-limit request may retry from it.
+    pub fn decide_grouped(
+        &self,
+        req: &RateLimitRequest,
+    ) -> Result<(RateLimitResponse, Vec<Option<usize>>), Status> {
+        self.decide_grouped_at(req, (self.clock)())
+    }
+
+    /// [`decide_grouped`](Self::decide_grouped) at `now_secs`, Unix time.
+    pub fn decide_grouped_at(
+        &self,
+        req: &RateLimitRequest,
+        now_secs: u64,
+    ) -> Result<(RateLimitResponse, Vec<Option<usize>>), Status> {
+        let mut groups = Vec::new();
+        let response = self.decide_into(req, now_secs, Some(&mut groups))?;
+        Ok((response, groups))
+    }
+
+    /// The v3 response for a decision on `req`, writing each
+    /// descriptor's quota group into `groups_out` when it is set.
     fn response(
         &self,
         req: &RateLimitRequest,
         decision: &descriptor::Response<'_>,
+        groups_out: Option<&mut Vec<Option<usize>>>,
     ) -> RateLimitResponse {
         let statuses: Vec<DescriptorStatus> = decision
             .statuses
@@ -595,6 +631,11 @@ impl RateLimitService {
                 closest = Some((st, s.reset_secs));
                 min_remaining = 0;
             }
+        }
+        if let Some(out) = groups_out {
+            out.clear();
+            out.extend_from_slice(&group_of);
+            out.resize(statuses.len(), None);
         }
         let quota_spent = !groups.is_empty() && groups.iter().all(|(_, spent)| *spent);
         let over_limit = failed || quota_spent;

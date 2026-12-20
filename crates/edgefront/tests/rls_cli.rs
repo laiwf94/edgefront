@@ -217,6 +217,75 @@ async fn answers_from_the_config_tree_and_stops_on_sigterm() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// A JSON POST over HTTP/1.1 on a fresh connection: the status line and
+/// the body.
+fn http_post(addr: SocketAddr, path: &str, body: &str) -> (String, String) {
+    let mut s = std::net::TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(TIMEOUT)).unwrap();
+    write!(
+        s,
+        "POST {path} HTTP/1.1\r\nHost: rls\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).unwrap();
+    let (head, body) = out.split_once("\r\n\r\n").unwrap();
+    (head.lines().next().unwrap().to_owned(), body.to_owned())
+}
+
+fn json_for(client: &str) -> String {
+    format!(
+        r#"{{"domain":"edge","descriptors":[{{"entries":[{{"key":"remote_address","value":"{client}"}}]}}]}}"#
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_json_api_decides_beside_grpc_on_the_same_counters() {
+    let root = tree("json", CONFIG);
+    let mut rls = start(&root);
+    let (status, body) = http_post(rls.addr, "/v1/decide", &json_for("10.1.0.1"));
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["allow"], true, "{body}");
+    assert_eq!(v["remaining"], 1);
+    assert_eq!(v["retry_after"], 0);
+    // gRPC takes the last one of the same counter.
+    assert_eq!(
+        ask(rls.addr, "10.1.0.1").await.overall_code,
+        Code::Ok as i32
+    );
+    let batch = format!(
+        r#"{{"requests":[{},{}]}}"#,
+        json_for("10.1.0.1"),
+        json_for("10.1.0.2")
+    );
+    let (status, body) = http_post(rls.addr, "/v1/decide/batch", &batch);
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let results = v["results"].as_array().unwrap();
+    assert_eq!(results[0]["allow"], false, "{body}");
+    let retry = results[0]["retry_after"].as_u64().unwrap();
+    assert!((1..=3600).contains(&retry), "{body}");
+    assert_eq!(results[1]["allow"], true);
+    let (status, body) = http_post(rls.addr, "/v1/decide", "{}");
+    assert_eq!(status, "HTTP/1.1 400 Bad Request");
+    assert!(body.contains("missing field"), "{body}");
+
+    let metrics = http_get(rls.addr, "/metrics");
+    for series in [
+        "edgefront_decision_requests_total{frontend=\"http\",outcome=\"ok\"} 1",
+        "edgefront_decision_requests_total{frontend=\"http\",outcome=\"over_limit\"} 1",
+        "edgefront_decision_requests_total{frontend=\"http\",outcome=\"invalid\"} 1",
+        "edgefront_decision_requests_total{frontend=\"rls\",outcome=\"ok\"} 1",
+    ] {
+        assert!(metrics.contains(series), "{series} missing from\n{metrics}");
+    }
+    assert_eq!(rls.stop(), Some(0));
+    let _ = std::fs::remove_dir_all(root);
+}
+
 #[test]
 fn a_config_the_service_refuses_exits_2() {
     let root = tree(

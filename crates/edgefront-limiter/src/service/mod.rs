@@ -8,6 +8,8 @@
 //! transactions; [`resp_cmds`] answers its commands (redis-cell's
 //! `CL.THROTTLE`, `INCR` and `EXPIRE` windows) from an in-process
 //! keyspace, so Redis limiter clients get decisions with no Redis to run.
+//! [`http_api`] is the HTTP JSON front end, `POST /v1/decide` and
+//! `/v1/decide/batch`, answering from the same engine as [`rls`].
 //!
 //! # The shared listener
 //!
@@ -17,8 +19,8 @@
 //! timeouts, header limits, HTTP/2 settings, graceful drain and TLS of the
 //! proxy's listener apply unchanged. Each [`Frontend`] owns a path prefix:
 //! [`rls::RateLimitService`] owns
-//! `/envoy.service.ratelimit.v3.RateLimitService/`, and the HTTP JSON API
-//! takes `/v1/` beside it. The server itself answers two more paths:
+//! `/envoy.service.ratelimit.v3.RateLimitService/`, and the HTTP JSON API,
+//! [`http_api::HttpApi`], takes `/v1/` beside it. The server itself answers two more paths:
 //!
 //! - `GET /healthcheck`: `200 OK` while serving and `503` once shutdown has
 //!   begun, so a balancer stops sending before the drain ends, as
@@ -83,6 +85,7 @@
 //! includes any wait for admission; refused requests are counted but not
 //! timed.
 
+pub mod http_api;
 pub mod proto;
 pub mod resp;
 pub mod resp_cmds;
