@@ -459,14 +459,24 @@ impl ShadowConns {
     pub fn lease(&self, endpoint: &Arc<str>) -> Option<Lease> {
         let slots = self.slots(endpoint);
         let max = self.max_per_endpoint;
-        let counted = slots
-            .busy
-            .fetch_update(Ordering::Acquire, Ordering::Relaxed, |b| {
-                (b < max).then_some(b + 1)
-            });
-        if counted.is_err() {
-            self.dialer.refused.fetch_add(1, Ordering::Relaxed);
-            return None;
+        // A compare-and-swap loop, written out: `fetch_update` is
+        // deprecated on newer toolchains and `try_update` is past the
+        // workspace's rust-version.
+        let mut busy = slots.busy.load(Ordering::Relaxed);
+        loop {
+            if busy >= max {
+                self.dialer.refused.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+            match slots.busy.compare_exchange_weak(
+                busy,
+                busy + 1,
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(now) => busy = now,
+            }
         }
         Some(Lease {
             slots,
