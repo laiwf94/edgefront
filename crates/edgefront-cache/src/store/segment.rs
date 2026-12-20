@@ -127,6 +127,12 @@ pub struct SegmentStore {
     /// Bytes the start's scan read from the segments: whole frames of the
     /// newest, headers alone of the sealed ones.
     pub scanned_bytes: AtomicU64,
+    /// Keys the store dropped on its own (segment eviction, or a record
+    /// found corrupt), kept for [`SegmentStore::take_dropped_keys`] once
+    /// [`SegmentStore::track_dropped_keys`] has turned it on. A front that
+    /// indexes several stores, such as [`super::multidisk::DiskSet`], reads
+    /// it to forget what a store forgot.
+    dropped_keys: Mutex<Option<Vec<Key>>>,
 }
 
 fn frame_sum(kind: u8, body: &[u8]) -> [u8; 16] {
@@ -214,6 +220,7 @@ impl SegmentStore {
             evicted_segments: AtomicU64::new(0),
             warm: false,
             scanned_bytes: AtomicU64::new(0),
+            dropped_keys: Mutex::new(None),
         };
         store.remove_old_layout()?;
         let mut on_disk: BTreeMap<u64, u64> = BTreeMap::new();
@@ -408,6 +415,11 @@ impl SegmentStore {
         self.index.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The capacity the segments are held to.
+    pub fn capacity(&self) -> u64 {
+        self.capacity
+    }
+
     /// The segment size this store rotates at.
     pub fn segment_bytes(&self) -> u64 {
         self.segment_bytes
@@ -506,12 +518,46 @@ impl SegmentStore {
             .filter(|(_, loc)| loc.segment == n)
             .map(|(k, _)| k.clone())
             .collect();
-        for key in keys {
-            index_remove(&mut index, &key);
+        for key in &keys {
+            index_remove(&mut index, key);
         }
         index.segments.remove(&n);
         drop(index);
+        self.note_dropped(keys);
         let _ = fs::remove_file(self.segment_path(n));
+    }
+
+    /// Records keys the store dropped on its own, when tracking is on.
+    fn note_dropped(&self, keys: impl IntoIterator<Item = Key>) {
+        let mut dropped = self
+            .dropped_keys
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(list) = dropped.as_mut() {
+            list.extend(keys);
+        }
+    }
+
+    /// Starts recording the keys the store drops on its own: those of an
+    /// evicted segment and records found corrupt. Removals the caller asks
+    /// for are not recorded.
+    pub fn track_dropped_keys(&self) {
+        let mut dropped = self
+            .dropped_keys
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        dropped.get_or_insert_with(Vec::new);
+    }
+
+    /// The keys dropped on their own since the last call, when tracking is
+    /// on. A key may since have been written again.
+    pub fn take_dropped_keys(&self) -> Vec<Key> {
+        self.dropped_keys
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
     }
 
     /// Writes an entry and syncs it. Returns false if it was too large to
@@ -595,6 +641,8 @@ impl SegmentStore {
         let mut index = self.lock();
         if index.map.get(key) == Some(loc) {
             index_remove(&mut index, key);
+            drop(index);
+            self.note_dropped(std::iter::once(Key::from(key)));
         }
     }
 
@@ -613,13 +661,21 @@ impl SegmentStore {
 
     /// Removes every entry carrying surrogate key `tag`.
     pub fn purge_tag(&self, tag: &str) -> usize {
-        let keys: Vec<Key> = self
-            .lock()
+        self.tagged(tag).iter().filter(|k| self.remove(k)).count()
+    }
+
+    /// The keys indexed with surrogate key `tag`.
+    pub fn tagged(&self, tag: &str) -> Vec<Key> {
+        self.lock()
             .tags
             .get(tag)
             .map(|k| k.iter().cloned().collect())
-            .unwrap_or_default();
-        keys.iter().filter(|k| self.remove(k)).count()
+            .unwrap_or_default()
+    }
+
+    /// Every indexed key, in no particular order.
+    pub fn keys(&self) -> Vec<Key> {
+        self.lock().map.keys().cloned().collect()
     }
 
     /// Rewrites the oldest sealed segment if less than [`COMPACT_BELOW`] of
