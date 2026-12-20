@@ -1,0 +1,37 @@
+The second 20 December run (#98), on its own 4-vCPU VM (Intel Xeon, Linux
+6.18, rustc 1.97.0), release builds of main at d1559dd. The proxy ran on
+CPUs 0-1 and the harness on 2-3, as scripts/bench-mirroring.sh runs them:
+
+  taskset -c 2-3 edgefront-bench mirroring --scenario SCENARIO \
+    --edgefront EDGEFRONT --proxy-cpus 0-1 --json DIR/mirroring.json
+
+slow/  crates/edgefront-bench/scenarios/mirroring.toml, 06:48 to 07:23 UTC
+fast/  crates/edgefront-bench/scenarios/mirroring_fast_shadow.toml, 07:23 to 07:43
+ab/    ../ab/scenario.toml with ../ab/edgefront-ab.sh as --edgefront,
+       07:43 to 08:03: EDGEFRONT_THREAD is d1559dd, EDGEFRONT_NO_THREAD is
+       d1559dd with shadow::copies returning None, so copies run on the
+       workers, as when the mirror's thread cannot start.
+
+Host probes (data/mirroring/2026-12-19/host/probe.toml, six baseline runs):
+
+04:36 UTC, release build of 232c111: p99 182, 205, 177, 186, 205, 234 us
+  (177 to 234, 32% apart). Steal 0.2%.
+04:40 UTC: p99 192, 197, 173, 219, 186, 221 us (173 to 221, 28% apart).
+06:00 UTC, before the runs: p99 153, 151, 152, 153, 146, 146 us
+  (146 to 153, 5% apart).
+08:03 UTC, after the runs: p99 146, 150, 135, 147, 193, 127 us
+  (127 to 193; 135 to 150 without its fifth run).
+
+A first attempt at slow/ from 06:05 was stopped by a time limit after 50
+of its 60 runs, before it wrote its summary, and is not used.
+
+paired.py prints each run's baseline range, and with --pair one mode's
+p99 and proxy CPU against another's in the same round:
+
+  python3 paired.py slow/mirroring.json fast/mirroring.json
+  python3 paired.py --pair "fast 100% no thread" "fast 100% thread" ab/mirroring.json
+
+slow/mirroring.json: 20 rounds, baseline (no mirror) p99 132 to 153 us (16% apart)
+fast/mirroring.json: 20 rounds, baseline (no mirror) p99 125 to 156 us (25% apart)
+ab/mirroring.json: 20 rounds, baseline (no mirror (thread)) p99 125 to 165 us (32% apart)
+  fast 100% thread against fast 100% no thread, 20 rounds: p99 median +10.9% (+6.8% to +20.0%, 95.9%), better in 3; proxy CPU +3.1 us a request (-0.3 to +9.6)
