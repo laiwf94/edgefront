@@ -1,0 +1,14 @@
+benches/shadow.rs (criterion, 100 samples), release, pinned to CPUs 0-1:
+  taskset -c 0-1 cargo bench -p edgefront-proxy --bench shadow
+The contended case is new in this change: two threads take a place for
+the same endpoint and give it back, back to back, and the time is per
+lease on one of them. Main's numbers come from main's shadow.rs with the
+new benches/shadow.rs.
+
+                                     main (232c111)   lock-free busy count   + one Arc a lease
+take_and_give_back/1                 53.97-54.09 ns   42.30-42.93 ns         33.78-34.02 ns
+take_and_give_back/100               54.28-54.52 ns   40.96-41.67 ns         32.74-32.90 ns
+contended/2                          1.238-1.412 us   767.2-782.0 ns         565.8-578.2 ns
+
+From main to the change: -37% on one thread, -57% with two threads on one
+endpoint.

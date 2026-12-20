@@ -13,7 +13,10 @@
 //!   idle or busy, connecting included. A copy that finds them all busy is
 //!   refused at once by [`ShadowConns::lease`], before anything is built or
 //!   sent, so a shadow that cannot keep up is sent what it can take and
-//!   the rest costs a lock and a counter.
+//!   the rest costs a lookup and a counter. The lease on a worker takes
+//!   no lock but the map's shared read lock: it counts the copy against
+//!   the endpoint's limit with one atomic step, and the copy takes an
+//!   idle connection, or opens one, later, on the mirror's thread.
 //! - **Kept.** A copy that ran out of time keeps its connection while the
 //!   mirror lingers ([`crate::mirror::MirrorTarget::linger`]); when the
 //!   late answer arrives and its body is read to the end, the connection
@@ -40,8 +43,8 @@ use std::collections::HashMap;
 use std::fmt;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -259,7 +262,7 @@ impl Gathered {
 }
 
 /// The hasher of [`ShadowConns`]'s map: 64-bit FNV-1a over the address.
-/// Every lease looks its endpoint up on a worker, under the map's mutex;
+/// Every lease looks its endpoint up on a worker, under the map's lock;
 /// std's SipHash took about a tenth of a lease there (#98). The addresses
 /// come from the configuration and discovery, not from clients, so the
 /// map needs no defence against chosen collisions.
@@ -287,12 +290,50 @@ impl Hasher for Fnv1a {
 }
 
 /// Connections to one endpoint.
-#[derive(Default)]
+///
+/// A lease counts in `busy` from the moment a worker takes it until its
+/// connection goes back to `idle` or closes. Every connection is either
+/// held by a lease or idle, and a lease opens one only when it finds
+/// `idle` empty, so the endpoint never has more connections than leases
+/// in `busy`, which never exceeds the limit. A lease is refused exactly
+/// when `busy` is at the limit: with fewer busy, an idle connection is
+/// waiting or there is room to open one.
 struct Slots {
-    /// Connections counted against the limit: idle, busy or connecting.
-    open: usize,
-    /// Idle connections and when each went idle, the latest last.
-    idle: Vec<(Sender, Instant)>,
+    /// The endpoint, `host:port`.
+    address: Arc<str>,
+    /// How to open a connection, and the counts; held here so a lease
+    /// holds these slots alone.
+    dialer: Arc<Dialer>,
+    /// Leases held: on a connection, opening one or about to take an idle
+    /// one. Taken on the workers without a lock.
+    busy: AtomicUsize,
+    /// Idle connections and when each went idle, the latest last. Only
+    /// the copies, on the mirror's thread, take and give back
+    /// connections, so its lock is not contended with the workers.
+    idle: Mutex<Vec<(Sender, Instant)>>,
+}
+
+impl Slots {
+    fn idle(&self) -> std::sync::MutexGuard<'_, Vec<(Sender, Instant)>> {
+        self.idle.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The latest idle connection still open and not idle too long,
+    /// closing those that are.
+    fn take_idle(&self) -> Option<Sender> {
+        let mut idle = self.idle();
+        while let Some((sender, since)) = idle.pop() {
+            if !sender.is_closed() && since.elapsed() < IDLE_TIMEOUT {
+                return Some(sender);
+            }
+        }
+        None
+    }
+
+    /// Ends a lease: its place goes back to the limit.
+    fn end(&self) {
+        self.busy.fetch_sub(1, Ordering::Release);
+    }
 }
 
 /// What [`ShadowConns`] has done, counted since it was made.
@@ -310,10 +351,15 @@ pub struct ShadowCounts {
 /// cluster, at most `max_per_endpoint` to each.
 pub struct ShadowConns {
     max_per_endpoint: usize,
+    dialer: Arc<Dialer>,
+    endpoints: RwLock<HashMap<Arc<str>, Arc<Slots>, ByAddress>>,
+}
+
+/// How a mirror's connections are opened, and what they have done.
+struct Dialer {
     connect_timeout: Duration,
     max_buf: usize,
     tls: Option<TlsTo>,
-    endpoints: Mutex<HashMap<Arc<str>, Slots, ByAddress>>,
     opened: AtomicU64,
     reused: AtomicU64,
     refused: AtomicU64,
@@ -323,7 +369,7 @@ impl fmt::Debug for ShadowConns {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ShadowConns")
             .field("max_per_endpoint", &self.max_per_endpoint)
-            .field("tls", &self.tls.is_some())
+            .field("tls", &self.tls())
             .field("counts", &self.counts())
             .finish_non_exhaustive()
     }
@@ -341,13 +387,15 @@ impl ShadowConns {
     ) -> ShadowConns {
         ShadowConns {
             max_per_endpoint: max_per_endpoint.max(1),
-            connect_timeout,
-            max_buf: max_header_bytes.max(MIN_BUFFER),
-            tls,
-            endpoints: Mutex::new(HashMap::default()),
-            opened: AtomicU64::new(0),
-            reused: AtomicU64::new(0),
-            refused: AtomicU64::new(0),
+            dialer: Arc::new(Dialer {
+                connect_timeout,
+                max_buf: max_header_bytes.max(MIN_BUFFER),
+                tls,
+                opened: AtomicU64::new(0),
+                reused: AtomicU64::new(0),
+                refused: AtomicU64::new(0),
+            }),
+            endpoints: RwLock::new(HashMap::default()),
         }
     }
 
@@ -358,84 +406,77 @@ impl ShadowConns {
 
     /// Whether the connections speak TLS.
     pub fn tls(&self) -> bool {
-        self.tls.is_some()
+        self.dialer.tls.is_some()
     }
 
     /// The counts now.
     pub fn counts(&self) -> ShadowCounts {
         ShadowCounts {
-            opened: self.opened.load(Ordering::Relaxed),
-            reused: self.reused.load(Ordering::Relaxed),
-            refused: self.refused.load(Ordering::Relaxed),
+            opened: self.dialer.opened.load(Ordering::Relaxed),
+            reused: self.dialer.reused.load(Ordering::Relaxed),
+            refused: self.dialer.refused.load(Ordering::Relaxed),
         }
     }
 
     /// The connections to `endpoint` counted against the limit now, and
     /// how many of them are idle.
     pub fn open(&self, endpoint: &str) -> (usize, usize) {
-        let map = self.endpoints.lock().unwrap_or_else(|p| p.into_inner());
-        map.get(endpoint).map_or((0, 0), |s| (s.open, s.idle.len()))
+        let map = self.endpoints.read().unwrap_or_else(|p| p.into_inner());
+        map.get(endpoint).map_or((0, 0), |s| {
+            let idle = s.idle().len();
+            (s.busy.load(Ordering::Acquire) + idle, idle)
+        })
     }
 
-    /// A connection to `endpoint` (`host:port`) for one copy: an idle one,
-    /// or the right to open one while fewer than the limit are open.
-    /// `None` when every connection to it is busy. Never waits.
-    pub fn lease(self: &Arc<Self>, endpoint: &Arc<str>) -> Option<Lease> {
-        let mut map = self.endpoints.lock().unwrap_or_else(|p| p.into_inner());
-        // Only an endpoint's first copy takes a reference to its address
-        // for the map; `entry` would take one for every lease.
-        if !map.contains_key(endpoint) {
-            map.insert(Arc::clone(endpoint), Slots::default());
+    /// `endpoint`'s slots, made on its first lease. Only that lease takes
+    /// a reference to the address, for the map; later ones share the map
+    /// with the other workers under its read lock.
+    fn slots(&self, endpoint: &Arc<str>) -> Arc<Slots> {
+        let map = self.endpoints.read().unwrap_or_else(|p| p.into_inner());
+        if let Some(slots) = map.get(endpoint) {
+            return Arc::clone(slots);
         }
-        let slots = map.get_mut(endpoint).expect("inserted above");
-        while let Some((sender, since)) = slots.idle.pop() {
-            if sender.is_closed() || since.elapsed() >= IDLE_TIMEOUT {
-                slots.open -= 1;
-                continue;
-            }
-            return Some(Lease {
-                conns: Arc::clone(self),
-                endpoint: Arc::clone(endpoint),
-                sender: Some(sender),
-                kept: false,
+        drop(map);
+        let mut map = self.endpoints.write().unwrap_or_else(|p| p.into_inner());
+        let slots = map
+            .entry(Arc::clone(endpoint))
+            .or_insert_with_key(|address| {
+                Arc::new(Slots {
+                    address: Arc::clone(address),
+                    dialer: Arc::clone(&self.dialer),
+                    busy: AtomicUsize::new(0),
+                    idle: Mutex::new(Vec::new()),
+                })
             });
-        }
-        if slots.open >= self.max_per_endpoint {
-            drop(map);
-            self.refused.fetch_add(1, Ordering::Relaxed);
+        Arc::clone(slots)
+    }
+
+    /// A place among the connections to `endpoint` (`host:port`) for one
+    /// copy: the copy takes an idle connection when it is sent, or opens
+    /// one. `None` when every connection to it is busy. Never waits, and
+    /// takes no lock but the map's read lock: an atomic step counts the
+    /// lease, and the idle list and its clock are left to the copy.
+    pub fn lease(&self, endpoint: &Arc<str>) -> Option<Lease> {
+        let slots = self.slots(endpoint);
+        let max = self.max_per_endpoint;
+        let counted = slots
+            .busy
+            .fetch_update(Ordering::Acquire, Ordering::Relaxed, |b| {
+                (b < max).then_some(b + 1)
+            });
+        if counted.is_err() {
+            self.dialer.refused.fetch_add(1, Ordering::Relaxed);
             return None;
         }
-        slots.open += 1;
         Some(Lease {
-            conns: Arc::clone(self),
-            endpoint: Arc::clone(endpoint),
+            slots,
             sender: None,
             kept: false,
         })
     }
+}
 
-    /// Puts a connection whose last answer was read to its end back on
-    /// the idle list. The connection keeps its place under the limit.
-    fn give_back(&self, endpoint: &Arc<str>, sender: Sender) {
-        let mut map = self.endpoints.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(slots) = map.get_mut(endpoint) else {
-            return;
-        };
-        if sender.is_closed() {
-            slots.open -= 1;
-        } else {
-            slots.idle.push((sender, Instant::now()));
-        }
-    }
-
-    /// Takes a closed or failed connection's place off the limit.
-    fn release(&self, endpoint: &Arc<str>) {
-        let mut map = self.endpoints.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(slots) = map.get_mut(endpoint) {
-            slots.open -= 1;
-        }
-    }
-
+impl Dialer {
     async fn connect(&self, endpoint: &str) -> Result<Sender, ClientError> {
         let tcp = tokio::time::timeout(self.connect_timeout, TcpStream::connect(endpoint))
             .await
@@ -488,8 +529,8 @@ impl ShadowConns {
 /// connection, or the right to open one. Dropped before its answer has
 /// been read to the end, it closes the connection and frees the place.
 pub struct Lease {
-    conns: Arc<ShadowConns>,
-    endpoint: Arc<str>,
+    slots: Arc<Slots>,
+    /// The connection, once the copy took or opened one.
     sender: Option<Sender>,
     /// Set once the connection, and its place, went back to the idle
     /// list.
@@ -499,8 +540,8 @@ pub struct Lease {
 impl fmt::Debug for Lease {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Lease")
-            .field("endpoint", &self.endpoint)
-            .field("idle", &self.sender.is_some())
+            .field("endpoint", &self.slots.address)
+            .field("connected", &self.sender.is_some())
             .finish()
     }
 }
@@ -508,11 +549,11 @@ impl fmt::Debug for Lease {
 impl Lease {
     /// The endpoint this lease is for.
     pub fn endpoint(&self) -> &str {
-        &self.endpoint
+        &self.slots.address
     }
 
-    /// Sends `req` on the leased connection, opening it first when the
-    /// lease holds none or its idle connection has since closed. The URI
+    /// Sends `req` on an idle connection to the endpoint, or on one it
+    /// opens when none is idle or the idle one has since closed. The URI
     /// is sent in origin form; the caller sets `Host` and the framing.
     /// The answer's body gives the connection back once read to its end.
     pub async fn send(
@@ -524,16 +565,16 @@ impl Lease {
             .path_and_query()
             .map_or_else(|| Uri::from_static("/"), |p| Uri::from(p.clone()));
         *req.uri_mut() = origin_form;
-        let idle = match self.sender.take() {
+        let idle = match self.slots.take_idle() {
             Some(mut s) => s.ready().await.is_ok().then_some(s),
             None => None,
         };
         let mut sender = match idle {
             Some(s) => {
-                self.conns.reused.fetch_add(1, Ordering::Relaxed);
+                self.slots.dialer.reused.fetch_add(1, Ordering::Relaxed);
                 s
             }
-            None => self.conns.connect(&self.endpoint).await?,
+            None => self.slots.dialer.connect(&self.slots.address).await?,
         };
         let resp = match sender.send_request(req).await {
             Ok(resp) => resp,
@@ -560,9 +601,9 @@ impl Drop for Lease {
             return;
         }
         // The connection, if any, closes with its sender: it is mid-way
-        // through an exchange or was never opened.
+        // through an exchange.
         self.sender = None;
-        self.conns.release(&self.endpoint);
+        self.slots.end();
     }
 }
 
@@ -577,9 +618,13 @@ impl LeasedBody {
         if let Some(mut lease) = self.lease.take()
             && let Some(sender) = lease.sender.take()
         {
-            // The place goes with the connection to the idle list.
+            // The connection goes to the idle list before the place is
+            // given back, so a lease that finds room finds it there too.
             lease.kept = true;
-            lease.conns.give_back(&lease.endpoint, sender);
+            if !sender.is_closed() {
+                lease.slots.idle().push((sender, Instant::now()));
+            }
+            lease.slots.end();
         }
     }
 }
@@ -675,15 +720,127 @@ mod tests {
         assert!(conns.lease(&copy).is_none());
         for a in &addrs {
             assert_eq!(conns.open(a), (2, 0), "{a}");
-            // Only the map's key and the two leases share the address.
-            assert_eq!(Arc::strong_count(a), 4, "{a}");
+            // Only the map's key and its slots share the address; a
+            // lease takes no reference to it.
+            assert_eq!(Arc::strong_count(a), 3, "{a}");
         }
         assert_eq!(conns.counts().refused, 301);
         drop(held);
         for a in &addrs {
             assert_eq!(conns.open(a), (0, 0), "{a}");
-            assert_eq!(Arc::strong_count(a), 2, "{a}");
+            assert_eq!(Arc::strong_count(a), 3, "{a}");
         }
+    }
+
+    /// A shadow on the loopback that answers every request on a
+    /// connection with a two-byte body, counting connections accepted and
+    /// the most open at once.
+    async fn keep_alive_shadow() -> (Arc<str>, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a loopback port");
+        let addr: Arc<str> = Arc::from(listener.local_addr().expect("bound").to_string());
+        let (accepted, peak) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let live = Arc::new(AtomicUsize::new(0));
+        let (a, p) = (Arc::clone(&accepted), Arc::clone(&peak));
+        tokio::spawn(async move {
+            while let Ok((mut tcp, _)) = listener.accept().await {
+                a.fetch_add(1, Ordering::SeqCst);
+                p.fetch_max(live.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                let live = Arc::clone(&live);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    'conn: while let Ok(n) = tcp.read(&mut chunk).await {
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        while let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            buf.drain(..end + 4);
+                            let ok = b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok";
+                            if tcp.write_all(ok).await.is_err() {
+                                break 'conn;
+                            }
+                        }
+                    }
+                    live.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+        (addr, accepted, peak)
+    }
+
+    #[test]
+    fn connections_never_outnumber_the_limit_and_idle_ones_go_to_the_next_copy() {
+        // Four threads lease and send 300 copies each to one endpoint with
+        // room for two connections, as the workers lease and the mirror's
+        // thread sends: the shadow never sees a third connection, every
+        // copy after the first two rides an idle one, and a lease dropped
+        // before it sends leaves the idle connections where they were.
+        use http_body_util::BodyExt;
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        rt.block_on(async {
+            let (addr, accepted, peak) = keep_alive_shadow().await;
+            let conns = Arc::new(ShadowConns::new(2, Duration::from_secs(1), 0, None));
+            let sent = Arc::new(AtomicUsize::new(0));
+            let tasks: Vec<_> = (0..4)
+                .map(|_| {
+                    let (conns, addr, sent) =
+                        (Arc::clone(&conns), Arc::clone(&addr), Arc::clone(&sent));
+                    tokio::spawn(async move {
+                        let mut done = 0;
+                        while done < 300 {
+                            let Some(lease) = conns.lease(&addr) else {
+                                tokio::task::yield_now().await;
+                                continue;
+                            };
+                            let req = Request::builder()
+                                .uri("/copy")
+                                .header(http::header::HOST, "shadow")
+                                .body(edgefront_core::body::empty())
+                                .expect("a request");
+                            let resp = lease.send(req).await.expect("the shadow answers");
+                            let body = resp.into_body().collect().await.expect("a body");
+                            assert_eq!(&body.to_bytes()[..], b"ok");
+                            done += 1;
+                            sent.fetch_add(1, Ordering::Relaxed);
+                        }
+                    })
+                })
+                .collect();
+            for t in tasks {
+                t.await.expect("every copy is sent");
+            }
+            let c = conns.counts();
+            assert_eq!(sent.load(Ordering::Relaxed), 1200);
+            assert!(c.opened <= 2, "{c:?}");
+            assert_eq!(c.opened as usize, accepted.load(Ordering::SeqCst));
+            assert!(peak.load(Ordering::SeqCst) <= 2);
+            assert_eq!(c.opened + c.reused, 1200, "{c:?}");
+            let (open, idle) = conns.open(&addr);
+            assert_eq!((open, idle), (c.opened as usize, c.opened as usize));
+            drop(conns.lease(&addr));
+            assert_eq!(conns.open(&addr), (open, idle));
+            // A lease that sends takes an idle connection rather than open
+            // another.
+            let lease = conns.lease(&addr).expect("room");
+            let req = Request::builder()
+                .uri("/again")
+                .header(http::header::HOST, "shadow")
+                .body(edgefront_core::body::empty())
+                .expect("a request");
+            let resp = lease.send(req).await.expect("the shadow answers");
+            assert_eq!(conns.open(&addr), (open, idle - 1));
+            resp.into_body().collect().await.expect("a body");
+            assert_eq!(conns.open(&addr), (open, idle));
+            assert_eq!(conns.counts().opened, c.opened);
+        });
     }
 
     #[test]

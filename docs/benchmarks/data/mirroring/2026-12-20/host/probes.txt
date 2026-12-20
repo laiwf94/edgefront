@@ -1,0 +1,17 @@
+Six baseline runs each of docs/benchmarks/data/mirroring/2026-12-19/host/probe.toml
+(no mirror, 5,000 requests a second, 64 connections, 15 s after 5 s of
+warm-up, the proxy on CPUs 0-1 and the harness on 2-3), 20 December 2026:
+
+  taskset -c 2-3 target/release/edgefront-bench mirroring \
+    --scenario docs/benchmarks/data/mirroring/2026-12-19/host/probe.toml \
+    --edgefront target/release/edgefront --proxy-cpus 0-1
+
+02:53 UTC, release build of main (232c111): p99 203, 193, 172, 172, 226,
+  182 us (172 to 226, 31% apart); p50 114 to 133 us. Steal: 72 ticks of
+  about 50,000 over the probe, 0.1%.
+03:08 UTC, release build of this change: p99 185, 180, 180, 182, 164,
+  174 us (164 to 185, 13% apart); p50 115 to 127 us.
+
+The second probe is within the 15% the 12 December host held (143 to 170 us,
+19% apart over 20 rounds), so the 20-round runs followed at once:
+slow/, fast/ and ab/.
