@@ -516,6 +516,14 @@ const COMMANDS: &[(&str, i32, Cmd)] = &[
     ("zremrangebyscore", 4, Cmd::Refused(msg::ZSET)),
 ];
 
+/// The name of every command [`RedisCommands`] answers, served or
+/// refused with an error naming what to use instead, in lower case.
+/// [`resp::serve`](super::resp::serve) answers `HELLO`, `AUTH`, `QUIT`,
+/// `MULTI`, `EXEC` and `DISCARD` before they reach it.
+pub fn command_names() -> impl Iterator<Item = &'static str> {
+    COMMANDS.iter().map(|(n, ..)| *n)
+}
+
 fn lookup(name: &[u8]) -> Option<(&'static str, i32, Cmd)> {
     COMMANDS
         .iter()

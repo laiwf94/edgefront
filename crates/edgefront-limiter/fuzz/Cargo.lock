@@ -260,8 +260,10 @@ dependencies = [
 name = "edgefront-limiter-fuzz"
 version = "0.0.0"
 dependencies = [
+ "bytes",
  "edgefront-limiter",
  "libfuzzer-sys",
+ "tokio",
  "toml",
 ]
 
