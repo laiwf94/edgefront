@@ -6,8 +6,12 @@
 //! one, so a 4 TB drive takes twice the objects of a 2 TB drive.
 //!
 //! **Placement.** A new object goes to the disk [`DiskSet::place`] names
-//! for its key: a stable 64-bit hash of the key, scaled onto the disks'
-//! cumulative weights. The hash does not depend on the process or the
+//! for its key, by weighted rendezvous hashing over the disks ([`place`]).
+//! Each disk is identified by its configured path, not its position, so
+//! listing the disks in another order moves nothing, adding a disk moves
+//! only the keys it takes (its share of the weight), and excluding or
+//! removing one moves only the keys it held. The hashes and the score are
+//! integer arithmetic that does not depend on the process, platform or
 //! Rust release, so a restart places every key where it was.
 //!
 //! **The index front.** Each store indexes its own objects. The set keeps
@@ -46,6 +50,10 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use super::segment::{MAX_SEGMENT, SegmentStore};
 use crate::object::{Entry, Key};
+
+pub mod place;
+
+use place::{Member, Placement};
 
 /// The most disks a set holds.
 pub const MAX_DISKS: usize = 64;
@@ -108,9 +116,7 @@ impl Disk {
 /// Several segment stores behind one index front.
 pub struct DiskSet {
     disks: Vec<Disk>,
-    /// Running sums of the disks' weights: disk `i` owns
-    /// `cumulative[i-1]..cumulative[i]`.
-    cumulative: Vec<u64>,
+    placement: Placement,
     front: Vec<Mutex<HashMap<Key, u8>>>,
 }
 
@@ -163,6 +169,7 @@ impl DiskSet {
             )));
         }
         let mut seen: Vec<PathBuf> = Vec::with_capacity(specs.len());
+        let mut seeds: Vec<u64> = Vec::with_capacity(specs.len());
         for spec in specs {
             if spec.max_bytes == 0 {
                 return Err(invalid(format!(
@@ -185,18 +192,24 @@ impl DiskSet {
                 )));
             }
             seen.push(real);
+            // Two paths whose seeds collide would draw the same for every
+            // key; vanishingly unlikely, but refused rather than skewed.
+            let seed = place::seed_of(&spec.path);
+            if seeds.contains(&seed) {
+                return Err(invalid(format!(
+                    "disk {}: its placement seed collides with another disk's; use another path",
+                    spec.path.display()
+                )));
+            }
+            seeds.push(seed);
         }
         let mut disks = Vec::with_capacity(specs.len());
-        let mut cumulative = Vec::with_capacity(specs.len());
-        let mut total: u64 = 0;
-        for spec in specs {
+        let mut members = Vec::with_capacity(specs.len());
+        for (spec, &seed) in specs.iter().zip(&seeds) {
             let store = open(spec)?;
             store.track_dropped_keys();
             let weight = spec.effective_weight();
-            total = total
-                .checked_add(weight)
-                .ok_or_else(|| invalid("the disks' weights add up past 2^64".into()))?;
-            cumulative.push(total);
+            members.push(Member { seed, weight });
             disks.push(Disk {
                 path: spec.path.clone(),
                 weight,
@@ -205,7 +218,7 @@ impl DiskSet {
         }
         let set = DiskSet {
             disks,
-            cumulative,
+            placement: Placement::new(members),
             front: (0..FRONT_SHARDS)
                 .map(|_| Mutex::new(HashMap::new()))
                 .collect(),
@@ -254,12 +267,20 @@ impl DiskSet {
         &self.disks
     }
 
-    /// The disk a write of `key` goes to: its hash scaled onto the disks'
-    /// cumulative weights.
+    /// The disk a write of `key` goes to, by weighted rendezvous hashing
+    /// over every disk.
     pub fn place(&self, key: &str) -> usize {
-        let total = *self.cumulative.last().expect("at least one disk");
-        let point = ((u128::from(key_hash(key)) * u128::from(total)) >> 64) as u64;
-        self.cumulative.partition_point(|&end| end <= point)
+        self.placement
+            .place(key)
+            .expect("a disk set has at least one disk")
+    }
+
+    /// The disk a write of `key` goes to among the disks whose bit is set
+    /// in `eligible` (bit `i` for disk `i`), or `None` if none is. A key
+    /// goes where it would in a set of only those disks, so excluding a
+    /// disk moves only the keys it held.
+    pub fn place_among(&self, key: &str, eligible: u64) -> Option<usize> {
+        self.placement.place_among(key, eligible)
     }
 
     /// The disk the front has `key` on.
@@ -705,9 +726,14 @@ mod tests {
             .map(|i| DiskSpec::new(d[0].0.join(i.to_string()), 1 << 20))
             .collect();
         assert_eq!(err(&many), io::ErrorKind::InvalidInput);
+        // Weights up to 2^64 - 1 each are fine: placement never adds them.
         let mut heavy = specs(&d, 1 << 20);
         heavy[0].weight = Some(u64::MAX);
-        assert_eq!(err(&heavy), io::ErrorKind::InvalidInput);
+        heavy[1].weight = Some(u64::MAX);
+        let set = DiskSet::open(&heavy).unwrap();
+        assert!(set.place_among("h/a", 0b10) == Some(1));
+        assert_eq!(set.place_among("h/a", 0), None);
+        drop(set);
         // A path that cannot be a directory.
         let file = d[1].0.join("file");
         fs::create_dir_all(&d[1].0).unwrap();
