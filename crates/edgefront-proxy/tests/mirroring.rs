@@ -389,7 +389,7 @@ async fn a_reload_keeps_the_counts_of_an_unchanged_mirror() {
     let p = start(&config(&live, &[&addr], "")).await;
     let c = client();
     // One after another: each copy is answered before the next request,
-    // since copies run on the mirror's thread, not the test's.
+    // since each copy runs as a task of its own, not the test's.
     for n in 1..=3 {
         send(&c, p.addr, "GET", "/", Bytes::new()).await;
         eventually("the copy", || {

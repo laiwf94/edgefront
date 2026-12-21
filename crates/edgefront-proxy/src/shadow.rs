@@ -16,7 +16,7 @@
 //!   the rest costs a lookup and a counter. The lease on a worker takes
 //!   no lock but the map's shared read lock: it counts the copy against
 //!   the endpoint's limit with one atomic step, and the copy takes an
-//!   idle connection, or opens one, later, on the mirror's thread.
+//!   idle connection, or opens one, when its task sends it.
 //! - **Kept.** A copy that ran out of time keeps its connection while the
 //!   mirror lingers ([`crate::mirror::MirrorTarget::linger`]); when the
 //!   late answer arrives and its body is read to the end, the connection
@@ -30,21 +30,14 @@
 //!
 //! The pool speaks cleartext or TLS as the shadow cluster does.
 //!
-//! The copies themselves run on [`copies`]: one thread of the process's
-//! own, with a runtime that drives every mirror's copies, their
-//! connections and their late answers. A primary's worker only takes a
-//! lease, builds the copy and hands it over, so a copy's writes, reads
-//! and wake-ups never sit in a worker's queue ahead of a primary's
-//! ([docs/benchmarks/mirroring.md]).
-//!
 //! [docs/benchmarks/mirroring.md]: https://github.com/laiwf94/edgefront/blob/main/docs/benchmarks/mirroring.md
 
 use std::collections::HashMap;
 use std::fmt;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -57,9 +50,6 @@ use hyper::client::conn::http1 as conn_http1;
 use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
 use tokio::net::TcpStream;
-use tokio::runtime::Handle;
-
-use crate::mirror::{CopyTask, Spawn};
 
 /// How long a copy that ran out of time keeps its HTTP/1.1 connection
 /// waiting for the late answer before the connection is closed.
@@ -70,196 +60,6 @@ pub const LINGER: Duration = Duration::from_secs(5);
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 
 type Sender = conn_http1::SendRequest<Body>;
-
-/// The name of the thread [`copies`] runs on.
-pub const COPIES_THREAD: &str = "edgefront-mirror";
-
-/// How long the mirror's thread gathers copies after the first one
-/// arrives before it starts them together.
-pub const GATHER: Duration = Duration::from_millis(1);
-
-/// A copy with less time than this left is started at once rather than
-/// gathered, so gathering never takes more than a few percent of a
-/// copy's time.
-pub const GATHER_FLOOR: Duration = Duration::from_millis(50);
-
-/// How long the mirror's thread keeps gathering, one [`GATHER`] after
-/// another, once copies stop arriving. While it does, a copy handed over
-/// joins the next gather without waking it, so a steady stream of copies
-/// costs the primaries' workers no wake-ups, and an idle proxy's thread
-/// sleeps until the next copy.
-pub const STAY_AWAKE: Duration = Duration::from_millis(10);
-
-/// The runtime every mirror's copies to an HTTP/1.1 shadow run on: a
-/// single-threaded runtime on a thread of its own ([`COPIES_THREAD`]),
-/// started on first use and kept for the life of the process. `None`
-/// when it cannot be started, and the copies then run beside the
-/// primaries as before.
-///
-/// One thread is enough for what it carries: a copy is a write, a read
-/// and a few task polls, and every mirror holds its copies to
-/// `max_in_flight` and its connections to `max_connections`, so a thread
-/// that falls behind refuses copies rather than queueing them.
-///
-/// Copies are gathered ([`Copies`]): a copy handed over while the thread
-/// sleeps wakes it, and the copies that arrive in the next [`GATHER`]
-/// start with it, so the thread wakes, and sleeps again, once for a few
-/// copies rather than once for each. Waking and sleeping cost a copy
-/// more than its own user-space work ([docs/benchmarks/mirroring.md]).
-/// The thread then keeps gathering for [`STAY_AWAKE`] after the last
-/// copy, so while copies keep coming no worker has to wake it.
-pub fn copies() -> Option<&'static Copies> {
-    static COPIES: OnceLock<Option<Copies>> = OnceLock::new();
-    COPIES.get_or_init(|| start_copies(COPIES_THREAD)).as_ref()
-}
-
-/// A runtime for copies on a new thread called `name`.
-fn start_copies(name: &str) -> Option<Copies> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| tracing::warn!(error = %e, "cannot start the mirror's runtime"))
-        .ok()?;
-    let copies = Copies {
-        handle: rt.handle().clone(),
-        gathered: Arc::new(Gathered::default()),
-    };
-    let gathered = Arc::clone(&copies.gathered);
-    std::thread::Builder::new()
-        .name(name.into())
-        // The hand-out runs as a task, not as block_on's own future: a
-        // task spawned from block_on's future wakes the runtime's driver
-        // (an eventfd write), one spawned from a task only queues it.
-        .spawn(move || {
-            rt.spawn(gathered.hand_out());
-            rt.block_on(std::future::pending::<()>());
-        })
-        .map_err(|e| tracing::warn!(error = %e, "cannot start the mirror's thread"))
-        .ok()?;
-    Some(copies)
-}
-
-/// The mirror's thread, as a place to run copies ([`copies`]).
-pub struct Copies {
-    handle: Handle,
-    gathered: Arc<Gathered>,
-}
-
-impl fmt::Debug for Copies {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Copies").finish_non_exhaustive()
-    }
-}
-
-impl Copies {
-    /// The thread's runtime, for work that is not a copy.
-    pub fn handle(&self) -> &Handle {
-        &self.handle
-    }
-
-    /// Copies handed over so far and the gathers that started some.
-    pub fn counts(&self) -> (u64, u64) {
-        (
-            self.gathered.copies.load(Ordering::Relaxed),
-            self.gathered.wakes.load(Ordering::Relaxed),
-        )
-    }
-
-    /// The times a copy handed over woke the thread from its sleep.
-    pub fn woken(&self) -> u64 {
-        self.gathered.woken.load(Ordering::Relaxed)
-    }
-}
-
-impl Spawn for Copies {
-    /// Gathers the copy, or starts it at once when it has less than
-    /// [`GATHER_FLOOR`] left.
-    fn spawn(&self, task: CopyTask, deadline: tokio::time::Instant) {
-        self.gathered.copies.fetch_add(1, Ordering::Relaxed);
-        if !gathers(deadline.saturating_duration_since(tokio::time::Instant::now())) {
-            drop(self.handle.spawn(task));
-            return;
-        }
-        let first = {
-            let mut q = self
-                .gathered
-                .queue
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            q.push(task);
-            q.len() == 1
-        };
-        // Only the first copy into an empty queue can need to wake the
-        // thread, and only when it has stopped gathering; the rest wait
-        // for the gather that is coming. The thread clears `awake` before
-        // it looks at the queue a last time, so a copy that saw it set
-        // was queued in time for that look.
-        if first && !self.gathered.awake.load(Ordering::SeqCst) {
-            self.gathered.woken.fetch_add(1, Ordering::Relaxed);
-            self.gathered.wake.notify_one();
-        }
-    }
-}
-
-/// Whether a copy with `left` before its deadline is gathered rather
-/// than started at once.
-fn gathers(left: Duration) -> bool {
-    left >= GATHER_FLOOR
-}
-
-/// Copies waiting for the mirror's thread to start them.
-#[derive(Default)]
-struct Gathered {
-    queue: Mutex<Vec<CopyTask>>,
-    wake: tokio::sync::Notify,
-    /// The thread is gathering, and will look at the queue again within
-    /// a [`GATHER`] without being woken.
-    awake: AtomicBool,
-    copies: AtomicU64,
-    wakes: AtomicU64,
-    woken: AtomicU64,
-}
-
-impl Gathered {
-    /// Runs on the mirror's thread for the life of the process: wakes
-    /// when the first copy arrives, gathers for [`GATHER`], and starts
-    /// what has arrived as tasks of its own runtime, which needs no wake.
-    /// It goes on gathering, one [`GATHER`] after another, until none
-    /// has brought a copy for [`STAY_AWAKE`], then sleeps.
-    async fn hand_out(self: Arc<Self>) {
-        let idle_gathers = (STAY_AWAKE.as_micros() / GATHER.as_micros()).max(1);
-        let mut batch = Vec::new();
-        loop {
-            self.wake.notified().await;
-            self.awake.store(true, Ordering::SeqCst);
-            let mut idle = 0;
-            while idle < idle_gathers {
-                tokio::time::sleep(GATHER).await;
-                std::mem::swap(&mut *self.lock(), &mut batch);
-                if batch.is_empty() {
-                    idle += 1;
-                    continue;
-                }
-                idle = 0;
-                self.wakes.fetch_add(1, Ordering::Relaxed);
-                for task in batch.drain(..) {
-                    drop(tokio::spawn(task));
-                }
-            }
-            self.awake.store(false, Ordering::SeqCst);
-            // A copy queued before `awake` was cleared did not wake the
-            // thread; one queued after it did, and its permit waits in
-            // `wake`. Either way the queue is not left behind.
-            if !self.lock().is_empty() {
-                self.wake.notify_one();
-            }
-        }
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<CopyTask>> {
-        self.queue.lock().unwrap_or_else(|p| p.into_inner())
-    }
-}
 
 /// The hasher of [`ShadowConns`]'s map: 64-bit FNV-1a over the address.
 /// Every lease looks its endpoint up on a worker, under the map's lock;
@@ -308,8 +108,8 @@ struct Slots {
     /// one. Taken on the workers without a lock.
     busy: AtomicUsize,
     /// Idle connections and when each went idle, the latest last. Only
-    /// the copies, on the mirror's thread, take and give back
-    /// connections, so its lock is not contended with the workers.
+    /// a copy's task takes one, when it sends, and gives it back, when
+    /// its answer ends; the lease itself never touches the list.
     idle: Mutex<Vec<(Sender, Instant)>>,
 }
 
@@ -672,30 +472,6 @@ impl HttpBody for LeasedBody {
 mod tests {
     use super::*;
 
-    /// Where and when a copy handed to `copies` with `left` before its
-    /// deadline ran.
-    fn ran_after(
-        copies: &Copies,
-        left: Duration,
-    ) -> std::sync::mpsc::Receiver<(Option<String>, std::thread::ThreadId, Instant)> {
-        let (tx, rx) = std::sync::mpsc::channel();
-        copies.spawn(
-            Box::pin(async move {
-                let me = std::thread::current();
-                let _ = tx.send((me.name().map(str::to_owned), me.id(), Instant::now()));
-            }),
-            tokio::time::Instant::now() + left,
-        );
-        rx
-    }
-
-    fn ran_on(copies: &Copies, left: Duration) -> (Option<String>, std::thread::ThreadId) {
-        let (name, id, _) = ran_after(copies, left)
-            .recv_timeout(Duration::from_secs(5))
-            .expect("the copies' runtime runs its tasks");
-        (name, id)
-    }
-
     #[test]
     fn the_address_hash_is_fnv_1a() {
         // FNV-1a's published 64-bit values.
@@ -785,8 +561,8 @@ mod tests {
     #[test]
     fn connections_never_outnumber_the_limit_and_idle_ones_go_to_the_next_copy() {
         // Four threads lease and send 300 copies each to one endpoint with
-        // room for two connections, as the workers lease and the mirror's
-        // thread sends: the shadow never sees a third connection, every
+        // room for two connections, as the workers lease and send the
+        // copies: the shadow never sees a third connection, every
         // copy after the first two rides an idle one, and a lease dropped
         // before it sends leaves the idle connections where they were.
         use http_body_util::BodyExt;
@@ -851,175 +627,5 @@ mod tests {
             assert_eq!(conns.open(&addr), (open, idle));
             assert_eq!(conns.counts().opened, c.opened);
         });
-    }
-
-    #[test]
-    fn copies_run_on_one_thread_of_their_own() {
-        let copies = copies().expect("the copies' runtime starts");
-        let (name, id) = ran_on(copies, Duration::from_secs(1));
-        assert_eq!(name.as_deref(), Some(COPIES_THREAD));
-        assert_ne!(id, std::thread::current().id());
-        // Every call hands out the same runtime, on the same thread,
-        // whether the copy is gathered or started at once.
-        let again = super::copies().expect("the copies' runtime is kept");
-        assert_eq!(ran_on(again, Duration::from_secs(1)).1, id);
-        assert_eq!(ran_on(again, Duration::from_millis(1)).1, id);
-        // It has timers and I/O, for deadlines and connections.
-        let (tx, rx) = std::sync::mpsc::channel();
-        copies.handle().spawn(async move {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-            let bound = tokio::net::TcpListener::bind("127.0.0.1:0").await.is_ok();
-            let _ = tx.send(bound);
-        });
-        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(true));
-    }
-
-    #[test]
-    fn copies_handed_over_together_start_on_one_wake() {
-        let copies = copies().expect("the copies' runtime starts");
-        // Other tests share the thread, so retry until a burst of copies
-        // lands in a gather of its own.
-        for _ in 0..20 {
-            let (handed, wakes) = copies.counts();
-            let sent = Instant::now();
-            let runs: Vec<_> = (0..8)
-                .map(|_| ran_after(copies, Duration::from_secs(1)))
-                .collect();
-            let ran: Vec<_> = runs
-                .iter()
-                .map(|r| {
-                    r.recv_timeout(Duration::from_secs(5))
-                        .expect("each copy runs")
-                })
-                .collect();
-            for (name, _, at) in &ran {
-                assert_eq!(name.as_deref(), Some(COPIES_THREAD));
-                // Gathered for about GATHER, never near the copy's second.
-                assert!(at.duration_since(sent) < Duration::from_millis(500));
-            }
-            let (handed_now, wakes_now) = copies.counts();
-            if handed_now - handed == 8 && wakes_now - wakes == 1 {
-                return;
-            }
-        }
-        panic!("eight copies handed over at once never started on one wake");
-    }
-
-    /// Waits until `copies` has run `n` copies handed over with `ran`.
-    fn all_ran(rx: &std::sync::mpsc::Receiver<String>, n: usize) {
-        for i in 0..n {
-            let name = rx
-                .recv_timeout(Duration::from_secs(5))
-                .unwrap_or_else(|_| panic!("copy {i} of {n} never ran"));
-            assert!(name.starts_with("test-copies"), "{name}");
-        }
-    }
-
-    fn hand(copies: &Copies, tx: &std::sync::mpsc::Sender<String>) {
-        let tx = tx.clone();
-        copies.spawn(
-            Box::pin(async move {
-                let name = std::thread::current().name().map(str::to_owned);
-                let _ = tx.send(name.unwrap_or_default());
-            }),
-            tokio::time::Instant::now() + Duration::from_secs(1),
-        );
-    }
-
-    #[test]
-    fn a_steady_stream_of_copies_wakes_the_thread_about_once() {
-        let copies = start_copies("test-copies-steady").expect("a copies runtime starts");
-        let (tx, rx) = std::sync::mpsc::channel();
-        // A copy every 250 us for 30 ms: the thread, gathering every
-        // GATHER while copies come, never goes back to sleep, so the
-        // workers wake it once rather than once a gather. It sleeps only
-        // after STAY_AWAKE with nothing queued, so each gap that long the
-        // test thread was held off the CPU for may cost one wake more.
-        // A copy is queued between `start` and `end` of its hand-over, so
-        // the time from one's start to the next one's end bounds the gap.
-        let mut long_gaps = 0;
-        let mut last_start = Instant::now();
-        for _ in 0..120 {
-            let start = Instant::now();
-            hand(&copies, &tx);
-            if Instant::now().duration_since(last_start) >= STAY_AWAKE {
-                long_gaps += 1;
-            }
-            last_start = start;
-            std::thread::sleep(Duration::from_micros(250));
-        }
-        all_ran(&rx, 120);
-        let (handed, gathers) = copies.counts();
-        assert_eq!(handed, 120);
-        assert!(gathers >= 2, "{gathers} gathers");
-        let woken = copies.woken();
-        assert!(
-            (1..=1 + long_gaps).contains(&woken),
-            "woken {woken} times for 120 copies with {long_gaps} gaps of STAY_AWAKE"
-        );
-
-        // Once copies stop for STAY_AWAKE the thread sleeps, and the next
-        // copy wakes it and still runs at once.
-        let asleep = Instant::now();
-        while copies.gathered.awake.load(Ordering::SeqCst) {
-            assert!(
-                asleep.elapsed() < Duration::from_secs(5),
-                "the thread never sleeps"
-            );
-            std::thread::sleep(STAY_AWAKE);
-        }
-        let sent = Instant::now();
-        hand(&copies, &tx);
-        all_ran(&rx, 1);
-        assert!(sent.elapsed() < Duration::from_millis(500));
-        assert_eq!(copies.woken(), woken + 1);
-    }
-
-    #[test]
-    fn copies_racing_the_thread_to_sleep_are_never_left_behind() {
-        let copies = Arc::new(start_copies("test-copies-race").expect("a copies runtime starts"));
-        let (tx, rx) = std::sync::mpsc::channel();
-        // Gaps from nothing to past STAY_AWAKE, so copies land in every
-        // part of the thread's cycle, the moment it goes to sleep among
-        // them, from four threads at once.
-        let senders: Vec<_> = (0..4u64)
-            .map(|t| {
-                let (copies, tx) = (Arc::clone(&copies), tx.clone());
-                std::thread::spawn(move || {
-                    let mut x = t + 1;
-                    for _ in 0..60 {
-                        hand(&copies, &tx);
-                        x = x
-                            .wrapping_mul(6364136223846793005)
-                            .wrapping_add(1442695040888963407);
-                        let gap = (x >> 33) % (STAY_AWAKE.as_micros() as u64 * 3 / 2);
-                        std::thread::sleep(Duration::from_micros(gap));
-                    }
-                })
-            })
-            .collect();
-        for s in senders {
-            s.join().unwrap();
-        }
-        all_ran(&rx, 240);
-        assert_eq!(copies.counts().0, 240);
-        assert!(copies.woken() >= 1);
-    }
-
-    #[test]
-    fn a_copy_short_of_time_starts_without_waiting_for_a_gather() {
-        // Gathering takes at most GATHER of the copy's time, and only from
-        // copies with twenty times that and more left.
-        assert!(GATHER_FLOOR >= GATHER * 20);
-        assert!(gathers(Duration::from_secs(1)));
-        assert!(gathers(GATHER_FLOOR));
-        assert!(!gathers(GATHER_FLOOR - Duration::from_nanos(1)));
-        assert!(!gathers(Duration::ZERO));
-        // Such a copy still runs on the mirror's thread.
-        let copies = copies().expect("the copies' runtime starts");
-        let (name, _, _) = ran_after(copies, GATHER_FLOOR / 2)
-            .recv_timeout(Duration::from_secs(5))
-            .expect("the copy runs");
-        assert_eq!(name.as_deref(), Some(COPIES_THREAD));
     }
 }

@@ -1,0 +1,19 @@
+21 December (#98), a 4-vCPU VM (Intel Xeon, Linux 6.18), release build of
+main with the mirror's thread removed, so copies to an HTTP/1.1 shadow run
+on the workers. The proxy ran on CPUs 0-1 and the harness on 2-3:
+
+  taskset -c 2-3 edgefront-bench mirroring --scenario SCENARIO \
+    --edgefront target/release/edgefront --proxy-cpus 0-1 --json DIR/mirroring.json
+
+probe.md  data/mirroring/2026-12-19/host/probe.toml at 04:41 UTC: baseline
+          p99 212, 209, 238, 168, 184, 177 us (168 to 238, 42% apart), too
+          noisy for the 20-round p99 runs.
+mirroring.md, mirroring.json  scenario.toml, 04:43 to 04:48 UTC, eight
+          rounds of the baseline and of 100% to the fast shadow.
+
+  python3 ../../2026-12-20/quiet/paired.py --pair "no mirror" "fast shadow, 100%" mirroring.json
+
+  baseline (no mirror) p99 171 to 433 us (153% apart)
+  fast shadow, 100% against no mirror, 8 rounds: p99 median +6.1%
+  (-49.5% to +30.3%, 99.2%), better in 3; proxy CPU +18.8 us a request
+  (-1.5 to +24.0)

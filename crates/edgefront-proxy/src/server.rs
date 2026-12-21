@@ -150,7 +150,7 @@ use crate::forwarded;
 use crate::grpc;
 use crate::health::{self, Checker};
 use crate::mirror::{
-    Mirror, MirrorCounts, MirrorFuture, MirrorPolicy, MirrorTarget, Refused, Reserved, Spawn, Tee,
+    Mirror, MirrorCounts, MirrorFuture, MirrorPolicy, MirrorTarget, Refused, Reserved, Tee,
 };
 use crate::outlier::Detector;
 use crate::path::RequestTarget;
@@ -554,16 +554,6 @@ impl MirrorTarget for ShadowCluster {
         } else {
             Duration::ZERO
         }
-    }
-
-    /// Copies over the mirror's own HTTP/1.1 connections run on the
-    /// mirror's thread ([`shadow::copies`]), which drives those
-    /// connections too. An HTTP/2 copy stays beside the primaries: its
-    /// stream rides the cluster's pooled connections, which a copy may
-    /// open, and those connections belong on the workers.
-    fn runtime(&self) -> Option<&dyn Spawn> {
-        self.conns.as_ref()?;
-        shadow::copies().map(|c| c as &dyn Spawn)
     }
 }
 

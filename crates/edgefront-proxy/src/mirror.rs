@@ -35,12 +35,11 @@
 //!   before the copy is built, when it has no connection to spare
 //!   ([`Refused`]); that request is not mirrored either, and costs no
 //!   allocation.
-//! - **Off the primaries' workers, where the target allows.** A target
-//!   may name a runtime of its own for its copies
-//!   ([`MirrorTarget::runtime`]); the copy's task then runs there, and
-//!   the primary's worker only builds the copy and hands it over. The
-//!   proxy's HTTP/1.1 shadows use [`crate::shadow::copies`], one thread
-//!   for every mirror in the process.
+//! - **Beside the primaries.** The copy's task runs on the runtime that
+//!   teed the request. A thread of its own for the copies cost the
+//!   primaries' p99 about 11% more than the workers did, as a third busy
+//!   thread on the same cores ([docs/benchmarks/mirroring.md]), so it was
+//!   retired.
 //! - **No feedback.** Nothing the mirror does reaches the primary: its
 //!   errors, its status and its body end in [`MirrorStats`].
 //!
@@ -54,6 +53,8 @@
 //! When the primary path stops reading the body before its end, because
 //! the client went away or the request failed, the [`Tee`] is dropped and
 //! the mirror's body breaks, so a request is mirrored whole or not at all.
+//!
+//! [docs/benchmarks/mirroring.md]: https://github.com/laiwf94/edgefront/blob/main/docs/benchmarks/mirroring.md
 
 use std::fmt;
 use std::future::Future;
@@ -70,7 +71,6 @@ use http::uri::Authority;
 use http::{HeaderMap, Request, Response, Uri};
 use http_body_util::BodyExt;
 use hyper::body::{Body as HttpBody, Frame, SizeHint};
-use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 
 use crate::balancer::rng::Rng;
@@ -160,38 +160,15 @@ pub trait MirrorTarget: Send + Sync + 'static {
     /// is built, so a refused copy costs no allocation; it must not wait.
     ///
     /// The [`Reserved`] is called with the copy, whose URI is in origin
-    /// form (`/path?query`) as the primary's was, on the runtime the
-    /// copy runs on ([`MirrorTarget::runtime`]); its future answers once
-    /// the response head has arrived.
+    /// form (`/path?query`) as the primary's was, in the copy's task on
+    /// the runtime that teed the request; its future answers once the
+    /// response head has arrived.
     fn reserve(&self, headers: &HeaderMap) -> Result<Reserved, Refused>;
 
     /// How long a copy that ran out of time keeps waiting for its answer
     /// before it is dropped. Zero drops it at the deadline.
     fn linger(&self) -> Duration {
         Duration::ZERO
-    }
-
-    /// Where the copy's task runs: sending it, reading its answer and
-    /// lingering. `None` runs it on the runtime that called
-    /// [`Mirror::tee`], beside the primaries.
-    fn runtime(&self) -> Option<&dyn Spawn> {
-        None
-    }
-}
-
-/// A copy's task, boxed to cross to the runtime it runs on.
-pub type CopyTask = Pin<Box<dyn Future<Output = ()> + Send>>;
-
-/// A runtime a [`MirrorTarget`] runs its copies on.
-pub trait Spawn: Send + Sync {
-    /// Runs `task`, a copy whose time runs out at `deadline`. It must
-    /// not wait, and the task must start well before the deadline.
-    fn spawn(&self, task: CopyTask, deadline: tokio::time::Instant);
-}
-
-impl Spawn for Handle {
-    fn spawn(&self, task: CopyTask, _: tokio::time::Instant) {
-        drop(Handle::spawn(self, task));
     }
 }
 
@@ -479,10 +456,7 @@ impl Mirror {
                 }
             }
         };
-        match self.target.runtime() {
-            Some(rt) => rt.spawn(Box::pin(task), deadline),
-            None => drop(tokio::spawn(task)),
-        }
+        drop(tokio::spawn(task));
         req
     }
 }
@@ -1595,15 +1569,14 @@ mod tests {
         assert!(no_host.headers().get(header::HOST).is_none());
     }
 
-    /// Runs every copy on a runtime of its own, recording the thread the
-    /// copy ran on and the body it got.
-    struct Elsewhere {
-        rt: Handle,
+    /// Records the thread each copy ran on and the body it got.
+    #[derive(Default)]
+    struct WhereRan {
         ran_on: Mutex<Option<String>>,
         body: Mutex<Option<Bytes>>,
     }
 
-    impl MirrorTarget for Arc<Elsewhere> {
+    impl MirrorTarget for Arc<WhereRan> {
         fn reserve(&self, _: &HeaderMap) -> Result<Reserved, Refused> {
             let me = Arc::clone(self);
             Ok(Box::new(move |req| {
@@ -1615,65 +1588,43 @@ mod tests {
                 })
             }))
         }
-
-        fn runtime(&self) -> Option<&dyn Spawn> {
-            Some(&self.rt)
-        }
     }
 
-    /// Spins, without yielding to the runtime it is called on, until
-    /// `done` holds or five seconds pass.
-    fn spin_until(done: impl Fn() -> bool) -> bool {
-        let until = std::time::Instant::now() + Duration::from_secs(5);
-        while std::time::Instant::now() < until {
-            if done() {
-                return true;
-            }
-            std::thread::yield_now();
-        }
-        done()
-    }
-
+    /// A copy runs as a task of the runtime that teed its request, on the
+    /// primaries' workers: no thread of its own and no hand-over (#98).
     #[test]
-    fn a_target_runtime_carries_the_copy_while_the_primaries_are_busy() {
-        let copies = tokio::runtime::Builder::new_multi_thread()
+    fn a_copy_runs_on_the_runtime_that_teed_it() {
+        let primaries = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
-            .thread_name("copies-test")
+            .thread_name("primaries-test")
             .enable_all()
             .build()
             .unwrap();
-        let target = Arc::new(Elsewhere {
-            rt: copies.handle().clone(),
-            ran_on: Mutex::new(None),
-            body: Mutex::new(None),
-        });
-        let m = Mirror::new(
-            MirrorPolicy::default(),
-            Arc::new(Arc::clone(&target)),
-            Arc::new(SplitMix64::new(7)),
-        )
-        .unwrap();
-        // The primaries' runtime has one thread, kept busy below: a copy
-        // spawned on it could not run until it is free.
-        let primaries = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
+        let target = Arc::new(WhereRan::default());
+        let m = Arc::new(
+            Mirror::new(
+                MirrorPolicy::default(),
+                Arc::new(Arc::clone(&target)),
+                Arc::new(SplitMix64::new(7)),
+            )
+            .unwrap(),
+        );
+        let teeing = Arc::clone(&m);
+        primaries.block_on(async move {
+            tokio::spawn(async move {
+                let mut req = get("a.com");
+                *req.body_mut() = Full::new(Bytes::from_static(b"abc"));
+                let out = teeing.tee(req);
+                assert!(out.body().mirroring());
+                assert_eq!(read(out.into_body()).await, "abc");
+                settled(&teeing).await;
+            })
+            .await
             .unwrap();
-        primaries.block_on(async {
-            let mut req = get("a.com");
-            *req.body_mut() = Full::new(Bytes::from_static(b"abc"));
-            let out = m.tee(req);
-            assert!(out.body().mirroring());
-            assert_eq!(read(out.into_body()).await, "abc");
-            // Busy: the copy must finish without this thread.
-            assert!(
-                spin_until(|| m.in_flight() == 0),
-                "the copy waited for the primaries' thread"
-            );
         });
         assert_eq!(
             target.ran_on.lock().unwrap().as_deref(),
-            Some("copies-test")
+            Some("primaries-test")
         );
         assert_eq!(target.body.lock().unwrap().as_deref(), Some(&b"abc"[..]));
         assert_eq!(
@@ -1684,15 +1635,6 @@ mod tests {
                 ..MirrorCounts::default()
             }
         );
-        // A retargeted mirror runs its copies where the new target says.
-        let back = Recording::new(Behaviour::Answer);
-        let moved = m.retarget(Arc::new(Arc::clone(&back)));
-        primaries.block_on(async {
-            let _ = read(moved.tee(get("b.com")).into_body()).await;
-            back.done.notified().await;
-            settled(&moved).await;
-        });
-        assert_eq!(back.seen.lock().unwrap().len(), 1);
     }
 
     /// Records the headers it is asked to take room for, and whether it
