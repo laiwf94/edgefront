@@ -132,10 +132,36 @@ async fn scripted(reply: &'static [u8]) -> Scripted {
     Scripted { addr, seen, count }
 }
 
-/// An address nothing listens on.
-async fn dead() -> String {
-    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    l.local_addr().unwrap().to_string()
+/// An address that refuses connections: a socket bound to a free port and
+/// never listening, so a connect gets a reset. The socket holds the port for
+/// as long as the test keeps it, so a server another test starts meanwhile
+/// cannot be given the same port, as it could once a listener was dropped.
+struct Dead {
+    addr: String,
+    _socket: tokio::net::TcpSocket,
+}
+
+impl std::fmt::Display for Dead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.addr)
+    }
+}
+
+impl std::ops::Deref for Dead {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.addr
+    }
+}
+
+async fn dead() -> Dead {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = socket.local_addr().unwrap().to_string();
+    Dead {
+        addr,
+        _socket: socket,
+    }
 }
 
 /// Serves the fake upstream on a free port until it is dropped.
