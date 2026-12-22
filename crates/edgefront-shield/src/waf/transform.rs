@@ -429,9 +429,11 @@ fn escape_seq_decode(v: &[u8]) -> Option<Vec<u8>> {
 /// `hexDecode`: pairs of hex digits as bytes, up to the first pair that is
 /// not one.
 fn hex_decode(v: &[u8]) -> Vec<u8> {
-    v.chunks_exact(2)
-        .take_while(|p| p[0].is_ascii_hexdigit() && p[1].is_ascii_hexdigit())
-        .map(|p| x2c(p[0], p[1]))
+    v.as_chunks::<2>()
+        .0
+        .iter()
+        .take_while(|&&[hi, lo]| hi.is_ascii_hexdigit() && lo.is_ascii_hexdigit())
+        .map(|&[hi, lo]| x2c(hi, lo))
         .collect()
 }
 
@@ -963,11 +965,11 @@ fn md5(v: &[u8]) -> [u8; 16] {
     }
     msg.extend_from_slice(&((v.len() as u64).wrapping_mul(8)).to_le_bytes());
     let mut h: [u32; 4] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476];
-    for block in msg.chunks_exact(64) {
-        let m: Vec<u32> = block
-            .chunks_exact(4)
-            .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
-            .collect();
+    for block in msg.as_chunks::<64>().0 {
+        let m: [u32; 16] = std::array::from_fn(|i| {
+            let w = block.as_chunks::<4>().0[i];
+            u32::from_le_bytes(w)
+        });
         let [mut a, mut b, mut c, mut d] = h;
         for i in 0..64 {
             let (f, g) = match i / 16 {
@@ -988,8 +990,8 @@ fn md5(v: &[u8]) -> [u8; 16] {
         h[3] = h[3].wrapping_add(d);
     }
     let mut out = [0u8; 16];
-    for (o, w) in out.chunks_exact_mut(4).zip(h) {
-        o.copy_from_slice(&w.to_le_bytes());
+    for (o, w) in out.as_chunks_mut::<4>().0.iter_mut().zip(h) {
+        *o = w.to_le_bytes();
     }
     out
 }
