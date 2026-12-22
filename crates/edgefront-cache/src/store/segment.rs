@@ -603,35 +603,70 @@ impl SegmentStore {
         Ok(kept)
     }
 
-    /// Reads the frame at `loc` and checks it.
-    fn read_frame(&self, loc: &Loc) -> Option<Vec<u8>> {
-        let mut file = File::open(self.segment_path(loc.segment)).ok()?;
-        file.seek(SeekFrom::Start(loc.offset)).ok()?;
+    /// Reads the frame at `loc` and checks it. `Ok(None)` is a frame that
+    /// is gone with its segment, short or damaged; `Err` is the disk
+    /// failing to read it.
+    fn read_frame(&self, loc: &Loc) -> io::Result<Option<Vec<u8>>> {
+        let mut file = match File::open(self.segment_path(loc.segment)) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        file.seek(SeekFrom::Start(loc.offset))?;
         let mut buf = vec![0u8; loc.frame as usize];
-        file.read_exact(&mut buf).ok()?;
-        let head: &[u8; FRAME_HEADER] = buf[..FRAME_HEADER].try_into().ok()?;
-        let (kind, len, sum) = parse_header(head)?;
+        match file.read_exact(&mut buf) {
+            Ok(()) => {}
+            // Truncated under the index: damage, not a failing disk.
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+            Err(e) => return Err(e),
+        }
+        let Some(head) = buf.get(..FRAME_HEADER) else {
+            return Ok(None);
+        };
+        let head: &[u8; FRAME_HEADER] = head.try_into().expect("FRAME_HEADER bytes");
+        let Some((kind, len, sum)) = parse_header(head) else {
+            return Ok(None);
+        };
         let body = buf.split_off(FRAME_HEADER);
-        (kind == PUT && len == body.len() as u64 && frame_sum(kind, &body) == sum).then_some(body)
+        Ok(
+            (kind == PUT && len == body.len() as u64 && frame_sum(kind, &body) == sum)
+                .then_some(body),
+        )
     }
 
     /// Reads an entry. A record that fails its checks is dropped.
     pub fn get(&self, key: &str) -> Option<Entry> {
-        let loc = self.lock().map.get(key).cloned()?;
-        let Some(body) = self.read_frame(&loc) else {
-            // Gone with its segment, or damaged: either way not served.
-            if self.lock().segments.contains_key(&loc.segment) {
-                self.dropped.fetch_add(1, Ordering::Relaxed);
+        self.try_get(key).unwrap_or(None)
+    }
+
+    /// As [`SegmentStore::get`], but tells a failing disk apart from a
+    /// missing or damaged record: `Err` is an I/O error reading it. The
+    /// record is not served either way, and is dropped from the index.
+    pub fn try_get(&self, key: &str) -> io::Result<Option<Entry>> {
+        let Some(loc) = self.lock().map.get(key).cloned() else {
+            return Ok(None);
+        };
+        let body = match self.read_frame(&loc) {
+            Ok(Some(body)) => body,
+            Ok(None) => {
+                // Gone with its segment, or damaged: either way not served.
+                if self.lock().segments.contains_key(&loc.segment) {
+                    self.dropped.fetch_add(1, Ordering::Relaxed);
+                }
+                self.forget(key, &loc);
+                return Ok(None);
             }
-            self.forget(key, &loc);
-            return None;
+            Err(e) => {
+                self.forget(key, &loc);
+                return Err(e);
+            }
         };
         match codec::decode(&body) {
-            Ok((stored_key, entry)) if &*stored_key == key => Some(entry),
+            Ok((stored_key, entry)) if &*stored_key == key => Ok(Some(entry)),
             _ => {
                 self.dropped.fetch_add(1, Ordering::Relaxed);
                 self.forget(key, &loc);
-                None
+                Ok(None)
             }
         }
     }
@@ -649,14 +684,50 @@ impl SegmentStore {
     /// Removes an entry, appending a tombstone so a restart does not bring
     /// it back.
     pub fn remove(&self, key: &str) -> bool {
-        let mut active = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
-        if !index_remove(&mut self.lock(), key) {
-            return false;
-        }
         // Without the tombstone the object would come back after a crash;
         // that costs a stale hit at worst, never a corrupt one.
-        let _ = self.append(&mut active, DELETE, key.as_bytes(), true);
-        true
+        self.try_remove(key).unwrap_or(true)
+    }
+
+    /// As [`SegmentStore::remove`], but returns the error writing the
+    /// tombstone. The entry is out of the index either way.
+    pub fn try_remove(&self, key: &str) -> io::Result<bool> {
+        let mut active = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        if !index_remove(&mut self.lock(), key) {
+            return Ok(false);
+        }
+        self.append(&mut active, DELETE, key.as_bytes(), true)?;
+        Ok(true)
+    }
+
+    /// Deletes every segment and the snapshot, leaving the store empty.
+    /// Keys it held are not reported as dropped. On an error the index is
+    /// empty and some segment files may remain; a restart replays them.
+    pub fn clear(&self) -> io::Result<()> {
+        let mut active = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        *active = None;
+        let segments: Vec<u64> = {
+            let mut index = self.lock();
+            let segments = index.segments.keys().copied().collect();
+            *index = Index::default();
+            segments
+        };
+        let mut first_error = None;
+        for n in segments {
+            match fs::remove_file(self.segment_path(n)) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                    first_error.get_or_insert(e);
+                }
+                _ => {}
+            }
+        }
+        match fs::remove_file(self.dir.join(index::SNAPSHOT)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                first_error.get_or_insert(e);
+            }
+            _ => {}
+        }
+        first_error.map_or(Ok(()), Err)
     }
 
     /// Removes every entry carrying surrogate key `tag`.
@@ -701,7 +772,9 @@ impl SegmentStore {
             (n, keys)
         };
         for (key, loc) in keys {
-            let Some(body) = self.read_frame(&loc) else {
+            // A frame the disk fails to read stops the compaction with the
+            // segment and its records left as they are.
+            let Some(body) = self.read_frame(&loc)? else {
                 self.dropped.fetch_add(1, Ordering::Relaxed);
                 self.forget(&key, &loc);
                 continue;
@@ -1158,6 +1231,82 @@ pub(crate) mod tests {
         store.put(&"h/a".into(), &entry("", "payload")).unwrap();
         fs::remove_file(only_segment(&dir)).unwrap();
         assert!(store.get("h/a").is_none());
+        assert!(store.is_empty());
+    }
+
+    #[test]
+    fn a_failing_read_is_an_error_and_a_truncated_record_is_not() {
+        let dir = TempDir::new("seg-ioerr");
+        let store = SegmentStore::open(&dir.0, 1 << 20).unwrap();
+        store.put(&"h/a".into(), &entry("", "payload")).unwrap();
+        store.put(&"h/b".into(), &entry("", "payload")).unwrap();
+        // A segment that is a directory reads with EISDIR: the disk
+        // failing, not a missing record.
+        let seg = only_segment(&dir);
+        let moved = dir.0.join("moved");
+        fs::rename(&seg, &moved).unwrap();
+        fs::create_dir(&seg).unwrap();
+        assert!(store.try_get("h/a").is_err());
+        // Not served again, and forgotten.
+        assert!(!store.contains("h/a"));
+        assert_eq!(store.dropped.load(Ordering::Relaxed), 0);
+        fs::remove_dir(&seg).unwrap();
+        // Cut short under the index: damage, a plain miss.
+        let bytes = fs::read(&moved).unwrap();
+        fs::write(&seg, &bytes[..bytes.len() - 1]).unwrap();
+        assert!(matches!(store.try_get("h/b"), Ok(None)));
+        assert!(store.is_empty());
+        assert!(matches!(store.try_get("h/never"), Ok(None)));
+    }
+
+    #[test]
+    fn a_tombstone_that_cannot_be_written_is_an_error() {
+        let dir = TempDir::new("seg-rmerr");
+        // One frame per segment, so the tombstone starts a segment.
+        let store = SegmentStore::open_with(&dir.0, 1 << 20, 1).unwrap();
+        store.put(&"h/a".into(), &entry("", "payload")).unwrap();
+        let segments = dir.0.join("segments");
+        fs::rename(&segments, dir.0.join("segments.ok")).unwrap();
+        fs::write(&segments, b"x").unwrap();
+        assert!(store.try_remove("h/a").is_err());
+        assert!(!store.contains("h/a"));
+        assert!(matches!(store.try_remove("h/a"), Ok(false)));
+        assert!(!store.remove("h/a"));
+        fs::remove_file(&segments).unwrap();
+        fs::rename(dir.0.join("segments.ok"), &segments).unwrap();
+    }
+
+    #[test]
+    fn clear_empties_the_store_and_its_directory() {
+        let dir = TempDir::new("seg-clear");
+        let store = SegmentStore::open_with(&dir.0, 1 << 20, 256).unwrap();
+        for i in 0..20 {
+            store
+                .put(&format!("h/{i}").into(), &entry("t", "payload"))
+                .unwrap();
+        }
+        store.shutdown().unwrap();
+        assert!(store.segments() > 1);
+        store.clear().unwrap();
+        assert!(store.is_empty() && store.tagged("t").is_empty());
+        assert_eq!(
+            (store.bytes(), store.disk_bytes(), store.segments()),
+            (0, 0, 0)
+        );
+        assert_eq!(fs::read_dir(dir.0.join("segments")).unwrap().count(), 0);
+        assert!(!dir.0.join(index::SNAPSHOT).exists());
+        // It takes writes again, and a reopen finds only those.
+        store.put(&"h/new".into(), &entry("", "x")).unwrap();
+        assert!(store.get("h/new").is_some());
+        drop(store);
+        let store = SegmentStore::open_with(&dir.0, 1 << 20, 256).unwrap();
+        assert_eq!(store.keys(), vec![Key::from("h/new")]);
+        // A segment that cannot be deleted is reported, the index emptied.
+        let seg = only_segment(&dir);
+        fs::remove_file(&seg).unwrap();
+        fs::create_dir(&seg).unwrap();
+        fs::write(seg.join("x"), b"x").unwrap();
+        assert!(store.clear().is_err());
         assert!(store.is_empty());
     }
 

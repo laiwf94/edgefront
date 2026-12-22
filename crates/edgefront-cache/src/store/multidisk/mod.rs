@@ -39,6 +39,15 @@
 //! durable, so a key lives on one disk. A removal asks every disk, so a
 //! write still in flight to a new disk cannot outlive it.
 //!
+//! **Failures.** Every I/O error a disk returns is counted ([`health`]),
+//! and a disk that returns too many within a window is excluded: the front
+//! forgets its objects, so reads of them are misses, and new objects are
+//! placed among the other disks, each where it would go in a set without
+//! the excluded disk. A disk whose store fails to open at startup starts
+//! excluded, so one dead drive does not keep the node down. An excluded
+//! disk comes back only by [`DiskSet::include`], an admin command, which
+//! empties it first.
+//!
 //! All methods block; async callers run them on the blocking pool.
 
 use std::collections::HashMap;
@@ -46,13 +55,16 @@ use std::collections::hash_map::Entry as MapEntry;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard};
+use std::time::Instant;
 
 use super::segment::{MAX_SEGMENT, SegmentStore};
 use crate::object::{Entry, Key};
 
+pub mod health;
 pub mod place;
 
+use health::{DiskRef, DiskStatus, EXCLUDED_MARKER, Health, HealthPolicy, Op};
 use place::{Member, Placement};
 
 /// The most disks a set holds.
@@ -93,7 +105,10 @@ impl DiskSpec {
 pub struct Disk {
     path: PathBuf,
     weight: u64,
-    store: SegmentStore,
+    max_bytes: u64,
+    /// `None` while the disk is excluded and its store could not be
+    /// opened, at startup or when it was included again.
+    store: RwLock<Option<SegmentStore>>,
 }
 
 impl Disk {
@@ -107,9 +122,15 @@ impl Disk {
         self.weight
     }
 
-    /// Its segment store.
-    pub fn store(&self) -> &SegmentStore {
-        &self.store
+    /// Its configured capacity.
+    pub fn max_bytes(&self) -> u64 {
+        self.max_bytes
+    }
+
+    /// Its segment store, `None` if it is not open. An excluded disk's
+    /// store may still be open; [`DiskSet`] does not use it.
+    pub fn store(&self) -> RwLockReadGuard<'_, Option<SegmentStore>> {
+        self.store.read().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -118,6 +139,9 @@ pub struct DiskSet {
     disks: Vec<Disk>,
     placement: Placement,
     front: Vec<Mutex<HashMap<Key, u8>>>,
+    health: Health,
+    /// The segment size stores are opened with, `None` for the default.
+    segment_bytes: Option<u64>,
 }
 
 /// FNV-1a over the key, then a 64-bit finalizer (splitmix64's) so that
@@ -143,21 +167,31 @@ fn invalid(msg: String) -> io::Error {
 impl DiskSet {
     /// Opens a segment store in each spec's directory, creating it if
     /// needed, and builds the front from their indexes. The disks keep the
-    /// order given; their positions are their ids.
+    /// order given; their positions are their ids. A disk whose store
+    /// fails to open, or that was excluded when the node stopped, starts
+    /// excluded; a bad configuration is an error.
     pub fn open(specs: &[DiskSpec]) -> io::Result<Self> {
-        Self::open_inner(specs, |spec| SegmentStore::open(&spec.path, spec.max_bytes))
+        Self::open_inner(specs, None, HealthPolicy::default())
+    }
+
+    /// As [`DiskSet::open`] with the given exclusion policy.
+    pub fn open_with_policy(specs: &[DiskSpec], policy: HealthPolicy) -> io::Result<Self> {
+        Self::open_inner(specs, None, policy)
     }
 
     /// As [`DiskSet::open`] with a given segment size, for tests.
     pub fn open_with(specs: &[DiskSpec], segment_bytes: u64) -> io::Result<Self> {
-        Self::open_inner(specs, |spec| {
-            SegmentStore::open_with(&spec.path, spec.max_bytes, segment_bytes.min(MAX_SEGMENT))
-        })
+        Self::open_inner(
+            specs,
+            Some(segment_bytes.min(MAX_SEGMENT)),
+            HealthPolicy::default(),
+        )
     }
 
     fn open_inner(
         specs: &[DiskSpec],
-        open: impl Fn(&DiskSpec) -> io::Result<SegmentStore>,
+        segment_bytes: Option<u64>,
+        policy: HealthPolicy,
     ) -> io::Result<Self> {
         if specs.is_empty() {
             return Err(invalid("a disk set needs at least one disk".into()));
@@ -203,36 +237,81 @@ impl DiskSet {
             }
             seeds.push(seed);
         }
-        let mut disks = Vec::with_capacity(specs.len());
-        let mut members = Vec::with_capacity(specs.len());
-        for (spec, &seed) in specs.iter().zip(&seeds) {
-            let store = open(spec)?;
-            store.track_dropped_keys();
-            let weight = spec.effective_weight();
-            members.push(Member { seed, weight });
-            disks.push(Disk {
-                path: spec.path.clone(),
-                weight,
-                store,
-            });
-        }
-        let set = DiskSet {
-            disks,
-            placement: Placement::new(members),
+        let mut set = DiskSet {
+            disks: Vec::with_capacity(specs.len()),
+            placement: Placement::new(
+                specs
+                    .iter()
+                    .zip(&seeds)
+                    .map(|(spec, &seed)| Member {
+                        seed,
+                        weight: spec.effective_weight(),
+                    })
+                    .collect(),
+            ),
             front: (0..FRONT_SHARDS)
                 .map(|_| Mutex::new(HashMap::new()))
                 .collect(),
+            health: Health::new(specs.len(), policy),
+            segment_bytes,
         };
+        let now = Instant::now();
+        for (d, spec) in specs.iter().enumerate() {
+            set.disks.push(Disk {
+                path: spec.path.clone(),
+                weight: spec.effective_weight(),
+                max_bytes: spec.max_bytes,
+                store: RwLock::new(None),
+            });
+            if let Ok(reason) = fs::read_to_string(spec.path.join(EXCLUDED_MARKER)) {
+                let reason = format!("excluded before the restart: {}", reason.trim());
+                tracing::warn!(disk = d, path = %spec.path.display(), %reason, "disk stays excluded");
+                set.health.exclude(d, reason, now);
+                continue;
+            }
+            match set.open_store(d) {
+                Ok(store) => {
+                    *set.disks[d]
+                        .store
+                        .get_mut()
+                        .unwrap_or_else(PoisonError::into_inner) = Some(store);
+                }
+                Err(e) => {
+                    // Counted like any error; excluded whatever the count.
+                    set.note_error(d, Op::Open, &e);
+                    set.exclude(d, format!("cannot open its store: {e}"));
+                }
+            }
+        }
         set.build_front();
         Ok(set)
+    }
+
+    /// Opens disk `d`'s segment store, tracking the keys it drops.
+    fn open_store(&self, d: usize) -> io::Result<SegmentStore> {
+        let disk = &self.disks[d];
+        let store = match self.segment_bytes {
+            Some(bytes) => SegmentStore::open_with(&disk.path, disk.max_bytes, bytes)?,
+            None => SegmentStore::open(&disk.path, disk.max_bytes)?,
+        };
+        store.track_dropped_keys();
+        Ok(store)
     }
 
     /// Fills the front from the stores' indexes, settling keys found on
     /// two disks.
     fn build_front(&self) {
+        let eligible = self.health.eligible();
         let mut duplicates: Vec<(usize, Key)> = Vec::new();
         for (d, disk) in self.disks.iter().enumerate() {
-            for key in disk.store.keys() {
+            if eligible & (1 << d) == 0 {
+                continue;
+            }
+            let guard = disk.store();
+            let Some(store) = guard.as_ref() else {
+                continue;
+            };
+            for key in store.keys() {
                 let mut shard = self.shard(&key);
                 match shard.entry(key) {
                     MapEntry::Vacant(v) => {
@@ -240,7 +319,7 @@ impl DiskSet {
                     }
                     MapEntry::Occupied(mut o) => {
                         let first = usize::from(*o.get());
-                        let loser = if self.place(o.key()) == d {
+                        let loser = if self.place_among(o.key(), eligible) == Some(d) {
                             o.insert(d as u8);
                             first
                         } else {
@@ -252,7 +331,9 @@ impl DiskSet {
             }
         }
         for (d, key) in duplicates {
-            self.disks[d].store.remove(&key);
+            if let Some(store) = self.disks[d].store().as_ref() {
+                store.remove(&key);
+            }
         }
     }
 
@@ -267,8 +348,18 @@ impl DiskSet {
         &self.disks
     }
 
+    /// The disks' health: error counters and which are in use.
+    pub fn health(&self) -> &Health {
+        &self.health
+    }
+
+    /// The mask of disks in use, bit `i` for disk `i`.
+    pub fn eligible(&self) -> u64 {
+        self.health.eligible()
+    }
+
     /// The disk a write of `key` goes to, by weighted rendezvous hashing
-    /// over every disk.
+    /// over every disk, in use or not.
     pub fn place(&self, key: &str) -> usize {
         self.placement
             .place(key)
@@ -288,10 +379,152 @@ impl DiskSet {
         self.shard(key).get(key).map(|&d| usize::from(d))
     }
 
+    /// Counts an I/O error of disk `d`, and excludes the disk if it
+    /// reached the threshold.
+    fn note_error(&self, d: usize, op: Op, error: &io::Error) {
+        if self.health.record_error(d, op, error, Instant::now()) {
+            let reason = self.health.reason(d).unwrap_or_default();
+            self.after_exclusion(d, &reason);
+        }
+    }
+
+    /// Takes disk `d` out of use for `reason`, as an operator would for
+    /// maintenance: its objects become misses and new objects go to the
+    /// other disks. Returns false if it was out already.
+    pub fn exclude(&self, d: usize, reason: String) -> bool {
+        if d >= self.disks.len() || !self.health.exclude(d, reason.clone(), Instant::now()) {
+            return false;
+        }
+        self.after_exclusion(d, &reason);
+        true
+    }
+
+    /// Forgets an excluded disk's objects and marks its directory, where
+    /// the disk still takes a write, so a restart keeps it out.
+    fn after_exclusion(&self, d: usize, reason: &str) {
+        let disk = &self.disks[d];
+        tracing::error!(disk = d, path = %disk.path.display(), %reason, "disk excluded");
+        self.forget_disk(d);
+        if let Err(e) = fs::write(disk.path.join(EXCLUDED_MARKER), format!("{reason}\n")) {
+            tracing::warn!(disk = d, path = %disk.path.display(), error = %e, "cannot mark the excluded disk");
+        }
+    }
+
+    /// Drops every front entry that names disk `d`.
+    fn forget_disk(&self, d: usize) {
+        for shard in &self.front {
+            shard
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .retain(|_, disk| usize::from(*disk) != d);
+        }
+    }
+
+    /// Puts excluded disk `d` back in use, the admin command after a disk
+    /// was repaired or replaced. The store is opened afresh and emptied
+    /// first, since objects it held may have been replaced or purged while
+    /// it was out; then new objects placed on it go to it again. Returns
+    /// false if it was in use already. On an error it stays excluded.
+    pub fn include(&self, d: usize) -> io::Result<bool> {
+        if d >= self.disks.len() {
+            return Err(invalid(format!(
+                "no disk {d}: the set has {}",
+                self.disks.len()
+            )));
+        }
+        let disk = &self.disks[d];
+        let mut slot = disk.store.write().unwrap_or_else(PoisonError::into_inner);
+        if self.health.is_eligible(d) {
+            return Ok(false);
+        }
+        // Close the old store's files before the directory is reused.
+        *slot = None;
+        let reopened = self.open_store(d).and_then(|store| {
+            store.clear()?;
+            match fs::remove_file(disk.path.join(EXCLUDED_MARKER)) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+                _ => Ok(store),
+            }
+        });
+        let store = match reopened {
+            Ok(store) => store,
+            Err(e) => {
+                self.health.record_error(d, Op::Open, &e, Instant::now());
+                return Err(e);
+            }
+        };
+        // Writes in flight when the disk went out may have named it since.
+        self.forget_disk(d);
+        *slot = Some(store);
+        self.health.include(d);
+        drop(slot);
+        tracing::info!(disk = d, path = %disk.path.display(), "disk included again");
+        Ok(true)
+    }
+
+    /// The disk an admin command names, by position or configured path.
+    pub fn find(&self, r: &DiskRef) -> Result<usize, String> {
+        match (r.disk, &r.path) {
+            (Some(d), _) if d < self.disks.len() => Ok(d),
+            (Some(d), _) => Err(format!("no disk {d}: the set has {}", self.disks.len())),
+            (None, Some(path)) => {
+                let seed = place::seed_of(Path::new(path));
+                self.disks
+                    .iter()
+                    .position(|disk| place::seed_of(&disk.path) == seed)
+                    .ok_or_else(|| format!("no disk is configured at {path}"))
+            }
+            (None, None) => Err("no disk named".into()),
+        }
+    }
+
+    /// Every disk's state, counters and contents, for the admin API.
+    pub fn statuses(&self) -> Vec<DiskStatus> {
+        let now = Instant::now();
+        self.disks
+            .iter()
+            .enumerate()
+            .map(|(d, disk)| {
+                let mut status = self.health.status(d, &disk.path, now);
+                if let Some(store) = disk.store().as_ref().filter(|_| self.health.is_eligible(d)) {
+                    status.objects = store.len() as u64;
+                    status.bytes = store.bytes();
+                }
+                status.capacity = disk.max_bytes;
+                status
+            })
+            .collect()
+    }
+
+    /// Writes the disk families ([`Health::render`]), each name starting
+    /// `<prefix>_disk`.
+    pub fn render_metrics(&self, out: &mut String, prefix: &str) {
+        let paths: Vec<&Path> = self.disks.iter().map(|d| d.path.as_path()).collect();
+        let stores: Vec<Option<(u64, u64, u64)>> = self
+            .disks
+            .iter()
+            .enumerate()
+            .map(|(d, disk)| {
+                disk.store()
+                    .as_ref()
+                    .filter(|_| self.health.is_eligible(d))
+                    .map(|s| (s.len() as u64, s.bytes(), s.capacity()))
+            })
+            .collect();
+        self.health.render(out, prefix, &paths, &stores);
+    }
+
+    /// Runs `f` on disk `d`'s store if the disk is in use and open.
+    fn with_store<R>(&self, d: usize, f: impl FnOnce(&SegmentStore) -> R) -> Option<R> {
+        if !self.health.is_eligible(d) {
+            return None;
+        }
+        self.disks[d].store().as_ref().map(f)
+    }
+
     /// Forgets the keys disk `d` dropped on its own, where the front still
     /// has them on `d` and the store has not been given them again.
-    fn sync_dropped(&self, d: usize) {
-        let store = &self.disks[d].store;
+    fn sync_dropped(&self, d: usize, store: &SegmentStore) {
         for key in store.take_dropped_keys() {
             let mut shard = self.shard(&key);
             if shard.get(&key) == Some(&(d as u8)) && !store.contains(&key) {
@@ -301,37 +534,40 @@ impl DiskSet {
     }
 
     /// Writes an entry to its placed disk and syncs it. Returns false if it
-    /// was too large to keep.
+    /// was too large to keep or no disk is in use.
     pub fn put(&self, key: &Key, entry: &Entry) -> io::Result<bool> {
         Ok(self.put_many(std::iter::once((key.clone(), entry)))? == 1)
     }
 
-    /// Writes entries to their placed disks with one sync per disk. Returns
-    /// how many were kept; one too large to keep is skipped. Every disk's
+    /// Writes entries to their placed disks, among those in use, with one
+    /// sync per disk. Returns how many were kept; one too large to keep is
+    /// skipped, and so is every entry when no disk is in use. Every disk's
     /// batch is attempted; the first error is returned after.
     pub fn put_many<'e>(
         &self,
         entries: impl IntoIterator<Item = (Key, &'e Entry)>,
     ) -> io::Result<usize> {
+        let eligible = self.health.eligible();
         let mut batches: Vec<Vec<(Key, &'e Entry)>> =
             (0..self.disks.len()).map(|_| Vec::new()).collect();
         for (key, entry) in entries {
-            batches[self.place(&key)].push((key, entry));
+            if let Some(d) = self.place_among(&key, eligible) {
+                batches[d].push((key, entry));
+            }
         }
         let mut kept = 0;
         let mut first_error = None;
+        let mut stale: Vec<(usize, Key)> = Vec::new();
         for (d, batch) in batches.into_iter().enumerate() {
             if batch.is_empty() {
                 continue;
             }
             let keys: Vec<Key> = batch.iter().map(|(k, _)| k.clone()).collect();
-            let store = &self.disks[d].store;
-            match store.put_many(batch) {
-                Ok(n) => kept += n,
-                Err(e) => {
-                    first_error.get_or_insert(e);
-                }
-            }
+            let guard = self.disks[d].store();
+            let Some(store) = guard.as_ref() else {
+                continue;
+            };
+            let result = store.put_many(batch);
             // A failed batch may still have written some of its keys; the
             // store's index says which.
             for key in keys {
@@ -340,10 +576,24 @@ impl DiskSet {
                 }
                 let previous = self.shard(&key).insert(key.clone(), d as u8);
                 if let Some(old) = previous.map(usize::from).filter(|&old| old != d) {
-                    self.disks[old].store.remove(&key);
+                    stale.push((old, key));
                 }
             }
-            self.sync_dropped(d);
+            self.sync_dropped(d, store);
+            drop(guard);
+            match result {
+                Ok(n) => kept += n,
+                Err(e) => {
+                    self.note_error(d, Op::Write, &e);
+                    first_error.get_or_insert(e);
+                }
+            }
+        }
+        // The copies the new ones replace, on disks still in use.
+        for (old, key) in stale {
+            if let Some(Err(e)) = self.with_store(old, |s| s.try_remove(&key)) {
+                self.note_error(old, Op::Remove, &e);
+            }
         }
         match first_error {
             Some(e) => Err(e),
@@ -352,37 +602,55 @@ impl DiskSet {
     }
 
     /// Reads an entry from the disk the front names. A record that is gone
-    /// or fails its checks is forgotten.
+    /// or fails its checks is forgotten; one on an excluded disk, or that
+    /// the disk fails to read, is a miss.
     pub fn get(&self, key: &str) -> Option<Entry> {
         let d = self.disk_of(key)?;
-        let found = self.disks[d].store.get(key);
-        if found.is_none() {
-            self.sync_dropped(d);
+        let guard = self.disks[d].store();
+        let store = guard.as_ref().filter(|_| self.health.is_eligible(d))?;
+        let found = store.try_get(key);
+        if !matches!(found, Ok(Some(_))) {
+            self.sync_dropped(d, store);
             let mut shard = self.shard(key);
-            if shard.get(key) == Some(&(d as u8)) && !self.disks[d].store.contains(key) {
+            if shard.get(key) == Some(&(d as u8)) && !store.contains(key) {
                 shard.remove(key);
             }
         }
-        found
+        drop(guard);
+        match found {
+            Ok(entry) => entry,
+            Err(e) => {
+                self.note_error(d, Op::Read, &e);
+                None
+            }
+        }
     }
 
-    /// Removes an entry from every disk that holds it, with a tombstone on
-    /// each.
+    /// Removes an entry from every disk in use that holds it, with a
+    /// tombstone on each. An excluded disk is emptied before it is used
+    /// again, so it needs none.
     pub fn remove(&self, key: &str) -> bool {
         self.shard(key).remove(key);
         let mut removed = false;
-        for disk in &self.disks {
-            removed |= disk.store.remove(key);
+        for d in 0..self.disks.len() {
+            match self.with_store(d, |s| s.try_remove(key)) {
+                Some(Ok(r)) => removed |= r,
+                Some(Err(e)) => {
+                    removed = true;
+                    self.note_error(d, Op::Remove, &e);
+                }
+                None => {}
+            }
         }
         removed
     }
 
-    /// Removes every entry carrying surrogate key `tag`, on every disk.
+    /// Removes every entry carrying surrogate key `tag`, on every disk in
+    /// use.
     pub fn purge_tag(&self, tag: &str) -> usize {
-        let mut keys: Vec<Key> = self
-            .disks
-            .iter()
-            .flat_map(|disk| disk.store.tagged(tag))
+        let mut keys: Vec<Key> = (0..self.disks.len())
+            .filter_map(|d| self.with_store(d, |s| s.tagged(tag)))
+            .flatten()
             .collect();
         keys.sort_unstable();
         keys.dedup();
@@ -391,18 +659,24 @@ impl DiskSet {
 
     /// Compacts each disk's oldest segment where it is due
     /// ([`SegmentStore::compact`]). Returns whether any disk compacted.
-    /// Every disk is attempted; the first error is returned after.
+    /// Every disk in use is attempted; the first error is returned after.
     pub fn compact(&self) -> io::Result<bool> {
         let mut any = false;
         let mut first_error = None;
-        for (d, disk) in self.disks.iter().enumerate() {
-            match disk.store.compact() {
-                Ok(done) => any |= done,
-                Err(e) => {
+        for d in 0..self.disks.len() {
+            let result = self.with_store(d, |s| {
+                let r = s.compact();
+                self.sync_dropped(d, s);
+                r
+            });
+            match result {
+                Some(Ok(done)) => any |= done,
+                Some(Err(e)) => {
+                    self.note_error(d, Op::Compact, &e);
                     first_error.get_or_insert(e);
                 }
+                None => {}
             }
-            self.sync_dropped(d);
         }
         match first_error {
             Some(e) => Err(e),
@@ -410,51 +684,59 @@ impl DiskSet {
         }
     }
 
-    /// Writes every disk's index snapshot, for a warm restart. Every disk
-    /// is attempted; the first error is returned after.
+    /// Writes the index snapshot of every disk in use, for a warm restart.
+    /// Every disk is attempted; the first error is returned after.
     pub fn shutdown(&self) -> io::Result<()> {
         let mut first_error = None;
-        for disk in &self.disks {
-            if let Err(e) = disk.store.shutdown() {
+        for d in 0..self.disks.len() {
+            if let Some(Err(e)) = self.with_store(d, SegmentStore::shutdown) {
                 first_error.get_or_insert(e);
             }
         }
         first_error.map_or(Ok(()), Err)
     }
 
-    /// Whether a disk holds `key`.
+    /// Whether a disk in use holds `key`.
     pub fn contains(&self, key: &str) -> bool {
         self.disk_of(key)
-            .is_some_and(|d| self.disks[d].store.contains(key))
+            .and_then(|d| self.with_store(d, |s| s.contains(key)))
+            .unwrap_or(false)
     }
 
-    /// Whether every disk loaded its snapshot on the last start.
+    /// Sums `f` over the open stores of the disks in use.
+    fn sum(&self, f: impl Fn(&SegmentStore) -> u64) -> u64 {
+        (0..self.disks.len())
+            .filter_map(|d| self.with_store(d, &f))
+            .sum()
+    }
+
+    /// Whether every disk in use loaded its snapshot on the last start.
     pub fn warm(&self) -> bool {
-        self.disks.iter().all(|d| d.store.warm)
+        (0..self.disks.len()).all(|d| self.with_store(d, |s| s.warm).unwrap_or(true))
     }
 
-    /// Bytes of live records on all disks.
+    /// Bytes of live records on the disks in use.
     pub fn bytes(&self) -> u64 {
-        self.disks.iter().map(|d| d.store.bytes()).sum()
+        self.sum(SegmentStore::bytes)
     }
 
-    /// The segments' total size on all disks.
+    /// The segments' total size on the disks in use.
     pub fn disk_bytes(&self) -> u64 {
-        self.disks.iter().map(|d| d.store.disk_bytes()).sum()
+        self.sum(SegmentStore::disk_bytes)
     }
 
-    /// The disks' total capacity.
+    /// The total capacity of the disks in use.
     pub fn capacity(&self) -> u64 {
-        self.disks.iter().map(|d| d.store.capacity()).sum()
+        self.sum(SegmentStore::capacity)
     }
 
-    /// Objects on all disks.
+    /// Objects on the disks in use.
     pub fn len(&self) -> usize {
-        self.disks.iter().map(|d| d.store.len()).sum()
+        self.sum(|s| s.len() as u64) as usize
     }
 
     pub fn is_empty(&self) -> bool {
-        self.disks.iter().all(|d| d.store.is_empty())
+        self.len() == 0
     }
 
     /// Keys in the index front. Equals [`DiskSet::len`] once the stores'
@@ -531,7 +813,7 @@ mod tests {
         for key in &keys {
             let disk = set.disk_of(key).unwrap();
             assert_eq!(disk, set.place(key));
-            assert!(set.disks()[disk].store().contains(key));
+            assert!(set.disks()[disk].store().as_ref().unwrap().contains(key));
             used[disk] = true;
             assert_eq!(set.get(key).unwrap().variants[0].body, "body");
         }
@@ -559,7 +841,7 @@ mod tests {
         assert!(
             set.disks()
                 .iter()
-                .all(|disk| !disk.store().tagged("red").is_empty())
+                .all(|disk| !disk.store().as_ref().unwrap().tagged("red").is_empty())
         );
         assert_eq!(set.purge_tag("red"), 20);
         assert_eq!(set.purge_tag("red"), 0);
@@ -584,7 +866,7 @@ mod tests {
         // The new disk had no snapshot to load.
         assert!(!set.warm());
         assert_eq!(set.len(), 90);
-        assert!(set.disks()[2].store().is_empty());
+        assert!(set.disks()[2].store().as_ref().unwrap().is_empty());
         let moved: Vec<&Key> = keys.iter().filter(|key| set.place(key) == 2).collect();
         assert!(!moved.is_empty());
         for key in &keys {
@@ -598,11 +880,11 @@ mod tests {
             let old = set.disk_of(key).unwrap();
             assert!(set.put(key, &e2).unwrap());
             assert_eq!(set.disk_of(key), Some(2));
-            assert!(!set.disks()[old].store().contains(key));
+            assert!(!set.disks()[old].store().as_ref().unwrap().contains(key));
             assert_eq!(set.get(key).unwrap().variants[0].body, "v2");
         }
         assert_eq!(set.len(), 90);
-        assert_eq!(set.disks()[2].store().len(), moved.len());
+        assert_eq!(set.disks()[2].store().as_ref().unwrap().len(), moved.len());
     }
 
     #[test]
@@ -629,13 +911,13 @@ mod tests {
         assert_eq!(set.len(), 2);
         assert_eq!(set.disk_of(&a), Some(0));
         assert_eq!(set.disk_of(&b), Some(1));
-        assert!(!set.disks()[1].store().contains(&a));
-        assert!(!set.disks()[0].store().contains(&b));
+        assert!(!set.disks()[1].store().as_ref().unwrap().contains(&a));
+        assert!(!set.disks()[0].store().as_ref().unwrap().contains(&b));
         // The losing copies got tombstones: a restart does not revive them.
         drop(set);
         let set = DiskSet::open(&specs(&d, 1 << 20)).unwrap();
-        assert_eq!(set.disks()[0].store().len(), 1);
-        assert_eq!(set.disks()[1].store().len(), 1);
+        assert_eq!(set.disks()[0].store().as_ref().unwrap().len(), 1);
+        assert_eq!(set.disks()[1].store().as_ref().unwrap().len(), 1);
     }
 
     #[test]
@@ -649,6 +931,8 @@ mod tests {
         }
         assert!(set.disks().iter().all(|disk| {
             disk.store()
+                .as_ref()
+                .unwrap()
                 .evicted_segments
                 .load(std::sync::atomic::Ordering::Relaxed)
                 > 0
@@ -756,5 +1040,298 @@ mod tests {
             .filter(|i| set.place(&format!("h/{i}")) == 1)
             .count();
         assert!((7_200..7_800).contains(&on_second), "{on_second}");
+    }
+
+    /// Breaks the disk at `dir`: its segments directory becomes a file, so
+    /// opening a segment, starting one or opening the store fails with an
+    /// I/O error (not a missing file). An append to a segment already open
+    /// still succeeds, as it would on a disk failing under the page cache.
+    fn break_disk(dir: &Path) {
+        fs::rename(dir.join("segments"), dir.join("segments.ok")).unwrap();
+        fs::write(dir.join("segments"), b"broken").unwrap();
+    }
+
+    fn repair_disk(dir: &Path) {
+        fs::remove_file(dir.join("segments")).unwrap();
+        fs::rename(dir.join("segments.ok"), dir.join("segments")).unwrap();
+    }
+
+    fn strict() -> HealthPolicy {
+        HealthPolicy {
+            max_errors: 3,
+            window: std::time::Duration::from_secs(60),
+        }
+    }
+
+    fn sample(set: &DiskSet, series: &str) -> u64 {
+        let mut out = String::new();
+        set.render_metrics(&mut out, "cachet");
+        let prefix = format!("{series} ");
+        out.lines()
+            .find_map(|l| l.strip_prefix(&prefix))
+            .unwrap_or_else(|| panic!("no {series} in\n{out}"))
+            .parse()
+            .unwrap()
+    }
+
+    #[test]
+    fn failing_reads_exclude_a_disk_and_its_objects_become_misses() {
+        let d = dirs(4, "md-fail");
+        let set = DiskSet::open_with_policy(&specs(&d, 1 << 20), strict()).unwrap();
+        let e = entry("t", "v");
+        let keys: Vec<Key> = (0..400).map(|i| k(&format!("h/{i}"))).collect();
+        for key in &keys {
+            assert!(set.put(key, &e).unwrap());
+        }
+        let on = |disk: usize| -> Vec<&Key> {
+            keys.iter().filter(|key| set.place(key) == disk).collect()
+        };
+        let (lost, kept) = (on(2), [on(0), on(1), on(3)].concat());
+        assert!(lost.len() > 10);
+        break_disk(&d[2].0);
+        // Each failed read is a miss; the third excludes the disk.
+        for key in &lost[..2] {
+            assert!(set.get(key).is_none());
+            assert!(set.health().is_eligible(2));
+        }
+        assert!(set.get(lost[2]).is_none());
+        assert_eq!(set.eligible(), 0b1011);
+        assert_eq!(set.health().disk(2).errors(Op::Read), 3);
+        let reason = set.health().reason(2).unwrap();
+        assert!(
+            reason.contains("3 I/O errors") && reason.contains("read"),
+            "{reason}"
+        );
+        // The disk's other objects are misses without touching it, and the
+        // front forgot them.
+        for key in &lost[3..] {
+            assert!(set.disk_of(key).is_none());
+            assert!(set.get(key).is_none() && !set.contains(key));
+        }
+        assert_eq!(set.health().disk(2).errors_total(), 3);
+        // The other disks serve as before.
+        for key in &kept {
+            assert_eq!(set.get(key).unwrap().variants[0].body, "v");
+        }
+        assert_eq!(set.len(), kept.len());
+        assert_eq!(set.front_len(), kept.len());
+        assert_eq!(set.capacity(), 3 << 20);
+        // New objects avoid the disk, each where a set without it puts it.
+        for key in &lost {
+            assert!(set.put(key, &e).unwrap());
+            let disk = set.disk_of(key).unwrap();
+            assert_ne!(disk, 2);
+            assert_eq!(Some(disk), set.place_among(key, 0b1011));
+        }
+        for key in &kept {
+            assert_eq!(set.place_among(key, set.eligible()), Some(set.place(key)));
+        }
+        // Removals and purges no longer touch it.
+        assert!(set.remove(lost[0]));
+        assert_eq!(set.purge_tag("t"), keys.len() - 1);
+        assert!(set.compact().is_ok());
+        assert_eq!(set.health().disk(2).errors_total(), 3);
+        // The marker keeps it out across a restart.
+        let marker = fs::read_to_string(d[2].0.join(EXCLUDED_MARKER)).unwrap();
+        assert!(marker.contains("3 I/O errors"), "{marker}");
+        assert_eq!(sample(&set, "cachet_disks_eligible"), 3);
+        let label = format!("disk=\"2\",path=\"{}\"", d[2].0.display());
+        assert_eq!(sample(&set, &format!("cachet_disk_excluded{{{label}}}")), 1);
+        assert_eq!(
+            sample(
+                &set,
+                &format!("cachet_disk_errors_total{{{label},op=\"read\"}}")
+            ),
+            3
+        );
+        assert_eq!(sample(&set, &format!("cachet_disk_objects{{{label}}}")), 0);
+        let statuses = set.statuses();
+        assert_eq!(statuses[2].state, "excluded");
+        assert_eq!(statuses[2].errors, 3);
+        assert!(
+            statuses[2]
+                .last_error
+                .as_deref()
+                .unwrap()
+                .starts_with("read: ")
+        );
+        assert_eq!(statuses[0].state, "ok");
+        assert_eq!(statuses[0].capacity, 1 << 20);
+        repair_disk(&d[2].0);
+    }
+
+    #[test]
+    fn an_excluded_disk_stays_out_across_a_restart_and_comes_back_empty() {
+        let d = dirs(3, "md-include");
+        let e = entry("t", "old");
+        let keys: Vec<Key> = (0..90).map(|i| k(&format!("h/{i}"))).collect();
+        {
+            let set = DiskSet::open(&specs(&d, 1 << 20)).unwrap();
+            for key in &keys {
+                assert!(set.put(key, &e).unwrap());
+            }
+            assert!(set.exclude(1, "maintenance".into()));
+            assert!(!set.exclude(1, "again".into()));
+            assert!(!set.exclude(9, "no such disk".into()));
+            // Replaced while the disk is out: its copies there go stale.
+            for key in &keys {
+                assert!(set.put(key, &entry("t", "new")).unwrap());
+            }
+            set.shutdown().unwrap();
+        }
+        let set = DiskSet::open(&specs(&d, 1 << 20)).unwrap();
+        assert_eq!(set.eligible(), 0b101);
+        assert!(set.disks()[1].store().is_none());
+        assert_eq!(
+            set.health().reason(1).as_deref(),
+            Some("excluded before the restart: maintenance")
+        );
+        // The stale copies were not loaded.
+        for key in &keys {
+            assert_eq!(set.get(key).unwrap().variants[0].body, "new");
+            assert_ne!(set.disk_of(key), Some(1));
+        }
+        assert!(set.include(1).unwrap());
+        assert!(!set.include(1).unwrap());
+        assert!(set.include(3).is_err());
+        assert_eq!(set.eligible(), 0b111);
+        assert!(!d[1].0.join(EXCLUDED_MARKER).exists());
+        assert!(set.disks()[1].store().as_ref().unwrap().is_empty());
+        assert_eq!(set.health().disk(1).inclusions(), 1);
+        // Objects stay where they are until written again, then move back.
+        let back: Vec<&Key> = keys.iter().filter(|key| set.place(key) == 1).collect();
+        assert!(!back.is_empty());
+        for key in &back {
+            assert!(set.put(key, &entry("t", "newer")).unwrap());
+            assert_eq!(set.disk_of(key), Some(1));
+        }
+        assert_eq!(set.len(), keys.len());
+        set.shutdown().unwrap();
+        drop(set);
+        let set = DiskSet::open(&specs(&d, 1 << 20)).unwrap();
+        assert_eq!(set.eligible(), 0b111);
+        assert_eq!(set.len(), keys.len());
+        for key in &back {
+            assert_eq!(set.get(key).unwrap().variants[0].body, "newer");
+        }
+    }
+
+    #[test]
+    fn a_disk_that_fails_to_open_starts_excluded() {
+        let d = dirs(2, "md-open");
+        fs::create_dir_all(&d[1].0).unwrap();
+        fs::write(d[1].0.join("segments"), b"broken").unwrap();
+        let set = DiskSet::open(&specs(&d, 1 << 20)).unwrap();
+        assert_eq!(set.eligible(), 0b01);
+        assert_eq!(set.health().disk(1).errors(Op::Open), 1);
+        assert!(
+            set.health()
+                .reason(1)
+                .unwrap()
+                .starts_with("cannot open its store: ")
+        );
+        for i in 0..20 {
+            let key = k(&format!("h/{i}"));
+            assert!(set.put(&key, &entry("t", "x")).unwrap());
+            assert_eq!(set.disk_of(&key), Some(0));
+        }
+        // Including it fails while it is broken, and it stays out.
+        assert!(set.include(1).is_err());
+        assert_eq!(set.eligible(), 0b01);
+        assert_eq!(set.health().disk(1).errors(Op::Open), 2);
+        assert!(d[1].0.join(EXCLUDED_MARKER).exists());
+        fs::remove_file(d[1].0.join("segments")).unwrap();
+        assert!(set.include(1).unwrap());
+        assert_eq!(set.eligible(), 0b11);
+        assert!(set.disks()[1].store().as_ref().unwrap().is_empty());
+    }
+
+    #[test]
+    fn write_remove_and_compaction_errors_count() {
+        let d = dirs(1, "md-write");
+        // One frame per segment, so every append starts a segment.
+        let set = DiskSet::open_with(&specs(&d, 1 << 20), 1).unwrap();
+        let e = entry("t", "x");
+        for i in 0..6 {
+            assert!(set.put(&k(&format!("h/{i}")), &e).unwrap());
+        }
+        for i in 0..4 {
+            assert!(set.remove(&format!("h/{i}")));
+        }
+        break_disk(&d[0].0);
+        assert!(set.put(&k("h/new"), &e).is_err());
+        assert_eq!(set.health().disk(0).errors(Op::Write), 1);
+        // The tombstone cannot be written, but the entry is gone.
+        assert!(set.remove("h/4"));
+        assert!(!set.contains("h/4"));
+        assert_eq!(set.health().disk(0).errors(Op::Remove), 1);
+        assert!(set.health().is_eligible(0));
+        repair_disk(&d[0].0);
+
+        // A compaction that cannot read a live record stops with an error.
+        let d = dirs(1, "md-compact");
+        let set = DiskSet::open_with(&specs(&d, 1 << 20), 1024).unwrap();
+        for i in 0..40 {
+            assert!(set.put(&k(&format!("h/{i}")), &e).unwrap());
+        }
+        // Replace all but h/0, so the oldest segment is mostly dead.
+        for i in 1..40 {
+            assert!(set.put(&k(&format!("h/{i}")), &e).unwrap());
+        }
+        break_disk(&d[0].0);
+        assert!(set.compact().is_err());
+        assert_eq!(set.health().disk(0).errors(Op::Compact), 1);
+        repair_disk(&d[0].0);
+        // The record was left where it was.
+        assert!(set.get("h/0").is_some());
+        assert!(set.compact().unwrap());
+        assert!(set.get("h/0").is_some());
+    }
+
+    #[test]
+    fn with_every_disk_out_writes_are_skipped_and_reads_miss() {
+        let d = dirs(2, "md-none");
+        let set = DiskSet::open(&specs(&d, 1 << 20)).unwrap();
+        assert!(set.put(&k("h/a"), &entry("t", "x")).unwrap());
+        assert!(set.exclude(0, "x".into()) && set.exclude(1, "y".into()));
+        assert_eq!(set.eligible(), 0);
+        assert!(set.get("h/a").is_none());
+        assert!(!set.put(&k("h/b"), &entry("t", "x")).unwrap());
+        assert!(!set.remove("h/a"));
+        assert_eq!(set.purge_tag("t"), 0);
+        assert!(!set.compact().unwrap());
+        assert!(set.shutdown().is_ok());
+        assert!(set.is_empty() && set.front_len() == 0 && set.capacity() == 0);
+        assert!(set.warm());
+        assert_eq!(
+            set.statuses()
+                .iter()
+                .filter(|s| s.state == "excluded")
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn finds_disks_by_position_or_path() {
+        let d = dirs(2, "md-find");
+        let set = DiskSet::open(&specs(&d, 1 << 20)).unwrap();
+        let by = |body: String| set.find(&DiskRef::parse(body.as_bytes()).unwrap());
+        assert_eq!(by(r#"{"disk": 1}"#.into()), Ok(1));
+        assert!(
+            by(r#"{"disk": 2}"#.into())
+                .unwrap_err()
+                .contains("no disk 2")
+        );
+        assert_eq!(by(format!(r#"{{"path": "{}/"}}"#, d[1].0.display())), Ok(1));
+        assert!(by(r#"{"path": "/nowhere"}"#.into()).is_err());
+        assert!(
+            set.find(&DiskRef {
+                disk: None,
+                path: None
+            })
+            .is_err()
+        );
+        assert_eq!(set.disks()[0].max_bytes(), 1 << 20);
     }
 }
