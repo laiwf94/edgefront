@@ -1,0 +1,45 @@
+The 22 December run (#98), on a 4-vCPU VM (Intel Xeon @ 2.30GHz, Linux
+6.18, rustc 1.97.0), with release builds. The proxy ran on CPUs 0-1 and the
+harness on 2-3, as scripts/bench-mirroring.sh runs them.
+
+probe.md   data/mirroring/2026-12-19/host/probe.toml, 04:50 UTC: baseline
+           p99 221 to 273 us (24% apart), too noisy for the p99 runs.
+
+ab/        ab/scenario.toml with ab/edgefront-ab.sh as --edgefront, 04:53 to
+           05:14 UTC, 20 rounds:
+
+  EDGEFRONT_HYPER=edgefront-before EDGEFRONT_WIRE=edgefront-after \
+    taskset -c 2-3 edgefront-bench mirroring --scenario ab/scenario.toml \
+    --edgefront ab/edgefront-ab.sh --proxy-cpus 0-1 --json ab/mirroring.json
+
+  edgefront-before is main at 0e8e285, where copies go through hyper's
+  HTTP/1.1 client connection. edgefront-after is this change while its
+  answer heads and chunk sizes were still read with httparse. httparse
+  would have been the workspace's 30th direct runtime dependency against
+  a budget of 29, so the committed change parses them itself; the
+  interleaved shadow_copy runs below compare main with the committed code.
+
+Paired by round with ../2026-12-20/quiet/paired.py:
+
+  docs/benchmarks/data/mirroring/2026-12-22/ab/mirroring.json: 20 rounds, baseline (no mirror) p99 180 to 389 us (116% apart)
+    fast 100% hyper against no mirror, 20 rounds: p99 median +0.9% (-6.6% to +10.7%, 95.9%), better in 9; proxy CPU +24.1 us a request (+16.8 to +29.1)
+  docs/benchmarks/data/mirroring/2026-12-22/ab/mirroring.json: 20 rounds, baseline (no mirror) p99 180 to 389 us (116% apart)
+    fast 100% wire against no mirror, 20 rounds: p99 median -3.2% (-9.6% to +8.6%, 95.9%), better in 12; proxy CPU +15.9 us a request (+9.6 to +19.5)
+  docs/benchmarks/data/mirroring/2026-12-22/ab/mirroring.json: 20 rounds, baseline (no mirror) p99 180 to 389 us (116% apart)
+    fast 100% wire against fast 100% hyper, 20 rounds: p99 median +3.3% (-12.8% to +13.7%, 95.9%), better in 9; proxy CPU -9.1 us a request (-12.3 to -3.3)
+
+shadow_copy (crates/edgefront-proxy/benches/shadow.rs), the sending
+thread's CPU per copy, alternating the bench built from main at 0e8e285
+(with this change's benches/shadow.rs) and from this change, four rounds
+of 4 s each (criterion's point estimates):
+
+  round  hyper get   wire get    hyper post_1k  wire post_1k
+  1      19.59 us    16.97 us    18.17 us       15.60 us
+  2      20.05 us    18.05 us    20.65 us       17.87 us
+  3      21.38 us    17.32 us    25.12 us       18.96 us
+  4      20.09 us    18.39 us    22.06 us       20.65 us
+
+  The new path is faster in every round, by 12.8% (get) and 15.0%
+  (post_1k) on the means of the four. strace -c of the get case shows each
+  copy's thread making one sendto, one epoll_wait and one recvfrom, none
+  of them failing with EAGAIN.

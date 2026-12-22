@@ -28,6 +28,11 @@
 //!   cluster's pool never hands a primary a connection a copy left in a
 //!   bad state.
 //!
+//! - **Spoken by the copy.** A copy writes its request and reads its
+//!   answer in its own task ([`wire`]): the head and the body that is
+//!   ready in one write, the answer parsed from the connection's buffer,
+//!   with no connection task, channel or wake-up between them.
+//!
 //! The pool speaks cleartext or TLS as the shadow cluster does.
 //!
 //! [docs/benchmarks/mirroring.md]: https://github.com/laiwf94/edgefront/blob/main/docs/benchmarks/mirroring.md
@@ -44,12 +49,14 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use edgefront_core::body::{Body, BoxError};
 use edgefront_core::http1::{ClientError, MIN_BUFFER, TlsTo};
-use http::{Request, Response, Uri};
-use hyper::body::{Body as HttpBody, Frame, Incoming, SizeHint};
-use hyper::client::conn::http1 as conn_http1;
-use hyper_util::rt::TokioIo;
+use http::{Method, Request, Response};
+use hyper::body::{Body as HttpBody, Frame, SizeHint};
 use rustls::pki_types::ServerName;
 use tokio::net::TcpStream;
+
+mod wire;
+
+use wire::{Conn, Decoder, Failed, Framing, Io, Step};
 
 /// How long a copy that ran out of time keeps its HTTP/1.1 connection
 /// waiting for the late answer before the connection is closed.
@@ -58,8 +65,6 @@ pub const LINGER: Duration = Duration::from_secs(5);
 /// How long an idle connection is kept, as the cluster's client keeps
 /// its own.
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
-
-type Sender = conn_http1::SendRequest<Body>;
 
 /// The hasher of [`ShadowConns`]'s map: 64-bit FNV-1a over the address.
 /// Every lease looks its endpoint up on a worker, under the map's lock;
@@ -110,24 +115,25 @@ struct Slots {
     /// Idle connections and when each went idle, the latest last. Only
     /// a copy's task takes one, when it sends, and gives it back, when
     /// its answer ends; the lease itself never touches the list.
-    idle: Mutex<Vec<(Sender, Instant)>>,
+    idle: Mutex<Vec<(Conn, Instant)>>,
 }
 
 impl Slots {
-    fn idle(&self) -> std::sync::MutexGuard<'_, Vec<(Sender, Instant)>> {
+    fn idle(&self) -> std::sync::MutexGuard<'_, Vec<(Conn, Instant)>> {
         self.idle.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// The latest idle connection still open and not idle too long,
-    /// closing those that are.
-    fn take_idle(&self) -> Option<Sender> {
-        let mut idle = self.idle();
-        while let Some((sender, since)) = idle.pop() {
-            if !sender.is_closed() && since.elapsed() < IDLE_TIMEOUT {
-                return Some(sender);
+    /// closing those that are. A connection the shadow closed while it
+    /// was idle is found here only if the runtime has seen it readable;
+    /// otherwise the copy finds out when it sends, and goes again.
+    fn take_idle(&self) -> Option<Conn> {
+        loop {
+            let (mut conn, since) = self.idle().pop()?;
+            if since.elapsed() < IDLE_TIMEOUT && conn.is_open() {
+                return Some(conn);
             }
         }
-        None
     }
 
     /// Ends a lease: its place goes back to the limit.
@@ -280,31 +286,22 @@ impl ShadowConns {
         }
         Some(Lease {
             slots,
-            sender: None,
+            conn: None,
             kept: false,
         })
     }
 }
 
 impl Dialer {
-    async fn connect(&self, endpoint: &str) -> Result<Sender, ClientError> {
+    async fn connect(&self, endpoint: &str) -> Result<Conn, ClientError> {
         let tcp = tokio::time::timeout(self.connect_timeout, TcpStream::connect(endpoint))
             .await
             .map_err(|_| ClientError::ConnectTimeout)?
             .map_err(|_| ClientError::Connect)?;
         let _ = tcp.set_nodelay(true);
         self.opened.fetch_add(1, Ordering::Relaxed);
-        let mut builder = conn_http1::Builder::new();
-        builder.max_buf_size(self.max_buf);
         let Some(tls) = &self.tls else {
-            let (sender, conn) = builder
-                .handshake(TokioIo::new(tcp))
-                .await
-                .map_err(|_| ClientError::Connect)?;
-            tokio::spawn(async move {
-                let _ = conn.await;
-            });
-            return Ok(sender);
+            return Ok(Conn::new(Io::Tcp(tcp), self.max_buf));
         };
         let name = match tls.server_name() {
             Some(n) => n.clone(),
@@ -324,14 +321,7 @@ impl Dialer {
                 tracing::debug!(endpoint, error = %e, "tls to the shadow failed");
                 ClientError::Connect
             })?;
-        let (sender, conn) = builder
-            .handshake(TokioIo::new(stream))
-            .await
-            .map_err(|_| ClientError::Connect)?;
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-        Ok(sender)
+        Ok(Conn::new(Io::Tls(Box::new(stream)), self.max_buf))
     }
 }
 
@@ -341,7 +331,7 @@ impl Dialer {
 pub struct Lease {
     slots: Arc<Slots>,
     /// The connection, once the copy took or opened one.
-    sender: Option<Sender>,
+    conn: Option<Conn>,
     /// Set once the connection, and its place, went back to the idle
     /// list.
     kept: bool,
@@ -351,7 +341,7 @@ impl fmt::Debug for Lease {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Lease")
             .field("endpoint", &self.slots.address)
-            .field("connected", &self.sender.is_some())
+            .field("connected", &self.conn.is_some())
             .finish()
     }
 }
@@ -363,45 +353,63 @@ impl Lease {
     }
 
     /// Sends `req` on an idle connection to the endpoint, or on one it
-    /// opens when none is idle or the idle one has since closed. The URI
-    /// is sent in origin form; the caller sets `Host` and the framing.
-    /// The answer's body gives the connection back once read to its end.
-    pub async fn send(
-        mut self,
-        mut req: Request<Body>,
-    ) -> Result<Response<LeasedBody>, ClientError> {
-        let origin_form = req
-            .uri()
-            .path_and_query()
-            .map_or_else(|| Uri::from_static("/"), |p| Uri::from(p.clone()));
-        *req.uri_mut() = origin_form;
-        let idle = match self.slots.take_idle() {
-            Some(mut s) => s.ready().await.is_ok().then_some(s),
-            None => None,
-        };
-        let mut sender = match idle {
-            Some(s) => {
-                self.slots.dialer.reused.fetch_add(1, Ordering::Relaxed);
-                s
-            }
-            None => self.slots.dialer.connect(&self.slots.address).await?,
-        };
-        let resp = match sender.send_request(req).await {
-            Ok(resp) => resp,
-            Err(e) if e.is_parse_too_large() => return Err(ClientError::HeadersTooLarge),
-            Err(_) => return Err(ClientError::Protocol),
-        };
-        self.sender = Some(sender);
-        let (parts, body) = resp.into_parts();
-        let ended = body.is_end_stream();
-        let mut body = LeasedBody {
-            body,
-            lease: Some(self),
-        };
-        if ended {
-            body.done();
+    /// opens when none is idle. The request goes in origin form, with the
+    /// `Content-Length` or `Transfer-Encoding` its headers give, or
+    /// chunked when it has a body and neither; the caller sets `Host`. A
+    /// request with no body that finds its idle connection closed by the
+    /// shadow goes again on the next one, or a new one.
+    ///
+    /// The answer carries its status and version but not its header
+    /// fields, which a copy never reads, and its body gives the
+    /// connection back once read to the end. Errors are the
+    /// [`ClientError`] of the exchange, or the request body's own error
+    /// when that failed first.
+    pub async fn send(mut self, req: Request<Body>) -> Result<Response<LeasedBody>, BoxError> {
+        let (parts, mut body) = req.into_parts();
+        if parts.method == Method::CONNECT {
+            return Err(ClientError::Protocol.into());
         }
-        Ok(Response::from_parts(parts, body))
+        let replayable = body.is_end_stream();
+        let framing = Framing::of(&parts.headers, replayable)?;
+        let dialer = &self.slots.dialer;
+        loop {
+            let (mut conn, reused) = match self.slots.take_idle() {
+                Some(conn) => (conn, true),
+                None => (dialer.connect(&self.slots.address).await?, false),
+            };
+            // Counted as it goes, as the copy is sent; a kept connection
+            // found closed carried nothing, and is not counted.
+            if reused {
+                dialer.reused.fetch_add(1, Ordering::Relaxed);
+            }
+            let head = match conn.exchange(&parts, framing, &mut body).await {
+                Ok(head) => head,
+                Err(Failed::Stale) => {
+                    if reused {
+                        dialer.reused.fetch_sub(1, Ordering::Relaxed);
+                        if replayable {
+                            continue;
+                        }
+                    }
+                    return Err(ClientError::Protocol.into());
+                }
+                Err(Failed::Wire(e)) => return Err(e.into()),
+                Err(Failed::Body(e)) => return Err(e),
+            };
+            self.conn = Some(conn);
+            let mut body = LeasedBody {
+                lease: Some(self),
+                decoder: head.decoder,
+                keep_alive: head.keep_alive,
+            };
+            if body.decoder.ended() {
+                body.finish();
+            }
+            let mut resp = Response::new(body);
+            *resp.status_mut() = head.status;
+            *resp.version_mut() = head.version;
+            return Ok(resp);
+        }
     }
 }
 
@@ -410,32 +418,45 @@ impl Drop for Lease {
         if self.kept {
             return;
         }
-        // The connection, if any, closes with its sender: it is mid-way
-        // through an exchange.
-        self.sender = None;
+        // The connection, if any, closes with it: it is mid-way through
+        // an exchange.
+        self.conn = None;
         self.slots.end();
     }
 }
 
 /// A shadow's answer, giving its connection back when read to the end.
 pub struct LeasedBody {
-    body: Incoming,
+    /// The lease and its connection, until the body ends or breaks.
     lease: Option<Lease>,
+    decoder: Decoder,
+    keep_alive: bool,
 }
 
 impl LeasedBody {
-    fn done(&mut self) {
-        if let Some(mut lease) = self.lease.take()
-            && let Some(sender) = lease.sender.take()
-        {
-            // The connection goes to the idle list before the place is
-            // given back, so a lease that finds room finds it there too.
+    /// The body has been read to its end: the connection goes to the idle
+    /// list, before the place is given back so a lease that finds room
+    /// finds it there too, unless it cannot carry another copy.
+    fn finish(&mut self) {
+        self.decoder = Decoder::Done;
+        let Some(mut lease) = self.lease.take() else {
+            return;
+        };
+        let Some(conn) = lease.conn.take() else {
+            return;
+        };
+        if self.keep_alive && conn.data().is_empty() {
             lease.kept = true;
-            if !sender.is_closed() {
-                lease.slots.idle().push((sender, Instant::now()));
-            }
+            lease.slots.idle().push((conn, Instant::now()));
             lease.slots.end();
         }
+    }
+
+    /// The body broke: the connection closes with the lease.
+    fn fail(&mut self) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        self.lease = None;
+        self.decoder = Decoder::Done;
+        Poll::Ready(Some(Err(ClientError::Protocol.into())))
     }
 }
 
@@ -448,23 +469,52 @@ impl HttpBody for LeasedBody {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
         let this = &mut *self;
-        let polled = Pin::new(&mut this.body).poll_frame(cx);
-        match &polled {
-            Poll::Ready(None) => this.done(),
-            Poll::Ready(Some(Ok(_))) if this.body.is_end_stream() => this.done(),
-            // A broken body drops the lease with its connection.
-            Poll::Ready(Some(Err(_))) => this.lease = None,
-            _ => {}
+        loop {
+            let Some(conn) = this.lease.as_mut().and_then(|l| l.conn.as_mut()) else {
+                return Poll::Ready(None);
+            };
+            let (used, step) = match this.decoder.decode(conn.data(), conn.max_trailers()) {
+                Ok(decoded) => decoded,
+                Err(()) => return this.fail(),
+            };
+            conn.consume(used);
+            match step {
+                Step::Data(data) => {
+                    if this.decoder.ended() {
+                        this.finish();
+                    }
+                    return Poll::Ready(Some(Ok(Frame::data(data))));
+                }
+                Step::Done => {
+                    this.finish();
+                    return Poll::Ready(None);
+                }
+                Step::More => match conn.poll_fill(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Ok(n)) if n > 0 => {}
+                    // The close ends a body read to it, and breaks any
+                    // other.
+                    Poll::Ready(Ok(_)) if this.decoder == Decoder::Close => {
+                        this.keep_alive = false;
+                        this.finish();
+                        return Poll::Ready(None);
+                    }
+                    Poll::Ready(_) => return this.fail(),
+                },
+            }
         }
-        polled.map(|f| f.map(|r| r.map_err(BoxError::from)))
     }
 
     fn is_end_stream(&self) -> bool {
-        self.body.is_end_stream()
+        self.decoder.ended()
     }
 
     fn size_hint(&self) -> SizeHint {
-        self.body.size_hint()
+        match self.decoder {
+            Decoder::Length(n) => SizeHint::with_exact(n),
+            Decoder::Done => SizeHint::with_exact(0),
+            _ => SizeHint::default(),
+        }
     }
 }
 
@@ -627,5 +677,385 @@ mod tests {
             assert_eq!(conns.open(&addr), (open, idle));
             assert_eq!(conns.counts().opened, c.opened);
         });
+    }
+
+    /// What a scripted shadow does with one request.
+    #[derive(Clone, Copy)]
+    struct Answer {
+        bytes: &'static [u8],
+        /// Written a byte at a time.
+        split: bool,
+        /// The connection closes after it.
+        close: bool,
+    }
+
+    const fn answer(bytes: &'static [u8]) -> Answer {
+        Answer {
+            bytes,
+            split: false,
+            close: false,
+        }
+    }
+
+    /// The end of the request at the front of `buf`, if it is all there:
+    /// its head and the body its `content-length` or chunked framing says.
+    fn request_end(buf: &[u8]) -> Option<usize> {
+        let head = buf.windows(4).position(|w| w == b"\r\n\r\n")? + 4;
+        let text = String::from_utf8_lossy(&buf[..head]).to_ascii_lowercase();
+        if text.contains("transfer-encoding: chunked") {
+            let mut at = head;
+            loop {
+                let (n, size) = wire::chunk_size(&buf[at..]).expect("a chunk size")?;
+                at += n;
+                if size == 0 {
+                    // The trailer section, to its empty line.
+                    loop {
+                        let line = buf[at..].windows(2).position(|w| w == b"\r\n")?;
+                        at += line + 2;
+                        if line == 0 {
+                            return Some(at);
+                        }
+                    }
+                }
+                at += usize::try_from(size).expect("a small chunk") + 2;
+                if buf.len() < at {
+                    return None;
+                }
+            }
+        }
+        let length = text
+            .lines()
+            .find_map(|l| l.strip_prefix("content-length:"))
+            .map_or(0, |v| v.trim().parse::<usize>().expect("a length"));
+        (buf.len() >= head + length).then_some(head + length)
+    }
+
+    /// The requests a scripted shadow received, as they arrived.
+    type Seen = Mutex<Vec<Vec<u8>>>;
+
+    /// A shadow on its own thread that answers the requests on each
+    /// connection with the next of `answers`, recording each request as
+    /// it arrived.
+    fn scripted(answers: Vec<Answer>) -> (Arc<str>, Arc<Seen>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback port");
+        let addr: Arc<str> = Arc::from(listener.local_addr().expect("bound").to_string());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let record = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            let mut answers = answers.into_iter();
+            for tcp in listener.incoming() {
+                let Ok(mut tcp) = tcp else { return };
+                let _ = tcp.set_nodelay(true);
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let Some(end) = request_end(&buf) else {
+                        match tcp.read(&mut chunk) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                        continue;
+                    };
+                    record.lock().unwrap().push(buf.drain(..end).collect());
+                    let Some(a) = answers.next() else { return };
+                    if a.split {
+                        for b in a.bytes {
+                            let _ = tcp.write_all(std::slice::from_ref(b));
+                            let _ = tcp.flush();
+                        }
+                    } else {
+                        let _ = tcp.write_all(a.bytes);
+                    }
+                    if a.close {
+                        let _ = tcp.shutdown(std::net::Shutdown::Both);
+                        break;
+                    }
+                }
+            }
+        });
+        (addr, seen)
+    }
+
+    fn request(method: &str, uri: &str, body: Body) -> Request<Body> {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(http::header::HOST, "shadow")
+            .body(body)
+            .expect("a request")
+    }
+
+    /// Sends `req` on a lease of `conns` to `addr` and reads the answer:
+    /// its status and body, or the error.
+    async fn exchange(
+        conns: &ShadowConns,
+        addr: &Arc<str>,
+        req: Request<Body>,
+    ) -> Result<(u16, Bytes), BoxError> {
+        use http_body_util::BodyExt;
+        let lease = conns.lease(addr).expect("room");
+        let resp = lease.send(req).await?;
+        let status = resp.status().as_u16();
+        let body = resp.into_body().collect().await?.to_bytes();
+        Ok((status, body))
+    }
+
+    #[tokio::test]
+    async fn answers_are_read_by_their_framing_on_one_kept_connection() {
+        // Chunked with an extension and trailers, a byte at a time; an
+        // interim answer before the final one; HEAD, 204 and 304 with no
+        // body whatever they declare: all on the one connection.
+        let (addr, seen) = scripted(vec![
+            Answer {
+                split: true,
+                ..answer(b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n5;x=y\r\nhello\r\n6\r\n world\r\n0\r\nx-sum: 1\r\n\r\n")
+            },
+            answer(b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 201 Created\r\ncontent-length: 3\r\n\r\nabc"),
+            answer(b"HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\n"),
+            answer(b"HTTP/1.1 204 No Content\r\n\r\n"),
+            answer(b"HTTP/1.1 304 Not Modified\r\ncontent-length: 5\r\n\r\n"),
+            answer(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok"),
+        ]);
+        let conns = ShadowConns::new(1, Duration::from_secs(1), 0, None);
+        let empty = edgefront_core::body::empty;
+        let want: [(&str, u16, &[u8]); 6] = [
+            ("GET", 200, b"hello world"),
+            ("GET", 201, b"abc"),
+            ("HEAD", 200, b""),
+            ("GET", 204, b""),
+            ("GET", 304, b""),
+            ("GET", 200, b"ok"),
+        ];
+        for (method, status, body) in want {
+            let got = exchange(
+                &conns,
+                &addr,
+                request(method, "http://ignored/p?q=1", empty()),
+            )
+            .await
+            .expect("an answer");
+            assert_eq!(got, (status, Bytes::from_static(body)), "{method} {status}");
+            assert_eq!(conns.open(&addr), (1, 1), "{method} {status}: kept");
+        }
+        let c = conns.counts();
+        assert_eq!((c.opened, c.reused), (1, 5));
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 6);
+        assert_eq!(&seen[0][..], b"GET /p?q=1 HTTP/1.1\r\nhost: shadow\r\n\r\n");
+        assert!(seen[2].starts_with(b"HEAD /p?q=1 HTTP/1.1\r\n"));
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_cannot_be_followed_closes_its_connection() {
+        // Connection: close; HTTP/1.0 without keep-alive; a body read to
+        // the close; a body with bytes after its end. Each copy is
+        // answered and none leaves a connection behind.
+        let (addr, _) = scripted(vec![
+            answer(b"HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 2\r\n\r\nok"),
+            answer(b"HTTP/1.0 200 OK\r\ncontent-length: 2\r\n\r\nok"),
+            Answer {
+                close: true,
+                ..answer(b"HTTP/1.1 200 OK\r\n\r\nto the close")
+            },
+            Answer {
+                close: true,
+                ..answer(b"HTTP/1.1 200 OK\r\ntransfer-encoding: gzip\r\n\r\nraw")
+            },
+            answer(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nokHTTP/1.1"),
+        ]);
+        let conns = ShadowConns::new(4, Duration::from_secs(1), 0, None);
+        let want: [&[u8]; 5] = [b"ok", b"ok", b"to the close", b"raw", b"ok"];
+        for body in want {
+            let got = exchange(
+                &conns,
+                &addr,
+                request("GET", "/", edgefront_core::body::empty()),
+            )
+            .await
+            .expect("an answer");
+            assert_eq!(got, (200, Bytes::from_static(body)));
+            assert_eq!(conns.open(&addr), (0, 0), "{body:?}: not kept");
+        }
+        assert_eq!(conns.counts().reused, 0);
+    }
+
+    #[tokio::test]
+    async fn bad_answers_fail_the_copy_and_free_its_place() {
+        let mut long = b"HTTP/1.1 200 OK\r\nx-long: ".to_vec();
+        long.extend(std::iter::repeat_n(b'a', MIN_BUFFER));
+        long.extend_from_slice(b"\r\n\r\n");
+        let long: &'static [u8] = long.leak();
+        let (addr, _) = scripted(vec![
+            Answer {
+                close: true,
+                ..answer(long)
+            },
+            Answer {
+                close: true,
+                ..answer(b"HTTX/1.1 200 OK\r\n\r\n")
+            },
+            Answer {
+                close: true,
+                ..answer(b"HTTP/1.1 101 Switching Protocols\r\nupgrade: x\r\n\r\n")
+            },
+            Answer {
+                close: true,
+                ..answer(b"HTTP/1.1 200 OK\r\ncontent-length: 1\r\ncontent-length: 2\r\n\r\nok")
+            },
+            Answer {
+                close: true,
+                ..answer(b"HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\nshort")
+            },
+            Answer {
+                close: true,
+                ..answer(b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n5\r\nhelloXY")
+            },
+            Answer {
+                close: true,
+                ..answer(b"HTTP/1.1 2")
+            },
+        ]);
+        let conns = ShadowConns::new(1, Duration::from_secs(1), 0, None);
+        let want = [
+            ClientError::HeadersTooLarge,
+            ClientError::Protocol,
+            ClientError::Protocol,
+            ClientError::Protocol,
+            ClientError::Protocol,
+            ClientError::Protocol,
+            ClientError::Protocol,
+        ];
+        for (i, want) in want.into_iter().enumerate() {
+            let err = exchange(
+                &conns,
+                &addr,
+                request("GET", "/", edgefront_core::body::empty()),
+            )
+            .await
+            .expect_err("a broken answer");
+            assert_eq!(
+                err.downcast_ref::<ClientError>(),
+                Some(&want),
+                "answer {i}: {err}"
+            );
+            assert_eq!(conns.open(&addr), (0, 0), "answer {i}");
+        }
+        assert_eq!(conns.counts().opened, 7);
+    }
+
+    #[tokio::test]
+    async fn a_body_goes_as_its_headers_frame_it() {
+        use http_body_util::BodyExt;
+        let ok = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n";
+        let (addr, seen) = scripted(vec![answer(ok), answer(ok), answer(ok), answer(ok)]);
+        let conns = Arc::new(ShadowConns::new(1, Duration::from_secs(1), 0, None));
+
+        // A sized body in one write with its head.
+        let mut req = request("POST", "/sized", edgefront_core::body::full("hello"));
+        req.headers_mut()
+            .insert(http::header::CONTENT_LENGTH, http::HeaderValue::from(5));
+        exchange(&conns, &addr, req).await.expect("an answer");
+
+        // A streamed body with no length goes chunked, its trailers after
+        // the last chunk; an empty frame writes no chunk.
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let req = request("PUT", "/streamed", Frames(rx).boxed());
+        let sending = tokio::spawn({
+            let (conns, addr) = (Arc::clone(&conns), Arc::clone(&addr));
+            async move { exchange(&conns, &addr, req).await }
+        });
+        tx.send(Ok(Frame::data(Bytes::from_static(b"ab")))).unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        tx.send(Ok(Frame::data(Bytes::new()))).unwrap();
+        tx.send(Ok(Frame::data(Bytes::from_static(b"0123456789abcdefg"))))
+            .unwrap();
+        let mut trailers = http::HeaderMap::new();
+        trailers.insert("x-sum", http::HeaderValue::from_static("7"));
+        tx.send(Ok(Frame::trailers(trailers))).unwrap();
+        drop(tx);
+        sending.await.expect("the copy's task").expect("an answer");
+
+        // A body longer than its length, and a body that fails, end the
+        // copy with no answer; the body's own error comes back.
+        let mut req = request("POST", "/long", edgefront_core::body::full("toolong"));
+        req.headers_mut()
+            .insert(http::header::CONTENT_LENGTH, http::HeaderValue::from(3));
+        let err = exchange(&conns, &addr, req).await.expect_err("too long");
+        assert_eq!(
+            err.downcast_ref::<ClientError>(),
+            Some(&ClientError::Protocol)
+        );
+        #[derive(Debug)]
+        struct Gone;
+        impl fmt::Display for Gone {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("gone")
+            }
+        }
+        impl std::error::Error for Gone {}
+        let failing = Frames({
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            tx.send(Ok(Frame::data(Bytes::from_static(b"x")))).unwrap();
+            tx.send(Err(Box::new(Gone) as BoxError)).unwrap();
+            rx
+        });
+        let err = exchange(&conns, &addr, request("POST", "/failing", failing.boxed()))
+            .await
+            .expect_err("the body failed");
+        assert!(err.downcast_ref::<Gone>().is_some(), "{err}");
+        assert_eq!(conns.open(&addr), (0, 0));
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&seen[0]),
+            "POST /sized HTTP/1.1\r\nhost: shadow\r\ncontent-length: 5\r\n\r\nhello"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&seen[1]),
+            "PUT /streamed HTTP/1.1\r\nhost: shadow\r\ntransfer-encoding: chunked\r\n\r\n\
+             2\r\nab\r\n11\r\n0123456789abcdefg\r\n0\r\nx-sum: 7\r\n\r\n"
+        );
+    }
+
+    /// A body of the frames sent on a channel, ending when it closes.
+    struct Frames(tokio::sync::mpsc::UnboundedReceiver<Result<Frame<Bytes>, BoxError>>);
+
+    impl HttpBody for Frames {
+        type Data = Bytes;
+        type Error = BoxError;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+            self.0.poll_recv(cx)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_copy_without_a_body_goes_again_when_its_kept_connection_closed() {
+        // The shadow closes each connection right after its answer; the
+        // next copy finds its kept connection closed, before it sends or
+        // when it reads, and goes on a new one.
+        let close = Answer {
+            close: true,
+            ..answer(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
+        };
+        let (addr, seen) = scripted(vec![close; 20]);
+        let conns = ShadowConns::new(1, Duration::from_secs(1), 0, None);
+        for i in 0..20 {
+            let got = exchange(
+                &conns,
+                &addr,
+                request("GET", "/", edgefront_core::body::empty()),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("copy {i}: {e}"));
+            assert_eq!(got, (200, Bytes::from_static(b"ok")));
+        }
+        assert_eq!(seen.lock().unwrap().len(), 20);
+        assert_eq!(conns.counts().reused, 0);
+        assert_eq!(conns.counts().opened, 20);
     }
 }

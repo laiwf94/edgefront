@@ -1,0 +1,1140 @@
+//! The HTTP/1.1 a copy speaks on one of the mirror's connections.
+//!
+//! A copy is one request and one answer that nobody reads, so it is sent
+//! and read by the copy's own task: the head and as much of the body as
+//! is ready go out in one write, and the answer is parsed from the
+//! connection's buffer as it arrives. hyper's client took a second task
+//! per connection, a channel between the two and a wake-up each way for
+//! every copy; on a worker that also serves the primaries, that was most
+//! of what a copy cost besides the kernel's write and read (#98).
+//!
+//! What it speaks is HTTP/1.1 as RFC 9112 frames it: the request goes
+//! with the `Content-Length` or `Transfer-Encoding: chunked` its headers
+//! give (chunked when it has a body and neither), and the answer is read
+//! by its status, `Transfer-Encoding`, `Content-Length` or the close,
+//! skipping interim (1xx) answers. A connection is kept for the next copy
+//! only when the answer was read to its end, nothing followed it and
+//! neither side asked to close.
+
+use std::future::poll_fn;
+use std::io;
+use std::pin::Pin;
+use std::task::{Context, Poll, Waker, ready};
+
+use bytes::Bytes;
+use edgefront_core::body::{Body, BoxError};
+use edgefront_core::http1::ClientError;
+use http::header::{CONNECTION, CONTENT_LENGTH, HeaderValue, TRANSFER_ENCODING};
+use http::request::Parts;
+use http::{HeaderMap, Method, StatusCode, Version};
+use hyper::body::Body as HttpBody;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::TcpStream;
+use tokio_rustls::client::TlsStream;
+
+/// The most header fields an answer's head may have, as hyper's client
+/// allows.
+const MAX_HEADERS: usize = 100;
+/// The read buffer grows by this much when it is full.
+const READ_CHUNK: usize = 8 << 10;
+/// Request bytes gathered before they are written, when more of the body
+/// is ready at once.
+const WRITE_CHUNK: usize = 64 << 10;
+/// The longest chunk-size line, extensions included.
+const MAX_CHUNK_LINE: usize = 4 << 10;
+
+/// A connection to a shadow endpoint, cleartext or TLS.
+pub(super) enum Io {
+    Tcp(TcpStream),
+    Tls(Box<TlsStream<TcpStream>>),
+}
+
+impl AsyncRead for Io {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Io::Tcp(s) => Pin::new(s).poll_read(cx, buf),
+            Io::Tls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for Io {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Io::Tcp(s) => Pin::new(s).poll_write(cx, buf),
+            Io::Tls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Io::Tcp(s) => Pin::new(s).poll_flush(cx),
+            Io::Tls(s) => Pin::new(s.as_mut()).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Io::Tcp(s) => Pin::new(s).poll_shutdown(cx),
+            Io::Tls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
+        }
+    }
+}
+
+/// How a request's body goes on the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Framing {
+    /// No body.
+    Empty,
+    /// Exactly this many bytes, as its `Content-Length` says.
+    Length(u64),
+    /// Chunked; `added` when the request did not say so and the head gets
+    /// `Transfer-Encoding: chunked` from the writer.
+    Chunked { added: bool },
+}
+
+impl Framing {
+    /// The framing a request's `headers` give it, `ended` when its body
+    /// is known to be empty. A transfer coding other than chunked last
+    /// cannot be framed, nor can a `Content-Length` that is not one
+    /// number.
+    pub(super) fn of(headers: &HeaderMap, ended: bool) -> Result<Framing, ClientError> {
+        if headers.contains_key(TRANSFER_ENCODING) {
+            return if last_coding_is_chunked(headers) {
+                Ok(Framing::Chunked { added: false })
+            } else {
+                Err(ClientError::Protocol)
+            };
+        }
+        if let Some(n) = content_length(headers)? {
+            return Ok(Framing::Length(n));
+        }
+        Ok(if ended {
+            Framing::Empty
+        } else {
+            Framing::Chunked { added: true }
+        })
+    }
+}
+
+/// Whether the last transfer coding of `headers` is chunked.
+fn last_coding_is_chunked(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(TRANSFER_ENCODING)
+        .iter()
+        .next_back()
+        .and_then(|v| v.as_bytes().rsplit(|&b| b == b',').next())
+        .is_some_and(|c| c.trim_ascii().eq_ignore_ascii_case(b"chunked"))
+}
+
+/// The one length every `Content-Length` of `headers` gives, if any.
+fn content_length(headers: &HeaderMap) -> Result<Option<u64>, ClientError> {
+    one_length(
+        headers
+            .get_all(CONTENT_LENGTH)
+            .iter()
+            .map(HeaderValue::as_bytes),
+    )
+}
+
+/// The one length every `Content-Length` value of `values` gives, if any.
+fn one_length<'a>(values: impl Iterator<Item = &'a [u8]>) -> Result<Option<u64>, ClientError> {
+    let mut length = None;
+    for value in values {
+        for part in value.split(|&b| b == b',') {
+            let n = parse_decimal(part.trim_ascii()).ok_or(ClientError::Protocol)?;
+            if length.is_some_and(|l| l != n) {
+                return Err(ClientError::Protocol);
+            }
+            length = Some(n);
+        }
+    }
+    Ok(length)
+}
+
+fn parse_decimal(digits: &[u8]) -> Option<u64> {
+    if digits.is_empty() || digits.len() > 19 {
+        return None;
+    }
+    digits.iter().try_fold(0u64, |n, &d| {
+        d.is_ascii_digit().then(|| n * 10 + u64::from(d - b'0'))
+    })
+}
+
+/// One header field of an answer's head.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Field<'a> {
+    name: &'a [u8],
+    value: &'a [u8],
+}
+
+/// An answer's head, parsed from the front of the buffer.
+#[derive(Debug, PartialEq, Eq)]
+struct Parsed<'a, 'f> {
+    /// The head's length, its empty line included.
+    len: usize,
+    /// `HTTP/1.x`'s x.
+    minor: u8,
+    code: u16,
+    fields: &'f [Field<'a>],
+}
+
+/// Why a head could not be parsed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeadError {
+    /// More than [`MAX_HEADERS`] fields.
+    TooMany,
+    /// Not an HTTP/1.x status line and header fields.
+    Invalid,
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// A token character (RFC 9110, section 5.6.2).
+fn is_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
+}
+
+/// A character of a field value or reason phrase: visible, a space or a
+/// tab, or obs-text.
+fn is_text(b: u8) -> bool {
+    b == b'\t' || (b' '..=b'~').contains(&b) || b >= 0x80
+}
+
+/// The answer head at the front of `buf`, its fields in `fields`, or
+/// `None` while its empty line has not arrived. The status line is
+/// `HTTP/1.0` or `HTTP/1.1`, a three-digit code and an optional reason;
+/// each field is a token, a colon and a value, with lines ended by CRLF.
+/// Folded lines are refused, as RFC 9112 lets a client do.
+fn parse_head<'a, 'f>(
+    buf: &'a [u8],
+    fields: &'f mut [Field<'a>; MAX_HEADERS],
+) -> Result<Option<Parsed<'a, 'f>>, HeadError> {
+    const PREFIX: &[u8] = b"HTTP/1.";
+    if !buf[..buf.len().min(PREFIX.len())].eq(&PREFIX[..buf.len().min(PREFIX.len())]) {
+        return Err(HeadError::Invalid);
+    }
+    let Some(end) = find(buf, b"\r\n\r\n") else {
+        return Ok(None);
+    };
+    // Lines end at CRLF only: a bare CR or LF stays in its line, where
+    // no status line, name or value allows it.
+    let mut rest = Some(&buf[..end]);
+    let mut lines = std::iter::from_fn(|| {
+        let text = rest?;
+        match find(text, b"\r\n") {
+            Some(i) => {
+                rest = Some(&text[i + 2..]);
+                Some(&text[..i])
+            }
+            None => rest.take(),
+        }
+    });
+    let status = lines.next().ok_or(HeadError::Invalid)?;
+    let (minor, code) = match status {
+        [
+            b'H',
+            b'T',
+            b'T',
+            b'P',
+            b'/',
+            b'1',
+            b'.',
+            m @ (b'0' | b'1'),
+            b' ',
+            a,
+            b,
+            c,
+            rest @ ..,
+        ] if [a, b, c].iter().all(|d| d.is_ascii_digit())
+            && (rest.is_empty() || rest[0] == b' ' && rest.iter().all(|&b| is_text(b))) =>
+        {
+            let code = [a, b, c]
+                .iter()
+                .fold(0u16, |n, &&d| n * 10 + u16::from(d - b'0'));
+            (m - b'0', code)
+        }
+        _ => return Err(HeadError::Invalid),
+    };
+    let mut n = 0;
+    for line in lines {
+        let colon = line
+            .iter()
+            .position(|&b| b == b':')
+            .ok_or(HeadError::Invalid)?;
+        let (name, value) = (&line[..colon], line[colon + 1..].trim_ascii());
+        if name.is_empty()
+            || !name.iter().all(|&b| is_tchar(b))
+            || !value.iter().all(|&b| is_text(b))
+        {
+            return Err(HeadError::Invalid);
+        }
+        let slot = fields.get_mut(n).ok_or(HeadError::TooMany)?;
+        *slot = Field { name, value };
+        n += 1;
+    }
+    Ok(Some(Parsed {
+        len: end + 4,
+        minor,
+        code,
+        fields: &fields[..n],
+    }))
+}
+
+/// The size of the chunk whose size line starts `buf`, and the line's
+/// length with its CRLF, or `None` while the line has not all arrived. The
+/// size is at most 16 hex digits; extensions after a `;` are skipped. `Err`
+/// for anything else, or a line longer than [`MAX_CHUNK_LINE`].
+pub(super) fn chunk_size(buf: &[u8]) -> Result<Option<(usize, u64)>, ()> {
+    let Some(eol) = find(&buf[..buf.len().min(MAX_CHUNK_LINE + 2)], b"\r\n") else {
+        let hex = buf.iter().take_while(|b| b.is_ascii_hexdigit()).count();
+        // Only a line that could still end well is waited for.
+        let waiting = buf.len() <= MAX_CHUNK_LINE
+            && hex > 0
+            && buf[hex..]
+                .first()
+                .is_none_or(|&b| matches!(b, b';' | b' ' | b'\t' | b'\r'));
+        return if waiting || buf.is_empty() {
+            Ok(None)
+        } else {
+            Err(())
+        };
+    };
+    let line = &buf[..eol];
+    let size = line
+        .split(|&b| b == b';')
+        .next()
+        .unwrap_or(line)
+        .trim_ascii_end();
+    if size.is_empty() || size.len() > 16 || line.iter().any(|&b| b == b'\n' || b == b'\r') {
+        return Err(());
+    }
+    let mut n = 0u64;
+    for &d in size {
+        let v = match d {
+            b'0'..=b'9' => d - b'0',
+            b'a'..=b'f' => d - b'a' + 10,
+            b'A'..=b'F' => d - b'A' + 10,
+            _ => return Err(()),
+        };
+        n = n << 4 | u64::from(v);
+    }
+    Ok(Some((eol + 2, n)))
+}
+
+/// Whether a `Connection` field of `fields` lists `token`.
+fn connection_has(fields: &[Field<'_>], token: &[u8]) -> bool {
+    fields
+        .iter()
+        .filter(|h| h.name.eq_ignore_ascii_case(CONNECTION.as_str().as_bytes()))
+        .flat_map(|h| h.value.split(|&b| b == b','))
+        .any(|t| t.trim_ascii().eq_ignore_ascii_case(token))
+}
+
+/// Why an exchange failed.
+#[derive(Debug)]
+pub(super) enum Failed {
+    /// The connection was gone before any of the answer arrived: closed
+    /// or reset while the request was written or before the first byte
+    /// came back. A kept connection the shadow closed while it was idle
+    /// fails this way, and the request can go again on a new one if its
+    /// body can.
+    Stale,
+    /// The shadow broke the exchange or answered with something that is
+    /// not HTTP/1.1, or the request could not be framed.
+    Wire(ClientError),
+    /// The request's body failed; its error, as the body gave it.
+    Body(BoxError),
+}
+
+/// An answer's head, as far as a copy needs it.
+#[derive(Debug)]
+pub(super) struct Head {
+    pub(super) status: StatusCode,
+    pub(super) version: Version,
+    pub(super) decoder: Decoder,
+    /// Whether the connection can carry the next copy once the body has
+    /// been read to its end.
+    pub(super) keep_alive: bool,
+}
+
+/// One HTTP/1.1 connection and its buffers, kept with the connection so a
+/// copy on a kept connection allocates none.
+pub(super) struct Conn {
+    io: Io,
+    /// Bytes read are `buf[start..end]`; the rest of `buf` is room, zeroed
+    /// once when it grew.
+    buf: Vec<u8>,
+    start: usize,
+    end: usize,
+    /// The request being written.
+    out: Vec<u8>,
+    /// The largest answer head, and trailer section, it reads.
+    max_head: usize,
+}
+
+impl Conn {
+    /// A connection reading answer heads, and trailer sections, of at
+    /// most `max_head` bytes.
+    pub(super) fn new(io: Io, max_head: usize) -> Conn {
+        Conn {
+            io,
+            buf: Vec::new(),
+            start: 0,
+            end: 0,
+            out: Vec::new(),
+            max_head,
+        }
+    }
+
+    /// The largest trailer section an answer's body may end with.
+    pub(super) fn max_trailers(&self) -> usize {
+        self.max_head
+    }
+
+    /// Whether a kept connection can carry another copy: nothing has
+    /// arrived on it since its last answer ended, neither bytes nor its
+    /// close. One poll with a waker that does nothing, so it reads from
+    /// the socket only when the runtime has seen it become readable.
+    pub(super) fn is_open(&mut self) -> bool {
+        if self.start != self.end {
+            return false;
+        }
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut probe = [0u8; 1];
+        let mut probe = ReadBuf::new(&mut probe);
+        Pin::new(&mut self.io)
+            .poll_read(&mut cx, &mut probe)
+            .is_pending()
+    }
+
+    /// The bytes read and not yet consumed.
+    pub(super) fn data(&self) -> &[u8] {
+        &self.buf[self.start..self.end]
+    }
+
+    pub(super) fn consume(&mut self, n: usize) {
+        self.start += n;
+        debug_assert!(self.start <= self.end);
+        if self.start == self.end {
+            self.start = 0;
+            self.end = 0;
+        }
+    }
+
+    /// Reads what has arrived into the buffer, moving what is left to its
+    /// front or growing it when it is full. `Ok(0)` at the end of the
+    /// stream.
+    pub(super) fn poll_fill(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
+        if self.end == self.buf.len() {
+            if self.start > 0 {
+                self.buf.copy_within(self.start..self.end, 0);
+                self.end -= self.start;
+                self.start = 0;
+            } else {
+                self.buf.resize(self.buf.len() + READ_CHUNK, 0);
+            }
+        }
+        let mut room = ReadBuf::new(&mut self.buf[self.end..]);
+        ready!(Pin::new(&mut self.io).poll_read(cx, &mut room))?;
+        let n = room.filled().len();
+        self.end += n;
+        Poll::Ready(Ok(n))
+    }
+
+    /// Writes the request, with `parts`' head (in origin form) and
+    /// `body` framed as `framing`, then reads the answer's head, skipping
+    /// interim answers.
+    pub(super) async fn exchange(
+        &mut self,
+        parts: &Parts,
+        framing: Framing,
+        body: &mut Body,
+    ) -> Result<Head, Failed> {
+        self.write(parts, framing, body).await?;
+        self.read_head(&parts.method).await
+    }
+
+    async fn write(
+        &mut self,
+        parts: &Parts,
+        framing: Framing,
+        body: &mut Body,
+    ) -> Result<(), Failed> {
+        let mut out = std::mem::take(&mut self.out);
+        out.clear();
+        encode_head(parts, framing, &mut out);
+        let written = self.write_body(framing, body, &mut out).await;
+        self.out = out;
+        written
+    }
+
+    /// Writes `out`, the head, with the body after it: whatever of the
+    /// body is ready goes in the same write, and the rest as it comes.
+    async fn write_body(
+        &mut self,
+        framing: Framing,
+        body: &mut Body,
+        out: &mut Vec<u8>,
+    ) -> Result<(), Failed> {
+        let mut sent: u64 = 0;
+        let mut trailers = None;
+        if framing != Framing::Empty && !body.is_end_stream() {
+            loop {
+                if out.len() >= WRITE_CHUNK {
+                    self.write_out(out).await?;
+                }
+                // What is ready now joins what is already gathered; only
+                // when the body has to wait is the gathered part written.
+                let frame =
+                    match poll_fn(|cx| Poll::Ready(Pin::new(&mut *body).poll_frame(cx))).await {
+                        Poll::Ready(f) => f,
+                        Poll::Pending => {
+                            if !out.is_empty() {
+                                self.write_out(out).await?;
+                            }
+                            poll_fn(|cx| Pin::new(&mut *body).poll_frame(cx)).await
+                        }
+                    };
+                let frame = match frame {
+                    None => break,
+                    Some(Err(e)) => return Err(Failed::Body(e)),
+                    Some(Ok(frame)) => frame,
+                };
+                let frame = match frame.into_data() {
+                    Ok(data) => {
+                        sent += data.len() as u64;
+                        match framing {
+                            Framing::Length(n) if sent > n => {
+                                return Err(Failed::Wire(ClientError::Protocol));
+                            }
+                            Framing::Chunked { .. } if !data.is_empty() => {
+                                encode_chunk(&data, out);
+                            }
+                            _ => out.extend_from_slice(&data),
+                        }
+                        continue;
+                    }
+                    Err(frame) => frame,
+                };
+                if let Ok(t) = frame.into_trailers() {
+                    trailers = Some(t);
+                }
+            }
+        }
+        match framing {
+            Framing::Length(n) if sent != n => return Err(Failed::Wire(ClientError::Protocol)),
+            Framing::Empty if sent != 0 => return Err(Failed::Wire(ClientError::Protocol)),
+            Framing::Chunked { .. } => {
+                out.extend_from_slice(b"0\r\n");
+                for (name, value) in trailers.iter().flatten() {
+                    encode_field(name.as_str().as_bytes(), value.as_bytes(), out);
+                }
+                out.extend_from_slice(b"\r\n");
+            }
+            _ => {}
+        }
+        self.write_out(out).await?;
+        self.io.flush().await.map_err(|_| Failed::Stale)
+    }
+
+    async fn write_out(&mut self, out: &mut Vec<u8>) -> Result<(), Failed> {
+        let written = self.io.write_all(out).await;
+        out.clear();
+        written.map_err(|_| Failed::Stale)
+    }
+
+    async fn read_head(&mut self, method: &Method) -> Result<Head, Failed> {
+        let max_head = self.max_head;
+        let mut got_any = !self.data().is_empty();
+        loop {
+            if !self.data().is_empty() {
+                let mut fields = [Field::default(); MAX_HEADERS];
+                match parse_head(self.data(), &mut fields) {
+                    Ok(Some(resp)) => {
+                        let (code, n) = (resp.code, resp.len);
+                        let head = head_of(method, &resp)?;
+                        self.consume(n);
+                        match head {
+                            Some(head) => return Ok(head),
+                            // An interim answer (`100 Continue`, `103
+                            // Early Hints`): the final one follows.
+                            None => {
+                                debug_assert!((100..200).contains(&code));
+                                continue;
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        if self.data().len() >= max_head {
+                            return Err(Failed::Wire(ClientError::HeadersTooLarge));
+                        }
+                    }
+                    Err(HeadError::TooMany) => {
+                        return Err(Failed::Wire(ClientError::HeadersTooLarge));
+                    }
+                    Err(HeadError::Invalid) => return Err(Failed::Wire(ClientError::Protocol)),
+                }
+            }
+            match poll_fn(|cx| self.poll_fill(cx)).await {
+                Ok(n) if n > 0 => got_any = true,
+                _ if got_any => return Err(Failed::Wire(ClientError::Protocol)),
+                _ => return Err(Failed::Stale),
+            }
+        }
+    }
+}
+
+/// The head of a parsed answer to a request with `method`, or `None` for
+/// an interim one.
+fn head_of(method: &Method, resp: &Parsed<'_, '_>) -> Result<Option<Head>, Failed> {
+    let protocol = || Failed::Wire(ClientError::Protocol);
+    let status = StatusCode::from_u16(resp.code).map_err(|_| protocol())?;
+    // A copy never asks to switch protocols, so a 101 is not an answer it
+    // can read.
+    if status == StatusCode::SWITCHING_PROTOCOLS || *method == Method::CONNECT {
+        return Err(protocol());
+    }
+    if status.is_informational() {
+        return Ok(None);
+    }
+    let version = if resp.minor == 1 {
+        Version::HTTP_11
+    } else {
+        Version::HTTP_10
+    };
+    let mut keep_alive = if version == Version::HTTP_11 {
+        !connection_has(resp.fields, b"close")
+    } else {
+        connection_has(resp.fields, b"keep-alive")
+    };
+    // The last Transfer-Encoding field's last coding decides.
+    let codings = resp
+        .fields
+        .iter()
+        .rfind(|h| {
+            h.name
+                .eq_ignore_ascii_case(TRANSFER_ENCODING.as_str().as_bytes())
+        })
+        .map(|h| h.value);
+    let decoder = if *method == Method::HEAD
+        || status == StatusCode::NO_CONTENT
+        || status == StatusCode::NOT_MODIFIED
+    {
+        Decoder::Length(0)
+    } else if let Some(codings) = codings {
+        let chunked = codings
+            .rsplit(|&b| b == b',')
+            .next()
+            .is_some_and(|c| c.trim_ascii().eq_ignore_ascii_case(b"chunked"));
+        if chunked && version == Version::HTTP_11 {
+            Decoder::Chunked(Chunk::Size)
+        } else {
+            // Read to the close, which then cannot carry another copy.
+            keep_alive = false;
+            Decoder::Close
+        }
+    } else {
+        let lengths = resp
+            .fields
+            .iter()
+            .filter(|h| {
+                h.name
+                    .eq_ignore_ascii_case(CONTENT_LENGTH.as_str().as_bytes())
+            })
+            .map(|h| h.value);
+        match one_length(lengths).map_err(Failed::Wire)? {
+            Some(n) => Decoder::Length(n),
+            None => {
+                keep_alive = false;
+                Decoder::Close
+            }
+        }
+    };
+    Ok(Some(Head {
+        status,
+        version,
+        decoder,
+        keep_alive,
+    }))
+}
+
+/// `method target HTTP/1.1`, the header fields, and the framing's when
+/// the writer adds it.
+fn encode_head(parts: &Parts, framing: Framing, out: &mut Vec<u8>) {
+    out.extend_from_slice(parts.method.as_str().as_bytes());
+    out.push(b' ');
+    let target = parts.uri.path_and_query().map_or("/", |p| p.as_str());
+    out.extend_from_slice(if target.is_empty() {
+        b"/"
+    } else {
+        target.as_bytes()
+    });
+    out.extend_from_slice(b" HTTP/1.1\r\n");
+    for (name, value) in &parts.headers {
+        encode_field(name.as_str().as_bytes(), value.as_bytes(), out);
+    }
+    if framing == (Framing::Chunked { added: true }) {
+        out.extend_from_slice(b"transfer-encoding: chunked\r\n");
+    }
+    out.extend_from_slice(b"\r\n");
+}
+
+fn encode_field(name: &[u8], value: &[u8], out: &mut Vec<u8>) {
+    out.extend_from_slice(name);
+    out.extend_from_slice(b": ");
+    out.extend_from_slice(value);
+    out.extend_from_slice(b"\r\n");
+}
+
+/// One chunk: its size in hex, the data and the line end.
+fn encode_chunk(data: &[u8], out: &mut Vec<u8>) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let n = data.len();
+    let digits = (usize::BITS - n.leading_zeros()).div_ceil(4).max(1);
+    for i in (0..digits).rev() {
+        out.push(HEX[(n >> (i * 4)) & 0xf]);
+    }
+    out.extend_from_slice(b"\r\n");
+    out.extend_from_slice(data);
+    out.extend_from_slice(b"\r\n");
+}
+
+/// Where a chunked body is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Chunk {
+    /// At a chunk-size line.
+    Size,
+    /// In a chunk's data, this much of it left.
+    Data(u64),
+    /// At the line end after a chunk's data.
+    DataEnd,
+    /// In the trailer section, this many bytes of it read.
+    Trailers(usize),
+}
+
+/// How an answer's body is read off the connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Decoder {
+    /// This many bytes left.
+    Length(u64),
+    /// Chunked.
+    Chunked(Chunk),
+    /// To the close.
+    Close,
+    /// Read to its end.
+    Done,
+}
+
+/// What [`Decoder::decode`] found.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Step {
+    /// Body bytes.
+    Data(Bytes),
+    /// The end of the body.
+    Done,
+    /// It needs more bytes than are buffered.
+    More,
+}
+
+impl Decoder {
+    /// Whether the body has been read to its end.
+    pub(super) fn ended(&self) -> bool {
+        matches!(self, Decoder::Done | Decoder::Length(0))
+    }
+
+    /// Reads the next step of the body from `data`, the bytes buffered,
+    /// and how many of them it used. A trailer section is read past and
+    /// may be at most `max_trailers` bytes. `Err` when the body is not
+    /// well framed.
+    pub(super) fn decode(&mut self, data: &[u8], max_trailers: usize) -> Result<(usize, Step), ()> {
+        let mut used = 0;
+        loop {
+            let rest = &data[used..];
+            match *self {
+                Decoder::Done | Decoder::Length(0) => {
+                    *self = Decoder::Done;
+                    return Ok((used, Step::Done));
+                }
+                Decoder::Length(n) => {
+                    if rest.is_empty() {
+                        return Ok((used, Step::More));
+                    }
+                    let take = rest.len().min(usize::try_from(n).unwrap_or(usize::MAX));
+                    *self = Decoder::Length(n - take as u64);
+                    return Ok((
+                        used + take,
+                        Step::Data(Bytes::copy_from_slice(&rest[..take])),
+                    ));
+                }
+                Decoder::Close => {
+                    if rest.is_empty() {
+                        return Ok((used, Step::More));
+                    }
+                    return Ok((data.len(), Step::Data(Bytes::copy_from_slice(rest))));
+                }
+                Decoder::Chunked(Chunk::Size) => match chunk_size(rest)? {
+                    Some((n, 0)) => {
+                        used += n;
+                        *self = Decoder::Chunked(Chunk::Trailers(0));
+                    }
+                    Some((n, size)) => {
+                        used += n;
+                        *self = Decoder::Chunked(Chunk::Data(size));
+                    }
+                    None => return Ok((used, Step::More)),
+                },
+                Decoder::Chunked(Chunk::Data(n)) => {
+                    if rest.is_empty() {
+                        return Ok((used, Step::More));
+                    }
+                    let take = rest.len().min(usize::try_from(n).unwrap_or(usize::MAX));
+                    let left = n - take as u64;
+                    *self = Decoder::Chunked(if left == 0 {
+                        Chunk::DataEnd
+                    } else {
+                        Chunk::Data(left)
+                    });
+                    return Ok((
+                        used + take,
+                        Step::Data(Bytes::copy_from_slice(&rest[..take])),
+                    ));
+                }
+                Decoder::Chunked(Chunk::DataEnd) => match rest {
+                    [b'\r', b'\n', ..] => {
+                        used += 2;
+                        *self = Decoder::Chunked(Chunk::Size);
+                    }
+                    [] | [b'\r'] => return Ok((used, Step::More)),
+                    _ => return Err(()),
+                },
+                Decoder::Chunked(Chunk::Trailers(read)) => {
+                    let Some(line) = rest.windows(2).position(|w| w == b"\r\n") else {
+                        if read + rest.len() > max_trailers {
+                            return Err(());
+                        }
+                        return Ok((used, Step::More));
+                    };
+                    used += line + 2;
+                    if line == 0 {
+                        *self = Decoder::Done;
+                        return Ok((used, Step::Done));
+                    }
+                    let read = read + line + 2;
+                    if read > max_trailers {
+                        return Err(());
+                    }
+                    *self = Decoder::Chunked(Chunk::Trailers(read));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    /// The whole body `wire` decodes to, fed in pieces at `cuts`, and
+    /// whether it ended.
+    fn decode_in_pieces(
+        mut d: Decoder,
+        wire: &[u8],
+        cuts: &[usize],
+    ) -> Result<(Vec<u8>, bool), ()> {
+        let mut buffered = Vec::new();
+        let mut body = Vec::new();
+        let mut fed = 0;
+        let mut ends = cuts.to_vec();
+        ends.push(wire.len());
+        for end in ends {
+            let end = end.clamp(fed, wire.len());
+            buffered.extend_from_slice(&wire[fed..end]);
+            fed = end;
+            loop {
+                let (used, step) = d.decode(&buffered, 1024)?;
+                buffered.drain(..used);
+                match step {
+                    Step::Data(b) => body.extend_from_slice(&b),
+                    Step::Done => return Ok((body, buffered.is_empty())),
+                    Step::More => break,
+                }
+            }
+        }
+        Ok((body, false))
+    }
+
+    #[test]
+    fn bodies_decode_by_their_framing() {
+        let chunked = Decoder::Chunked(Chunk::Size);
+        /// The body and whether it ended, or a framing error.
+        type Decoded = Result<(&'static [u8], bool), ()>;
+        let cases: &[(Decoder, &[u8], Decoded)] = &[
+            (Decoder::Length(0), b"", Ok((b"", true))),
+            (Decoder::Length(5), b"hello", Ok((b"hello", true))),
+            (Decoder::Length(5), b"hel", Ok((b"hel", false))),
+            (chunked, b"5\r\nhello\r\n0\r\n\r\n", Ok((b"hello", true))),
+            (
+                chunked,
+                b"5;ext=1\r\nhello\r\n1\r\n!\r\n0\r\n\r\n",
+                Ok((b"hello!", true)),
+            ),
+            (
+                chunked,
+                b"A\r\n0123456789\r\n0\r\nx-t: 1\r\ny: 2\r\n\r\n",
+                Ok((b"0123456789", true)),
+            ),
+            (chunked, b"5\r\nhello\r\n0\r\n", Ok((b"hello", false))),
+            (chunked, b"5\r\nhelloXX0\r\n\r\n", Err(())),
+            (chunked, b"zz\r\n", Err(())),
+            (chunked, b"1\r\na\r\n0\r\nx: 1\r\n\r\n", Ok((b"a", true))),
+        ];
+        for (d, wire, want) in cases {
+            let got = decode_in_pieces(*d, wire, &[]);
+            let want = want.map(|(b, ended)| (b.to_vec(), ended));
+            assert_eq!(got, want, "{:?}", String::from_utf8_lossy(wire));
+        }
+    }
+
+    #[test]
+    fn trailers_and_chunk_lines_are_bounded() {
+        let mut long = b"0\r\nx: ".to_vec();
+        long.extend(std::iter::repeat_n(b'a', 2000));
+        long.extend_from_slice(b"\r\n\r\n");
+        assert_eq!(
+            decode_in_pieces(Decoder::Chunked(Chunk::Size), &long, &[]),
+            Err(())
+        );
+        let mut line = b"1;".to_vec();
+        line.extend(std::iter::repeat_n(b'e', MAX_CHUNK_LINE + 1));
+        assert_eq!(
+            decode_in_pieces(Decoder::Chunked(Chunk::Size), &line, &[]),
+            Err(())
+        );
+        // Bytes after the end are left in the buffer, so the connection
+        // is not kept.
+        assert_eq!(
+            decode_in_pieces(Decoder::Length(2), b"okextra", &[]),
+            Ok((b"ok".to_vec(), false))
+        );
+    }
+
+    #[test]
+    fn answer_heads_parse_strictly() {
+        type Want = Result<Option<(usize, u8, u16, Vec<(&'static str, &'static str)>)>, HeadError>;
+        let ok = |len, minor, code, f: &[(&'static str, &'static str)]| -> Want {
+            Ok(Some((len, minor, code, f.to_vec())))
+        };
+        let cases: Vec<(&[u8], Want)> = vec![
+            (b"HTTP/1.1 200 OK\r\n\r\nbody", ok(19, 1, 200, &[])),
+            (b"HTTP/1.0 404\r\n\r\n", ok(16, 0, 404, &[])),
+            (
+                b"HTTP/1.1 200 \xe9t\xe9\r\nA-b: x \r\nc:\r\nd:  v\tw\r\n\r\n",
+                ok(42, 1, 200, &[("A-b", "x"), ("c", ""), ("d", "v\tw")]),
+            ),
+            (b"HTTP/1.1 200 OK\r\nx: 1\r\n", Ok(None)),
+            (b"", Ok(None)),
+            (b"HTT", Ok(None)),
+            (b"HTTX", Err(HeadError::Invalid)),
+            (b"HTTP/2 200\r\n\r\n", Err(HeadError::Invalid)),
+            (b"HTTP/1.2 200\r\n\r\n", Err(HeadError::Invalid)),
+            (b"HTTP/1.1 20\r\n\r\n", Err(HeadError::Invalid)),
+            (b"HTTP/1.1 2000\r\n\r\n", Err(HeadError::Invalid)),
+            (b"HTTP/1.1  200\r\n\r\n", Err(HeadError::Invalid)),
+            (
+                b"HTTP/1.1 200 OK\r\nno colon\r\n\r\n",
+                Err(HeadError::Invalid),
+            ),
+            (
+                b"HTTP/1.1 200 OK\r\nbad name: x\r\n\r\n",
+                Err(HeadError::Invalid),
+            ),
+            (b"HTTP/1.1 200 OK\r\n: x\r\n\r\n", Err(HeadError::Invalid)),
+            (
+                b"HTTP/1.1 200 OK\r\nx: 1\r\n folded\r\n\r\n",
+                Err(HeadError::Invalid),
+            ),
+            (
+                b"HTTP/1.1 200 OK\r\nx: a\nb: c\r\n\r\n",
+                Err(HeadError::Invalid),
+            ),
+            (
+                b"HTTP/1.1 200 OK\r\nx: a\rb\r\n\r\n",
+                Err(HeadError::Invalid),
+            ),
+            (
+                b"HTTP/1.1 200 OK\r\nx: \x00\r\n\r\n",
+                Err(HeadError::Invalid),
+            ),
+        ];
+        for (wire, want) in cases {
+            let mut fields = [Field::default(); MAX_HEADERS];
+            let got = parse_head(wire, &mut fields).map(|p| {
+                p.map(|p| {
+                    let f = p
+                        .fields
+                        .iter()
+                        .map(|f| {
+                            (
+                                String::from_utf8_lossy(f.name).into_owned(),
+                                String::from_utf8_lossy(f.value).into_owned(),
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    (p.len, p.minor, p.code, f)
+                })
+            });
+            let want = want.map(|w| {
+                w.map(|(l, m, c, f)| {
+                    let f = f
+                        .iter()
+                        .map(|(n, v)| (n.to_string(), v.to_string()))
+                        .collect::<Vec<_>>();
+                    (l, m, c, f)
+                })
+            });
+            assert_eq!(got, want, "{:?}", String::from_utf8_lossy(wire));
+        }
+        let mut many = b"HTTP/1.1 200 OK\r\n".to_vec();
+        for i in 0..=MAX_HEADERS {
+            many.extend_from_slice(format!("x-{i}: {i}\r\n").as_bytes());
+        }
+        many.extend_from_slice(b"\r\n");
+        let mut fields = [Field::default(); MAX_HEADERS];
+        assert_eq!(parse_head(&many, &mut fields), Err(HeadError::TooMany));
+    }
+
+    #[test]
+    fn chunk_size_lines_parse_strictly() {
+        type Line = Result<Option<(usize, u64)>, ()>;
+        let cases: &[(&[u8], Line)] = &[
+            (b"0\r\n", Ok(Some((3, 0)))),
+            (b"1a\r\nxx", Ok(Some((4, 26)))),
+            (b"FFFFFFFFFFFFFFFF\r\n", Ok(Some((18, u64::MAX)))),
+            (b"5 ;name=value;x\r\n", Ok(Some((17, 5)))),
+            (b"5;x", Ok(None)),
+            (b"5", Ok(None)),
+            (b"5\r", Ok(None)),
+            (b"", Ok(None)),
+            (b"10000000000000000\r\n", Err(())),
+            (b"\r\n", Err(())),
+            (b";x\r\n", Err(())),
+            (b"g\r\n", Err(())),
+            (b"5x", Err(())),
+            (b"-5\r\n", Err(())),
+            (b"5;a\nb\r\n", Err(())),
+        ];
+        for (wire, want) in cases {
+            assert_eq!(
+                chunk_size(wire),
+                *want,
+                "{:?}",
+                String::from_utf8_lossy(wire)
+            );
+        }
+    }
+
+    #[test]
+    fn chunks_are_encoded_in_lower_case_hex() {
+        for (n, want) in [
+            (1usize, "1"),
+            (15, "f"),
+            (16, "10"),
+            (1024, "400"),
+            (65_535, "ffff"),
+        ] {
+            let mut out = Vec::new();
+            encode_chunk(&vec![b'x'; n], &mut out);
+            let line = out.split(|&b| b == b'\r').next().unwrap();
+            assert_eq!(line, want.as_bytes(), "{n}");
+            assert_eq!(out.len(), want.len() + 2 + n + 2);
+        }
+    }
+
+    #[test]
+    fn requests_are_framed_by_their_headers() {
+        let h = |pairs: &[(&str, &str)]| {
+            let mut m = HeaderMap::new();
+            for (k, v) in pairs {
+                m.append(
+                    http::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                    HeaderValue::from_str(v).unwrap(),
+                );
+            }
+            m
+        };
+        type Fields = &'static [(&'static str, &'static str)];
+        let cases: &[(Fields, bool, Result<Framing, ClientError>)] = &[
+            (&[], true, Ok(Framing::Empty)),
+            (&[], false, Ok(Framing::Chunked { added: true })),
+            (&[("content-length", "12")], false, Ok(Framing::Length(12))),
+            (&[("content-length", "0")], true, Ok(Framing::Length(0))),
+            (&[("content-length", "3, 3")], false, Ok(Framing::Length(3))),
+            (
+                &[("content-length", "3"), ("content-length", "4")],
+                false,
+                Err(ClientError::Protocol),
+            ),
+            (
+                &[("content-length", "-1")],
+                false,
+                Err(ClientError::Protocol),
+            ),
+            (
+                &[("transfer-encoding", "gzip, chunked")],
+                false,
+                Ok(Framing::Chunked { added: false }),
+            ),
+            (
+                &[("transfer-encoding", "chunked, gzip")],
+                false,
+                Err(ClientError::Protocol),
+            ),
+        ];
+        for (headers, ended, want) in cases {
+            assert_eq!(Framing::of(&h(headers), *ended), *want, "{headers:?}");
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn a_chunked_body_decodes_the_same_however_it_arrives(
+            chunks in prop::collection::vec(prop::collection::vec(any::<u8>(), 1..300), 0..8),
+            cuts in prop::collection::vec(0usize..3000, 0..12),
+        ) {
+            let mut wire = Vec::new();
+            let mut want = Vec::new();
+            for c in &chunks {
+                encode_chunk(c, &mut wire);
+                want.extend_from_slice(c);
+            }
+            wire.extend_from_slice(b"0\r\nx-sum: 1\r\n\r\n");
+            let mut cuts = cuts;
+            cuts.sort_unstable();
+            let got = decode_in_pieces(Decoder::Chunked(Chunk::Size), &wire, &cuts);
+            prop_assert_eq!(got, Ok((want, true)));
+        }
+
+        #[test]
+        fn a_sized_body_decodes_the_same_however_it_arrives(
+            body in prop::collection::vec(any::<u8>(), 0..2000),
+            cuts in prop::collection::vec(0usize..2000, 0..12),
+        ) {
+            let mut cuts = cuts;
+            cuts.sort_unstable();
+            let got = decode_in_pieces(Decoder::Length(body.len() as u64), &body, &cuts);
+            prop_assert_eq!(got, Ok((body, true)));
+        }
+    }
+}
