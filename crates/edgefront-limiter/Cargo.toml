@@ -71,6 +71,10 @@ required-features = ["service"]
 name = "rls_envoy"
 required-features = ["http", "service"]
 
+[[test]]
+name = "resp_clients"
+required-features = ["service"]
+
 [[bench]]
 name = "decisions"
 harness = false

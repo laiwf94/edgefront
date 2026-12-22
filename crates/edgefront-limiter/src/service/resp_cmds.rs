@@ -9,7 +9,7 @@
 //! | `CL.THROTTLE key max_burst count period [quantity]` | redis-cell, below |
 //! | `INCR`, `INCRBY`, `DECR`, `DECRBY` | Redis, on 64-bit integers |
 //! | `EXPIRE`, `PEXPIRE` (with `NX`, `XX`, `GT`, `LT`), `TTL`, `PTTL`, `PERSIST` | Redis |
-//! | `GET`, `SET` (with `NX`, `XX`, `GET`, `EX`, `PX`, `EXAT`, `PXAT`, `KEEPTTL`), `DEL`, `EXISTS` | Redis |
+//! | `GET`, `MGET`, `SET` (with `NX`, `XX`, `GET`, `EX`, `PX`, `EXAT`, `PXAT`, `KEEPTTL`), `SETEX`, `PSETEX`, `DEL`, `EXISTS` | Redis |
 //! | `PING`, `ECHO`, `INFO`, `TIME`, `DBSIZE`, `SELECT 0`, `FLUSHDB`, `FLUSHALL` | Redis |
 //! | `CLIENT ID`, `GETNAME`, `SETNAME`, `SETINFO`, `UNWATCH` | Redis |
 //!
@@ -48,8 +48,9 @@
 //! The keyspace holds strings and 64-bit integers with an optional expiry
 //! to the nanosecond, so a fixed window is the usual `INCR key` then
 //! `EXPIRE key 60` (when the count is 1, or with `NX`, or in a `MULTI`),
-//! or `SET key 0 EX 60 NX` then `INCRBY key n`, with Redis's answers,
-//! errors and overflow checks. An expired key is gone for every command
+//! or `SET key 0 EX 60 NX` (or `SETEX key 60 0`) then `INCRBY key n`,
+//! with Redis's answers, errors and overflow checks. `MGET` reads a
+//! sliding window's current and previous counts in one command. An expired key is gone for every command
 //! from the nanosecond it expires.
 //!
 //! # Memory
@@ -452,7 +453,10 @@ enum Cmd {
     PTtl,
     Persist,
     Get,
+    MGet,
     Set,
+    SetEx,
+    PSetEx,
     Del,
     Exists,
     Ping,
@@ -484,7 +488,10 @@ const COMMANDS: &[(&str, i32, Cmd)] = &[
     ("pttl", 2, Cmd::PTtl),
     ("persist", 2, Cmd::Persist),
     ("get", 2, Cmd::Get),
+    ("mget", -2, Cmd::MGet),
     ("set", -3, Cmd::Set),
+    ("setex", 4, Cmd::SetEx),
+    ("psetex", 4, Cmd::PSetEx),
     ("del", -2, Cmd::Del),
     ("exists", -2, Cmd::Exists),
     ("ping", -1, Cmd::Ping),
@@ -738,7 +745,36 @@ impl RedisCommands {
                 Some(e) => e.val.write(out),
                 None => out.null(),
             }),
+            Cmd::MGet => {
+                out.array(cmd.len() - 1);
+                for key in cmd.args().skip(1) {
+                    self.keys.read(key, now, |e| match e {
+                        Some(e) => e.val.write(out),
+                        None => out.null(),
+                    });
+                }
+            }
             Cmd::Set => self.set(cmd, now, out),
+            Cmd::SetEx | Cmd::PSetEx => {
+                let (unit, name) = if kind == Cmd::SetEx {
+                    (NS_PER_S, "setex")
+                } else {
+                    (NS_PER_MS, "psetex")
+                };
+                let Some(v) = parse_int(arg(2)) else {
+                    return out.error(msg::NOT_INT);
+                };
+                let Some(at) = deadline(v, unit, false, now) else {
+                    return out.error(&format!("ERR invalid expire time in '{name}' command"));
+                };
+                let put = Put {
+                    nx: false,
+                    xx: false,
+                    get: false,
+                    ttl: Ttl::At(at),
+                };
+                self.put(arg(1), arg(3), &put, now, out);
+            }
             Cmd::Del | Cmd::Exists => {
                 let mut n = 0;
                 for key in cmd.args().skip(1) {
@@ -922,25 +958,24 @@ impl RedisCommands {
     }
 
     fn set(&self, cmd: &Command<'_>, now: u64, out: &mut Encoder<'_>) {
-        #[derive(PartialEq)]
-        enum Ttl {
-            None,
-            Keep,
-            At(i128),
-        }
-        let (mut nx, mut xx, mut get, mut ttl) = (false, false, false, Ttl::None);
+        let mut put = Put {
+            nx: false,
+            xx: false,
+            get: false,
+            ttl: Ttl::None,
+        };
         let mut i = 3;
         while let Some(opt) = cmd.arg(i) {
             let is = |s: &str| opt.eq_ignore_ascii_case(s.as_bytes());
-            if is("NX") && !xx {
-                nx = true;
-            } else if is("XX") && !nx {
-                xx = true;
+            if is("NX") && !put.xx {
+                put.nx = true;
+            } else if is("XX") && !put.nx {
+                put.xx = true;
             } else if is("GET") {
-                get = true;
-            } else if is("KEEPTTL") && ttl == Ttl::None {
-                ttl = Ttl::Keep;
-            } else if (is("EX") || is("PX") || is("EXAT") || is("PXAT")) && ttl == Ttl::None {
+                put.get = true;
+            } else if is("KEEPTTL") && put.ttl == Ttl::None {
+                put.ttl = Ttl::Keep;
+            } else if (is("EX") || is("PX") || is("EXAT") || is("PXAT")) && put.ttl == Ttl::None {
                 let Some(v) = cmd.arg(i + 1) else {
                     return out.error(msg::SYNTAX);
                 };
@@ -956,49 +991,47 @@ impl RedisCommands {
                 } else {
                     (NS_PER_MS, true)
                 };
-                let ms = i128::from(v) * i128::from(unit / NS_PER_MS);
-                let base_ms = if absolute {
-                    0
-                } else {
-                    i128::from(now / NS_PER_MS)
-                };
-                if v <= 0 || i64::try_from(ms + base_ms).is_err() {
+                let Some(at) = deadline(v, unit, absolute, now) else {
                     return out.error("ERR invalid expire time in 'set' command");
-                }
-                let ns = i128::from(v) * i128::from(unit);
-                ttl = Ttl::At(if absolute { ns } else { i128::from(now) + ns });
+                };
+                put.ttl = Ttl::At(at);
                 i += 1;
             } else {
                 return out.error(msg::SYNTAX);
             }
             i += 1;
         }
-        let value = Val::from_bytes(cmd.arg(2).unwrap_or_default());
-        let r = self
-            .keys
-            .update(cmd.arg(1).unwrap_or_default(), now, |cur| {
-                let old = cur.as_ref().map(|e| e.val.clone());
-                let set = !(nx && cur.is_some() || xx && cur.is_none());
-                if set {
-                    let expires = match ttl {
-                        Ttl::None => 0,
-                        Ttl::Keep => cur.as_ref().map_or(0, |e| e.expires),
-                        Ttl::At(at) if at <= i128::from(now) => {
-                            *cur = None;
-                            return (old, true);
-                        }
-                        Ttl::At(at) => u64::try_from(at).unwrap_or(u64::MAX),
-                    };
-                    *cur = Some(Entry {
-                        val: value,
-                        expires,
-                    });
-                }
-                (old, set)
-            });
+        let key = cmd.arg(1).unwrap_or_default();
+        self.put(key, cmd.arg(2).unwrap_or_default(), &put, now, out);
+    }
+
+    /// Stores `value` under `key` as `SET` with `put`'s options does, and
+    /// answers as it does.
+    fn put(&self, key: &[u8], value: &[u8], put: &Put, now: u64, out: &mut Encoder<'_>) {
+        let value = Val::from_bytes(value);
+        let r = self.keys.update(key, now, |cur| {
+            let old = cur.as_ref().map(|e| e.val.clone());
+            let set = !(put.nx && cur.is_some() || put.xx && cur.is_none());
+            if set {
+                let expires = match put.ttl {
+                    Ttl::None => 0,
+                    Ttl::Keep => cur.as_ref().map_or(0, |e| e.expires),
+                    Ttl::At(at) if at <= i128::from(now) => {
+                        *cur = None;
+                        return (old, true);
+                    }
+                    Ttl::At(at) => u64::try_from(at).unwrap_or(u64::MAX),
+                };
+                *cur = Some(Entry {
+                    val: value,
+                    expires,
+                });
+            }
+            (old, set)
+        });
         match r {
             Err(OutOfMemory) => out.error(msg::OOM),
-            Ok((old, _)) if get => match old {
+            Ok((old, _)) if put.get => match old {
                 Some(v) => v.write(out),
                 None => out.null(),
             },
@@ -1055,6 +1088,41 @@ impl RedisCommands {
         }
         out.verbatim(*b"txt", t.as_bytes());
     }
+}
+
+/// What a `SET` keeps of the key's old expiry, or the new one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ttl {
+    None,
+    Keep,
+    /// Unix nanoseconds.
+    At(i128),
+}
+
+/// How `SET`, `SETEX` and `PSETEX` store a value.
+#[derive(Debug)]
+struct Put {
+    nx: bool,
+    xx: bool,
+    get: bool,
+    ttl: Ttl,
+}
+
+/// The deadline in Unix nanoseconds of an expiry of `v` units of `unit`
+/// nanoseconds from `now`, or since the epoch when `absolute`, or `None`
+/// where Redis refuses it: not positive, or past 64 bits of milliseconds.
+fn deadline(v: i64, unit: u64, absolute: bool, now: u64) -> Option<i128> {
+    let ms = i128::from(v) * i128::from(unit / NS_PER_MS);
+    let base_ms = if absolute {
+        0
+    } else {
+        i128::from(now / NS_PER_MS)
+    };
+    if v <= 0 || i64::try_from(ms + base_ms).is_err() {
+        return None;
+    }
+    let ns = i128::from(v) * i128::from(unit);
+    Some(if absolute { ns } else { i128::from(now) + ns })
 }
 
 /// `CLIENT ID`, `GETNAME`, `SETNAME` and `SETINFO`.

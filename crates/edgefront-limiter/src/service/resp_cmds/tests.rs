@@ -379,6 +379,55 @@ fn set_follows_redis_options() {
 }
 
 #[test]
+fn setex_psetex_and_mget_follow_redis() {
+    let mut f = Fixture::new();
+    // SETEX then INCRBY, as koa2-ratelimit opens a window.
+    assert_eq!(f.run(&["SETEX", "w", "60", "1"]), ok());
+    assert_eq!(f.run(&["TTL", "w"]), int(60));
+    assert_eq!(f.run(&["INCRBY", "w", "2"]), int(3));
+    assert_eq!(f.run(&["PTTL", "w"]), int(60_000));
+    // SETEX replaces a value and its expiry, whatever they were.
+    assert_eq!(f.run(&["SET", "p", "old"]), ok());
+    assert_eq!(f.run(&["psetex", "p", "1500", "new"]), ok());
+    assert_eq!(f.run(&["GET", "p"]), bulk("new"));
+    assert_eq!(f.run(&["PTTL", "p"]), int(1500));
+    f.advance_ms(1500);
+    assert_eq!(f.run(&["EXISTS", "p"]), int(0));
+
+    assert_eq!(f.run(&["SETEX", "w", "x", "1"]), err(msg::NOT_INT));
+    for (cmd, name) in [("SETEX", "setex"), ("PSETEX", "psetex")] {
+        for bad in ["0", "-5", &i64::MAX.to_string()] {
+            assert_eq!(
+                f.run(&[cmd, "w", bad, "1"]),
+                err(&format!("ERR invalid expire time in '{name}' command")),
+                "{cmd} {bad}"
+            );
+        }
+        assert_eq!(
+            f.run(&[cmd, "w", "1"]),
+            err(&format!(
+                "ERR wrong number of arguments for '{name}' command"
+            ))
+        );
+    }
+    // A refused SETEX leaves the window alone.
+    assert_eq!(f.run(&["GET", "w"]), bulk("3"));
+
+    // MGET, as go-chi/httprate-redis reads a sliding window: integers
+    // come back as bulk strings, a missing or expired key as null.
+    assert_eq!(f.run(&["SET", "s", "text"]), ok());
+    assert_eq!(
+        f.run(&["MGET", "w", "nope", "s", "p"]),
+        Value::Array(vec![bulk("3"), Value::Null, bulk("text"), Value::Null])
+    );
+    assert_eq!(f.run(&["MGET", "w"]), Value::Array(vec![bulk("3")]));
+    assert_eq!(
+        f.run(&["MGET"]),
+        err("ERR wrong number of arguments for 'mget' command")
+    );
+}
+
+#[test]
 fn expire_follows_redis_options() {
     let mut f = Fixture::new();
     assert_eq!(f.run(&["EXPIRE", "missing", "10"]), int(0));
