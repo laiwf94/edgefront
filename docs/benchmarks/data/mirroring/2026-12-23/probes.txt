@@ -1,0 +1,33 @@
+The second 23 December run (#98), after runs.txt's, on another 4-vCPU VM
+(Intel Xeon @ 2.10GHz, Linux 6.18, rustc 1.97.0), release build of main at
+37cab71. The proxy ran on CPUs 0-1 and the harness on 2-3, as
+scripts/bench-mirroring.sh runs them:
+
+  taskset -c 2-3 edgefront-bench mirroring \
+    --scenario data/mirroring/2026-12-19/host/probe.toml \
+    --edgefront target/release/edgefront --proxy-cpus 0-1 --json probeN.json
+
+Eighteen host probes, about eight minutes apart from 04:38 to 06:50 UTC,
+each six baseline runs (no mirror, 15 s measured). The 20-round runs of
+both scenarios were to start on the first probe whose baseline p99 stayed
+within 15%; none did, so they did not run. The six p99s of each probe, in
+microseconds:
+
+04:38 UTC: 299, 223, 204, 265, 229, 254 (204 to 299, 46% apart)
+04:44 UTC: 183, 194, 205, 231, 273, 241 (183 to 273, 50% apart)
+04:47 UTC: 322, 337, 408, 425, 243, 253 (243 to 425, 75% apart)
+04:55 UTC: 262, 283, 365, 311, 323, 323 (262 to 365, 39% apart)
+05:03 UTC: 286, 335, 304, 364, 356, 528 (286 to 528, 85% apart)
+05:11 UTC: 521, 586, 647, 355, 673, 457 (355 to 673, 89% apart)
+05:19 UTC: 763, 343, 357, 402, 332, 506 (332 to 763, 130% apart)
+05:27 UTC: 412, 324, 343, 354, 279, 298 (279 to 412, 48% apart)
+05:36 UTC: 316, 385, 245, 327, 338, 331 (245 to 385, 57% apart)
+05:44 UTC: 308, 322, 395, 416, 412, 442 (308 to 442, 43% apart)
+05:52 UTC: 301, 307, 319, 405, 382, 324 (301 to 405, 34% apart)
+06:00 UTC: 245, 270, 254, 334, 362, 541 (245 to 541, 121% apart)
+06:09 UTC: 301, 309, 325, 570, 304, 305 (301 to 570, 89% apart)
+06:17 UTC: 977, 893, 369, 528, 429, 322 (322 to 977, 204% apart)
+06:25 UTC: 198, 195, 182, 257, 209, 198 (182 to 257, 41% apart)
+06:33 UTC: 240, 375, 213, 268, 310, 227 (213 to 375, 76% apart)
+06:42 UTC: 456, 759, 353, 380, 466, 373 (353 to 759, 115% apart)
+06:50 UTC: 254, 331, 307, 379, 359, 356 (254 to 379, 50% apart)

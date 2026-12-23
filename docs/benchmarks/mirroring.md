@@ -373,6 +373,10 @@ This changes what is left to cut. The write and the read are already one system 
 
 The user and system split of the proxy's time in `/proc/<pid>/stat` was tried as a cheaper way to see the kernel's part, and dropped. The kernel derives it from tick samples and keeps both totals monotonic, so the system time of the same mode ranged from 16 to 64 µs a request.
 
+## Still no quiet host (23 December, later)
+
+The 20-round runs of both scenarios were to start on the first probe whose baseline p99 stayed within 15% across its six runs. Eighteen more probes of 37cab71, about eight minutes apart from 04:38 to 06:50 UTC on another VM of the same kind, never came close. The narrowest spread was 34% (301 to 405 µs) and the widest 204% (322 to 977 µs), with baselines about twice those of 20 December's quiet host ([probes](data/mirroring/2026-12-23/probes.txt)). So the p99 runs did not start that day.
+
 ## What is left
 
 The week's target is not met. Mirroring costs the primary's p99 a few percent with a slow shadow and about 10% with a shadow that takes every copy, and in both cases the cost follows the proxy CPU the copies add: 2.5 to 4.4 µs per request with a slow shadow, 13.6 µs with every request mirrored to a fast one. The proxy here runs on two CPUs, and copies are built, written and read on the same workers as the primaries, so a primary that becomes ready while a worker is busy with a copy waits for it. p50 stays where it was, which fits that reading, but no profile has confirmed it yet.
