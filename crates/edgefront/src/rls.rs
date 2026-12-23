@@ -6,6 +6,7 @@
 //! ```text
 //! edgefront rls [--listen ADDR] [--counters N] [--max-in-flight N]
 //!               [--max-queued N] [--queue-timeout DURATION]
+//!               [--redis ADDR] [--redis-max-memory BYTES]
 //! ```
 //!
 //! The settings are the service's own environment variables, so a
@@ -33,10 +34,20 @@
 //! `--counters` descriptor keys (default 1,048,576), each holding its
 //! current window. The files are read once, at start.
 //!
+//! With `--redis ADDR` the Redis front end listens there too
+//! (`edgefront_limiter::service::resp_server`): RESP2 and RESP3 with
+//! redis-cell's `CL.THROTTLE` and the `INCR` and `EXPIRE` window commands,
+//! so a Redis limiter client points at edgefront instead of a Redis. Its
+//! keys are its own, held in this process, at most `--redis-max-memory`
+//! bytes of them (default 256 MiB, Redis's `maxmemory` with `noeviction`).
+//! `REDIS_PASSWORD`, when set and not empty, is the password its clients
+//! must give with `AUTH`.
+//!
 //! Exit codes follow the rest of the binary: 0 after SIGTERM or SIGINT, 2
 //! for bad usage, settings or config, 1 when it cannot listen. The log is
 //! JSON on stdout, filtered by `EDGEFRONT_LOG` (default `info`); its first
-//! line, `listening`, names the bound address in `rls`.
+//! line, `listening`, names the bound address in `rls`, and the Redis
+//! front end's in `redis` when it listens.
 
 use std::net::SocketAddr;
 use std::process::ExitCode;
@@ -47,6 +58,9 @@ use std::time::Duration;
 use edgefront_core::config::go::parse_duration;
 use edgefront_limiter::descriptor::DescriptorLimiter;
 use edgefront_limiter::service::http_api::HttpApi;
+use edgefront_limiter::service::resp::Credentials;
+use edgefront_limiter::service::resp_cmds::{KeyspaceOptions, RedisCommands};
+use edgefront_limiter::service::resp_server::RedisServer;
 use edgefront_limiter::service::rls::{RateLimitService, ResponseHeaders};
 use edgefront_limiter::service::rls_config::{self, RlsSettings};
 use edgefront_limiter::service::{
@@ -55,7 +69,8 @@ use edgefront_limiter::service::{
 use tracing_subscriber::EnvFilter;
 
 const USAGE: &str = "usage: edgefront rls [--listen ADDR] [--counters N] [--max-in-flight N] \
-                     [--max-queued N] [--queue-timeout DURATION]\n";
+                     [--max-queued N] [--queue-timeout DURATION] [--redis ADDR] \
+                     [--redis-max-memory BYTES]\n";
 
 /// The counters the service keeps when `--counters` is not given.
 pub const DEFAULT_COUNTERS: usize = 1 << 20;
@@ -69,6 +84,15 @@ struct Options {
     headers: Option<ResponseHeaders>,
     service: ServiceOptions,
     tls: Option<TlsFiles>,
+    redis: Option<RedisOptions>,
+}
+
+/// The Redis front end's listener, when `--redis` asks for one.
+#[derive(Debug, PartialEq)]
+struct RedisOptions {
+    listen: SocketAddr,
+    max_memory: usize,
+    password: Option<String>,
 }
 
 /// A boolean as the service reads one (Go's `strconv.ParseBool`).
@@ -86,6 +110,8 @@ fn options(args: &[String], var: impl Fn(&str) -> Option<String>) -> Result<Opti
     let mut listen = None;
     let mut counters = DEFAULT_COUNTERS;
     let mut service = ServiceOptions::default();
+    let mut redis = None;
+    let mut redis_max_memory = None;
     let mut rest = args.iter();
     while let Some(flag) = rest.next() {
         let value = rest.next().ok_or_else(|| format!("{flag} needs a value"))?;
@@ -123,6 +149,18 @@ fn options(args: &[String], var: impl Fn(&str) -> Option<String>) -> Result<Opti
                     .ok_or_else(|| {
                         format!("--queue-timeout {value:?} is not a duration such as 100ms")
                     })?;
+            }
+            "--redis" => {
+                redis = Some(
+                    value
+                        .parse()
+                        .map_err(|_| format!("--redis {value:?} is not an address and port"))?,
+                );
+            }
+            "--redis-max-memory" => {
+                redis_max_memory = Some(value.parse().ok().filter(|&n: &usize| n > 0).ok_or_else(
+                    || format!("--redis-max-memory {value:?} is not a positive byte count"),
+                )?);
             }
             _ => return Err(format!("unknown flag {flag:?}")),
         }
@@ -180,6 +218,15 @@ fn options(args: &[String], var: impl Fn(&str) -> Option<String>) -> Result<Opti
     } else {
         None
     };
+    let redis = match (redis, redis_max_memory) {
+        (Some(listen), max_memory) => Some(RedisOptions {
+            listen,
+            max_memory: max_memory.unwrap_or_else(|| KeyspaceOptions::default().max_memory),
+            password: var("REDIS_PASSWORD").filter(|p| !p.is_empty()),
+        }),
+        (None, Some(_)) => return Err("--redis-max-memory needs --redis".to_owned()),
+        (None, None) => None,
+    };
     Ok(Options {
         listen,
         counters,
@@ -187,6 +234,7 @@ fn options(args: &[String], var: impl Fn(&str) -> Option<String>) -> Result<Opti
         headers,
         service,
         tls,
+        redis,
     })
 }
 
@@ -243,6 +291,19 @@ pub fn run(args: &[String]) -> ExitCode {
             }
         };
         let bound = socket.local_addr().unwrap_or(options.listen);
+        let redis = match &options.redis {
+            Some(r) => match tokio::net::TcpListener::bind(r.listen).await {
+                Ok(s) => {
+                    let addr = s.local_addr().unwrap_or(r.listen);
+                    Some((s, addr, r))
+                }
+                Err(e) => {
+                    tracing::error!(listen = %r.listen, error = %e, "cannot listen");
+                    return ExitCode::FAILURE;
+                }
+            },
+            None => None,
+        };
         let mut service =
             options
                 .settings
@@ -253,7 +314,12 @@ pub fn run(args: &[String]) -> ExitCode {
         if let Some(h) = options.headers {
             service = service.with_response_headers(h);
         }
-        tracing::info!(rls = %bound, tls = acceptor.is_some(), "listening");
+        match &redis {
+            Some((_, addr, _)) => {
+                tracing::info!(rls = %bound, redis = %addr, tls = acceptor.is_some(), "listening");
+            }
+            None => tracing::info!(rls = %bound, tls = acceptor.is_some(), "listening"),
+        }
         tracing::info!(files = loaded.files.len(), stats = %loaded.stats, "rls config loaded");
         let api = HttpApi::new(service.clone());
         let server = Arc::new(
@@ -261,14 +327,34 @@ pub fn run(args: &[String]) -> ExitCode {
                 .with_frontend(service)
                 .with_frontend(api),
         );
+        // One signal stops both listeners.
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        tokio::spawn(async move {
+            crate::cli::wait_for_signal().await;
+            let _ = stop.send(true);
+        });
+        let until_stopped = |mut rx: tokio::sync::watch::Receiver<bool>| async move {
+            let _ = rx.wait_for(|s| *s).await;
+        };
+        let redis = redis.map(|(socket, _, r)| {
+            let commands = Arc::new(RedisCommands::new(&KeyspaceOptions {
+                max_memory: r.max_memory,
+                ..KeyspaceOptions::default()
+            }));
+            let mut server = RedisServer::new(commands);
+            if let Some(p) = &r.password {
+                server = server.with_credentials(Credentials::password(p.clone()));
+            }
+            tokio::spawn(server.serve(socket, until_stopped(stopped.clone())))
+        });
         let report = server
-            .serve(
-                socket,
-                acceptor,
-                server_limits(),
-                crate::cli::wait_for_signal(),
-            )
+            .serve(socket, acceptor, server_limits(), until_stopped(stopped))
             .await;
+        if let Some(task) = redis
+            && let Ok(redis) = task.await
+        {
+            tracing::info!(?redis, "redis front end stopped");
+        }
         tracing::info!(?report, "stopped");
         ExitCode::SUCCESS
     })
@@ -383,6 +469,53 @@ mod tests {
         assert_eq!(o.headers, None);
         assert_eq!(o.service, ServiceOptions::default());
         assert_eq!(o.tls, None);
+        assert_eq!(o.redis, None);
+    }
+
+    #[test]
+    fn the_redis_front_end_comes_from_the_flags() {
+        let o = parse(&["--redis", "127.0.0.1:6379"], &[]).unwrap();
+        assert_eq!(
+            o.redis,
+            Some(RedisOptions {
+                listen: "127.0.0.1:6379".parse().unwrap(),
+                max_memory: KeyspaceOptions::default().max_memory,
+                password: None,
+            })
+        );
+        let o = parse(
+            &["--redis-max-memory", "1048576", "--redis", "[::1]:7000"],
+            &[("REDIS_PASSWORD", "pw")],
+        )
+        .unwrap();
+        assert_eq!(
+            o.redis,
+            Some(RedisOptions {
+                listen: "[::1]:7000".parse().unwrap(),
+                max_memory: 1 << 20,
+                password: Some("pw".to_owned()),
+            })
+        );
+        let o = parse(&["--redis", "0.0.0.0:6379"], &[("REDIS_PASSWORD", "")]).unwrap();
+        assert_eq!(o.redis.unwrap().password, None);
+        // The password alone does not start a listener.
+        assert_eq!(parse(&[], &[("REDIS_PASSWORD", "pw")]).unwrap().redis, None);
+        assert!(parse(&["--redis", "6379"], &[]).is_err());
+        assert!(
+            parse(
+                &["--redis", "127.0.0.1:6379", "--redis-max-memory", "0"],
+                &[]
+            )
+            .is_err()
+        );
+        assert!(
+            parse(
+                &["--redis", "127.0.0.1:6379", "--redis-max-memory", "1k"],
+                &[]
+            )
+            .is_err()
+        );
+        assert!(parse(&["--redis-max-memory", "1024"], &[]).is_err());
     }
 
     #[test]

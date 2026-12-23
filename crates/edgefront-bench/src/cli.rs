@@ -52,6 +52,13 @@
 //!     mirroring to a slow shadow, the modes taking turns; prints Markdown
 //!     tables of every run and the summary. --proxy-cpus runs the proxy
 //!     under `taskset -c LIST`. See [`crate::mirroring`].
+//! edgefront-bench resp --scenario FILE --redis-benchmark BIN [--edgefront BIN]
+//!                      [--redis-server BIN [--redis-cell MODULE]] [--runs N]
+//!                      [--server-cpus LIST] [--client-cpus LIST] [--json FILE]
+//!     redis-benchmark's pipelined throughput and latency against
+//!     `edgefront rls --redis` and redis-server (with redis-cell when its
+//!     module is given), the targets taking turns; prints Markdown tables.
+//!     See [`crate::resp`].
 //! edgefront-bench overload --scenario FILE [--json FILE]
 //!     Overload mode under synthetic CPU saturation, in process: the good
 //!     clients' p50 and p99 and both kinds' goodput, with it off and on.
@@ -85,6 +92,7 @@ pub const USAGE: &str = "usage: edgefront-bench run --scenario FILE... --targets
        edgefront-bench l4 --scenario FILE [--pacerd BIN] [--edgefront BIN] [--json FILE]
        edgefront-bench memory --keys N [--diffdrive BIN] [--difftest BIN] [--json FILE]
        edgefront-bench mirroring --scenario FILE --edgefront BIN [--proxy-cpus LIST] [--json FILE]
+       edgefront-bench resp --scenario FILE --redis-benchmark BIN [--edgefront BIN] [--redis-server BIN [--redis-cell MODULE]] [--runs N] [--server-cpus LIST] [--client-cpus LIST] [--json FILE]
        edgefront-bench overload --scenario FILE [--json FILE]
        edgefront-bench http-limits --scenario FILE --limits FILE [--host HOST] [--result FILE]... [--json FILE]
 ";
@@ -200,6 +208,7 @@ pub fn run(args: &[String]) -> Result<(), Failure> {
         "http-limits" => http_limits(rest),
         "overload" => overload(rest),
         "mirroring" => mirroring(rest),
+        "resp" => resp(rest),
         "memory" => memory(rest),
         "--help" | "help" => {
             print!("{USAGE}");
@@ -760,6 +769,78 @@ fn mirroring(args: &[String]) -> Result<(), Failure> {
     write_json(flags.one("json")?, &report)
 }
 
+fn resp(args: &[String]) -> Result<(), Failure> {
+    let flags = Flags::parse(
+        args,
+        &[
+            "scenario",
+            "edgefront",
+            "redis-server",
+            "redis-cell",
+            "redis-benchmark",
+            "runs",
+            "server-cpus",
+            "client-cpus",
+            "json",
+        ],
+        &[],
+    )?;
+    flags.no_positional()?;
+    let path = flags.required("scenario")?;
+    let bench = PathBuf::from(flags.required("redis-benchmark")?);
+    let mut s = crate::resp::Scenario::parse(&read_text(path)?)
+        .map_err(|e| failed(format!("{path}: {e}")))?;
+    if let Some(cpus) = flags.one("server-cpus")? {
+        s.server_cpus = Some(cpus.to_owned());
+    }
+    if let Some(cpus) = flags.one("client-cpus")? {
+        s.client_cpus = Some(cpus.to_owned());
+    }
+    if let Some(runs) = flags.one("runs")? {
+        s.runs = runs
+            .parse()
+            .ok()
+            .filter(|&n: &usize| n > 0)
+            .ok_or_else(|| usage("--runs must be a positive number"))?;
+    }
+    let mut targets = Vec::new();
+    if let Some(e) = flags.one("edgefront")? {
+        targets.push(crate::resp::Target::Edgefront(PathBuf::from(e)));
+    }
+    let cell = flags.one("redis-cell")?.map(PathBuf::from);
+    match flags.one("redis-server")? {
+        Some(r) => targets.push(crate::resp::Target::Redis {
+            server: PathBuf::from(r),
+            cell,
+        }),
+        None if cell.is_some() => return Err(usage("--redis-cell needs --redis-server")),
+        None => {}
+    }
+    if targets.is_empty() {
+        return Err(usage("give --edgefront, --redis-server or both"));
+    }
+    let report = crate::resp::run(&s, &targets, &bench, |p| match &p.figures {
+        Some(f) => eprintln!(
+            "round {} {} {}: {:.0} a second, p50 {:.3} ms, p99 {:.3} ms",
+            p.round + 1,
+            p.target,
+            p.command,
+            f.rps,
+            f.p50_ms,
+            f.p99_ms
+        ),
+        None => eprintln!(
+            "round {} {} {}: not answered",
+            p.round + 1,
+            p.target,
+            p.command
+        ),
+    })
+    .map_err(failed)?;
+    print!("{}", report.markdown());
+    write_json(flags.one("json")?, &report)
+}
+
 fn memory(args: &[String]) -> Result<(), Failure> {
     let flags = Flags::parse(args, &["keys", "diffdrive", "difftest", "json"], &[])?;
     flags.no_positional()?;
@@ -835,6 +916,67 @@ mod tests {
         }
         assert_eq!(failed("x").code(), ExitCode::from(1));
         run(&strings(&["--help"])).unwrap();
+    }
+
+    #[test]
+    fn resp_checks_its_flags_then_runs() {
+        let scenario = concat!(env!("CARGO_MANIFEST_DIR"), "/scenarios/resp.toml");
+        let base = [
+            "resp",
+            "--scenario",
+            scenario,
+            "--redis-benchmark",
+            "/nonexistent/rb",
+        ];
+        for extra in [
+            &[][..],
+            &["--runs", "0"],
+            &["--edgefront", "e", "--runs", "x"],
+            &["--redis-cell", "cell.so"],
+            &["--edgefront", "e", "extra"],
+        ] {
+            let mut args = base.to_vec();
+            args.extend_from_slice(extra);
+            let err = run(&strings(&args)).unwrap_err();
+            assert!(matches!(err, Failure::Usage(_)), "{extra:?}: {err:?}");
+        }
+        let err = run(&strings(&["resp", "--scenario", scenario])).unwrap_err();
+        assert!(matches!(err, Failure::Usage(_)), "{err:?}");
+        // A scenario that does not parse, then servers that cannot start,
+        // fail the work.
+        let dir = scratch("resp");
+        let bad = dir.join("bad.toml");
+        std::fs::write(&bad, "name = \"x\"\n").unwrap();
+        let bad = bad.to_str().unwrap();
+        let err = run(&strings(&[
+            "resp",
+            "--scenario",
+            bad,
+            "--redis-benchmark",
+            "rb",
+            "--edgefront",
+            "e",
+        ]))
+        .unwrap_err();
+        assert!(matches!(err, Failure::Failed(_)), "{err:?}");
+        let mut args = base.to_vec();
+        args.extend_from_slice(&[
+            "--edgefront",
+            "/nonexistent/edgefront",
+            "--redis-server",
+            "/nonexistent/redis-server",
+            "--redis-cell",
+            "cell.so",
+            "--runs",
+            "1",
+            "--server-cpus",
+            "0",
+            "--client-cpus",
+            "0",
+        ]);
+        let err = run(&strings(&args)).unwrap_err();
+        assert!(matches!(err, Failure::Failed(_)), "{err:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

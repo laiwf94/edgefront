@@ -1,0 +1,42 @@
+# Limiter week 11: the Redis front end (edgefront rls --redis) against
+# Redis, loaded by redis-benchmark with pipelining:
+#
+#   edgefront-bench resp --scenario crates/edgefront-bench/scenarios/resp.toml \
+#     --edgefront target/release/edgefront --redis-server "$(command -v redis-server)" \
+#     [--redis-cell libredis_cell.so] --redis-benchmark "$(command -v redis-benchmark)" \
+#     --server-cpus 0-7 --client-cpus 8-15
+#
+# Each run sends `requests` of one command from 64 connections with 16
+# commands in flight on each, after `warmup_requests` unmeasured. Every
+# command names one of 100,000 keys, drawn uniformly by redis-benchmark
+# (__rand_int__), so the servers keep a key per client:
+#
+# - CL.THROTTLE is redis-cell's GCRA decision, 100,000 a second with a
+#   burst of 100,000 per key: out of reach, so every answer allows and the
+#   cost measured is the decision. Redis answers it only with redis-cell
+#   loaded (--redis-cell); without it the run records it as not answered.
+# - INCR is a fixed window's counter, the command INCR and EXPIRE windows
+#   send for every request (EXPIRE only for a window's first).
+#
+# Redis runs with persistence off and io-threads 1, its default: its
+# commands run on one thread whatever the CPUs. The week's goal is 2
+# million decisions a second with a p99 under 500 us on 16 cores, the
+# server on half and redis-benchmark on the other half; give
+# --server-cpus and --client-cpus to split the machine.
+name = "resp"
+requests = 2000000
+warmup_requests = 200000
+clients = 64
+pipeline = 16
+threads = 4
+keys = 100000
+runs = 5
+
+[[commands]]
+name = "CL.THROTTLE"
+args = ["CL.THROTTLE", "u:__rand_int__", "100000", "100000", "1"]
+cell = true
+
+[[commands]]
+name = "INCR"
+args = ["INCR", "w:__rand_int__"]

@@ -89,6 +89,7 @@ pub mod http_api;
 pub mod proto;
 pub mod resp;
 pub mod resp_cmds;
+pub mod resp_server;
 pub mod rls;
 pub mod rls_config;
 

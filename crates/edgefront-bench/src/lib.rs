@@ -38,6 +38,8 @@
 //! - [`rls`]: Envoy's `ShouldRateLimit` calls for decision service
 //!   scenarios (`scenarios/rls.toml`), and the probe that a rate limit
 //!   service decides before it is loaded.
+//! - [`resp`]: the Redis front end and Redis under `redis-benchmark`,
+//!   pipelined (`scenarios/resp.toml`).
 //! - [`cli`]: the `edgefront-bench` command line.
 
 pub mod cli;
@@ -54,6 +56,7 @@ pub mod mirroring;
 pub mod origin;
 pub mod overload;
 pub mod report;
+pub mod resp;
 pub mod rls;
 pub mod scenario;
 pub mod schema;

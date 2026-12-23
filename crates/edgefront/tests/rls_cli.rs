@@ -87,7 +87,14 @@ fn start(root: &PathBuf) -> Proc {
 }
 
 fn start_with(root: &PathBuf, env: &[(&str, String)]) -> Proc {
+    start_redis(root, &[], env).0
+}
+
+/// Starts `edgefront rls` with `args` added, returning the listening line
+/// too.
+fn start_redis(root: &PathBuf, args: &[&str], env: &[(&str, String)]) -> (Proc, String) {
     let mut cmd = command(root);
+    cmd.args(args);
     for (k, v) in env {
         cmd.env(k, v);
     }
@@ -119,7 +126,7 @@ fn start_with(root: &PathBuf, env: &[(&str, String)]) -> Proc {
     let at = line.find(key).unwrap() + key.len();
     let addr = line[at..].split('"').next().unwrap().parse().unwrap();
     thread::spawn(move || while lines.recv().is_ok() {});
-    Proc { child, addr }
+    (Proc { child, addr }, line)
 }
 
 /// A GET over HTTP/1.1 on a fresh connection: the whole response.
@@ -296,6 +303,60 @@ fn a_config_the_service_refuses_exits_2() {
     assert_eq!(out.status.code(), Some(2));
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("config/edge.yaml"), "{err}");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Sends `request` on `s` and reads exactly `answer.len()` bytes back.
+fn resp_ask(s: &mut std::net::TcpStream, request: &[u8], answer: &[u8]) {
+    s.write_all(request).unwrap();
+    let mut got = vec![0; answer.len()];
+    s.read_exact(&mut got).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&got),
+        String::from_utf8_lossy(answer)
+    );
+}
+
+#[test]
+fn serves_the_redis_front_end_beside_the_decision_service() {
+    let root = tree("redis", "domain: edge\ndescriptors: []\n");
+    let (mut rls, line) = start_redis(
+        &root,
+        &["--redis", "127.0.0.1:0", "--redis-max-memory", "1048576"],
+        &[("REDIS_PASSWORD", "pw".to_owned())],
+    );
+    let key = "\"redis\":\"";
+    let at = line.find(key).expect("the listening line names redis") + key.len();
+    let redis: SocketAddr = line[at..].split('"').next().unwrap().parse().unwrap();
+    assert_ne!(redis, rls.addr);
+    let mut s = std::net::TcpStream::connect(redis).unwrap();
+    s.set_read_timeout(Some(TIMEOUT)).unwrap();
+    resp_ask(&mut s, b"PING\r\n", b"-NOAUTH Authentication required.\r\n");
+    // A pipeline: AUTH, then redis-cell's answer to a first CL.THROTTLE
+    // and an INCR window.
+    resp_ask(
+        &mut s,
+        b"AUTH pw\r\n*5\r\n$11\r\nCL.THROTTLE\r\n$1\r\nk\r\n$1\r\n4\r\n$1\r\n1\r\n$2\r\n60\r\n\
+          INCR w\r\nEXPIRE w 60 NX\r\nINCR w\r\n",
+        b"+OK\r\n*5\r\n:0\r\n:5\r\n:4\r\n:-1\r\n:60\r\n:1\r\n:1\r\n:2\r\n",
+    );
+    // The decision service still answers on its own port.
+    assert!(http_get(rls.addr, "/healthcheck").starts_with("HTTP/1.1 200"));
+    // SIGTERM stops both listeners and closes the Redis connection.
+    assert_eq!(rls.stop(), Some(0));
+    let mut rest = Vec::new();
+    assert_eq!(s.read_to_end(&mut rest).unwrap(), 0);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_redis_address_in_use_exits_1() {
+    let root = tree("redis-busy", "domain: edge\ndescriptors: []\n");
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = taken.local_addr().unwrap().to_string();
+    let out = command(&root).args(["--redis", &addr]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("cannot listen"));
     let _ = std::fs::remove_dir_all(root);
 }
 

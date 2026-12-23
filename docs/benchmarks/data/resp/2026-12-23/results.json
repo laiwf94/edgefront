@@ -1,0 +1,309 @@
+{
+    "scenario": "resp",
+    "clients": 64,
+    "pipeline": 16,
+    "threads": 4,
+    "requests": 2000000,
+    "summary": [
+        {
+            "target": "edgefront",
+            "command": "CL.THROTTLE",
+            "runs": 5,
+            "rps": 1331558.0,
+            "p50_ms": 0.663,
+            "p99_ms": 1.735,
+            "max_ms": 5.911,
+            "per_cpu_second": 738007.3800738008,
+            "peak_rss_kib": 19384
+        },
+        {
+            "target": "edgefront",
+            "command": "INCR",
+            "runs": 5,
+            "rps": 1598721.0,
+            "p50_ms": 0.543,
+            "p99_ms": 1.079,
+            "max_ms": 4.999,
+            "per_cpu_second": 900900.900900901,
+            "peak_rss_kib": 20712
+        },
+        {
+            "target": "Redis",
+            "command": "INCR",
+            "runs": 5,
+            "rps": 887705.25,
+            "p50_ms": 1.055,
+            "p99_ms": 1.591,
+            "max_ms": 6.311,
+            "per_cpu_second": 934579.4392523366,
+            "peak_rss_kib": 19992
+        }
+    ],
+    "points": [
+        {
+            "target": "edgefront",
+            "command": "CL.THROTTLE",
+            "round": 0,
+            "figures": {
+                "rps": 1331558.0,
+                "avg_ms": 0.652,
+                "p50_ms": 0.615,
+                "p95_ms": 1.023,
+                "p99_ms": 2.143,
+                "max_ms": 6.023
+            },
+            "per_cpu_second": 740740.7407407407,
+            "peak_rss_kib": 18964
+        },
+        {
+            "target": "edgefront",
+            "command": "INCR",
+            "round": 0,
+            "figures": {
+                "rps": 1597444.12,
+                "avg_ms": 0.561,
+                "p50_ms": 0.535,
+                "p95_ms": 0.903,
+                "p99_ms": 1.167,
+                "max_ms": 2.887
+            },
+            "per_cpu_second": 869565.2173913042,
+            "peak_rss_kib": 19800
+        },
+        {
+            "target": "Redis",
+            "command": "CL.THROTTLE",
+            "round": 0,
+            "figures": null,
+            "per_cpu_second": null,
+            "peak_rss_kib": null
+        },
+        {
+            "target": "Redis",
+            "command": "INCR",
+            "round": 0,
+            "figures": {
+                "rps": 799041.12,
+                "avg_ms": 1.123,
+                "p50_ms": 1.135,
+                "p95_ms": 1.511,
+                "p99_ms": 1.759,
+                "max_ms": 4.391
+            },
+            "per_cpu_second": 854700.8547008547,
+            "peak_rss_kib": 19896
+        },
+        {
+            "target": "Redis",
+            "command": "CL.THROTTLE",
+            "round": 1,
+            "figures": null,
+            "per_cpu_second": null,
+            "peak_rss_kib": null
+        },
+        {
+            "target": "Redis",
+            "command": "INCR",
+            "round": 1,
+            "figures": {
+                "rps": 887705.25,
+                "avg_ms": 1.059,
+                "p50_ms": 1.087,
+                "p95_ms": 1.407,
+                "p99_ms": 1.551,
+                "max_ms": 5.951
+            },
+            "per_cpu_second": 913242.0091324201,
+            "peak_rss_kib": 19992
+        },
+        {
+            "target": "edgefront",
+            "command": "CL.THROTTLE",
+            "round": 1,
+            "figures": {
+                "rps": 1332445.0,
+                "avg_ms": 0.675,
+                "p50_ms": 0.639,
+                "p95_ms": 0.967,
+                "p99_ms": 1.615,
+                "max_ms": 5.559
+            },
+            "per_cpu_second": 763358.7786259542,
+            "peak_rss_kib": 19176
+        },
+        {
+            "target": "edgefront",
+            "command": "INCR",
+            "round": 1,
+            "figures": {
+                "rps": 1332445.0,
+                "avg_ms": 0.64,
+                "p50_ms": 0.623,
+                "p95_ms": 0.983,
+                "p99_ms": 1.183,
+                "max_ms": 4.607
+            },
+            "per_cpu_second": 803212.8514056226,
+            "peak_rss_kib": 19924
+        },
+        {
+            "target": "edgefront",
+            "command": "CL.THROTTLE",
+            "round": 2,
+            "figures": {
+                "rps": 1332445.0,
+                "avg_ms": 0.695,
+                "p50_ms": 0.663,
+                "p95_ms": 1.015,
+                "p99_ms": 1.383,
+                "max_ms": 6.191
+            },
+            "per_cpu_second": 738007.3800738008,
+            "peak_rss_kib": 19176
+        },
+        {
+            "target": "edgefront",
+            "command": "INCR",
+            "round": 2,
+            "figures": {
+                "rps": 1598721.0,
+                "avg_ms": 0.562,
+                "p50_ms": 0.543,
+                "p95_ms": 0.879,
+                "p99_ms": 1.079,
+                "max_ms": 4.999
+            },
+            "per_cpu_second": 900900.900900901,
+            "peak_rss_kib": 19468
+        },
+        {
+            "target": "Redis",
+            "command": "CL.THROTTLE",
+            "round": 2,
+            "figures": null,
+            "per_cpu_second": null,
+            "peak_rss_kib": null
+        },
+        {
+            "target": "Redis",
+            "command": "INCR",
+            "round": 2,
+            "figures": {
+                "rps": 887705.25,
+                "avg_ms": 1.037,
+                "p50_ms": 1.055,
+                "p95_ms": 1.399,
+                "p99_ms": 1.591,
+                "max_ms": 7.919
+            },
+            "per_cpu_second": 934579.4392523366,
+            "peak_rss_kib": 19932
+        },
+        {
+            "target": "Redis",
+            "command": "CL.THROTTLE",
+            "round": 3,
+            "figures": null,
+            "per_cpu_second": null,
+            "peak_rss_kib": null
+        },
+        {
+            "target": "Redis",
+            "command": "INCR",
+            "round": 3,
+            "figures": {
+                "rps": 998502.25,
+                "avg_ms": 0.91,
+                "p50_ms": 0.879,
+                "p95_ms": 1.327,
+                "p99_ms": 1.647,
+                "max_ms": 6.311
+            },
+            "per_cpu_second": 1069518.7165775402,
+            "peak_rss_kib": 19976
+        },
+        {
+            "target": "edgefront",
+            "command": "CL.THROTTLE",
+            "round": 3,
+            "figures": {
+                "rps": 1142204.38,
+                "avg_ms": 0.78,
+                "p50_ms": 0.735,
+                "p95_ms": 1.199,
+                "p99_ms": 2.127,
+                "max_ms": 5.911
+            },
+            "per_cpu_second": 657894.7368421053,
+            "peak_rss_kib": 19328
+        },
+        {
+            "target": "edgefront",
+            "command": "INCR",
+            "round": 3,
+            "figures": {
+                "rps": 1598721.0,
+                "avg_ms": 0.549,
+                "p50_ms": 0.535,
+                "p95_ms": 0.847,
+                "p99_ms": 1.071,
+                "max_ms": 5.527
+            },
+            "per_cpu_second": 913242.0091324201,
+            "peak_rss_kib": 20712
+        },
+        {
+            "target": "edgefront",
+            "command": "CL.THROTTLE",
+            "round": 4,
+            "figures": {
+                "rps": 1331558.0,
+                "avg_ms": 0.729,
+                "p50_ms": 0.703,
+                "p95_ms": 1.031,
+                "p99_ms": 1.735,
+                "max_ms": 5.327
+            },
+            "per_cpu_second": 704225.3521126761,
+            "peak_rss_kib": 19384
+        },
+        {
+            "target": "edgefront",
+            "command": "INCR",
+            "round": 4,
+            "figures": {
+                "rps": 1598721.0,
+                "avg_ms": 0.558,
+                "p50_ms": 0.551,
+                "p95_ms": 0.831,
+                "p99_ms": 1.047,
+                "max_ms": 6.631
+            },
+            "per_cpu_second": 913242.0091324201,
+            "peak_rss_kib": 19868
+        },
+        {
+            "target": "Redis",
+            "command": "CL.THROTTLE",
+            "round": 4,
+            "figures": null,
+            "per_cpu_second": null,
+            "peak_rss_kib": null
+        },
+        {
+            "target": "Redis",
+            "command": "INCR",
+            "round": 4,
+            "figures": {
+                "rps": 1141552.5,
+                "avg_ms": 0.817,
+                "p50_ms": 0.815,
+                "p95_ms": 1.151,
+                "p99_ms": 1.351,
+                "max_ms": 7.543
+            },
+            "per_cpu_second": 1176470.5882352942,
+            "peak_rss_kib": 19916
+        }
+    ]
+}
