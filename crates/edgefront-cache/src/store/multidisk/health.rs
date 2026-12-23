@@ -395,10 +395,10 @@ impl Health {
             }
         }
         for (i, (suffix, help)) in [
-            ("objects", "Objects a disk holds."),
-            ("bytes", "Bytes of live records on a disk."),
+            ("store_objects", "Objects a disk holds."),
+            ("store_bytes", "Bytes of live records on a disk."),
             (
-                "capacity_bytes",
+                "store_capacity_bytes",
                 "The capacity a disk's segments are held to.",
             ),
         ]
@@ -418,7 +418,7 @@ impl Health {
 }
 
 /// Escapes a label value for the text exposition format.
-fn escape_label(v: &str) -> String {
+pub(super) fn escape_label(v: &str) -> String {
     let mut out = String::with_capacity(v.len());
     for c in v.chars() {
         match c {
@@ -601,10 +601,10 @@ mod tests {
             format!("cachet_disk_errors_total{{{b},op=\"read\"}} 0"),
             format!("cachet_disk_exclusions_total{{{b}}} 1"),
             "cachet_disk_inclusions_total{disk=\"0\",path=\"/mnt/a\"} 0".into(),
-            "cachet_disk_objects{disk=\"0\",path=\"/mnt/a\"} 3".into(),
-            "cachet_disk_bytes{disk=\"0\",path=\"/mnt/a\"} 300".into(),
-            "cachet_disk_capacity_bytes{disk=\"0\",path=\"/mnt/a\"} 1000".into(),
-            format!("cachet_disk_objects{{{b}}} 0"),
+            "cachet_disk_store_objects{disk=\"0\",path=\"/mnt/a\"} 3".into(),
+            "cachet_disk_store_bytes{disk=\"0\",path=\"/mnt/a\"} 300".into(),
+            "cachet_disk_store_capacity_bytes{disk=\"0\",path=\"/mnt/a\"} 1000".into(),
+            format!("cachet_disk_store_objects{{{b}}} 0"),
         ] {
             assert!(out.lines().any(|l| l == line), "missing {line} in\n{out}");
         }

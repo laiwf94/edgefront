@@ -343,26 +343,28 @@ impl Metrics {
                 &mut out,
                 "cachet_disk_segments",
                 "Segment files of the disk tier.",
-                disk.segments() as u64,
+                disk.segments(),
             );
             counter(
                 &mut out,
                 "cachet_disk_user_bytes_total",
                 "Record bytes the cache asked the disk tier to write.",
-                disk.user_bytes.load(Ordering::Relaxed),
+                disk.counter(|s| &s.user_bytes),
             );
             counter(
                 &mut out,
                 "cachet_disk_written_bytes_total",
                 "Bytes the disk tier wrote: records, tombstones and compaction's copies. Over cachet_disk_user_bytes_total, the write amplification.",
-                disk.written_bytes.load(Ordering::Relaxed),
+                disk.counter(|s| &s.written_bytes),
             );
             counter(
                 &mut out,
                 "cachet_disk_compacted_bytes_total",
                 "Bytes compaction copied to the head of the log.",
-                disk.compacted_bytes.load(Ordering::Relaxed),
+                disk.counter(|s| &s.compacted_bytes),
             );
+            // Per disk: state, errors, contents and I/O queues.
+            cache.render_disk_metrics(&mut out, "cachet");
         }
         gauge(
             &mut out,
@@ -460,11 +462,10 @@ mod tests {
         let dir = TempDir::new("metrics");
         let cache = Cache::new(&CacheSettings {
             disk: Some(DiskSettings {
-                path: dir.0.clone(),
-                max_bytes: 1 << 20,
                 queue: 4,
                 admission: crate::store::admission::AdmissionKind::SecondHit,
                 admission_window: 1_000,
+                ..DiskSettings::single(dir.0.clone(), 1 << 20)
             }),
             ..CacheSettings::default()
         })
@@ -479,7 +480,12 @@ mod tests {
             HealthSettings::default(),
         );
         let text = m.render(&cache, &pool, 2);
+        let mut families = std::collections::HashSet::new();
         for line in text.lines() {
+            if let Some(help) = line.strip_prefix("# HELP ") {
+                let name = help.split(' ').next().unwrap();
+                assert!(families.insert(name.to_string()), "{name} twice");
+            }
             if line.starts_with('#') {
                 assert!(
                     line.starts_with("# HELP cachet_") || line.starts_with("# TYPE cachet_"),
@@ -498,6 +504,17 @@ mod tests {
         assert!(text.contains("cachet_request_duration_seconds_count 3"));
         assert!(text.contains("cachet_origin_up{origin=\"primary\"} 1"));
         assert!(text.contains("cachet_disk_objects 0"));
+        let path = dir.0.display();
+        assert!(text.contains("cachet_disks_eligible 1"));
+        assert!(text.contains(&format!(
+            "cachet_disk_store_objects{{disk=\"0\",path=\"{path}\"}} 0"
+        )));
+        assert!(text.contains(&format!(
+            "cachet_disk_queue_depth{{disk=\"0\",path=\"{path}\",queue=\"read\"}} 0"
+        )));
+        assert!(text.contains(&format!(
+            "cachet_disk_queue_capacity{{disk=\"0\",path=\"{path}\",queue=\"write\"}} 4"
+        )));
         assert!(text.contains("cachet_disk_held_back_total 0"));
         assert!(text.contains("cachet_origin_fetches_in_flight 2"));
         assert!(text.contains("cachet_image_transforms_total{format=\"webp\"} 1"));

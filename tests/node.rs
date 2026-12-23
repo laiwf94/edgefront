@@ -266,6 +266,161 @@ async fn second_hit_admission_writes_only_objects_requested_again() {
     let _ = std::fs::remove_dir_all(&dir.0);
 }
 
+/// Four disks behind one node: objects spread over all of them, `GET
+/// /disks` reports each, and an operator excludes one and includes it
+/// again over the admin API. The exclusion survives a restart, the
+/// excluded disk's objects become misses and nothing is answered 5xx.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_spreads_objects_over_its_disks_and_takes_disk_commands() {
+    let o = TestOrigin::start(handler(|_, _| {
+        reply(200, &[("cache-control", "max-age=600")], "page")
+    }))
+    .await;
+    let dir = Scratch::new("disks");
+    let mut disks = String::from("[cache.disk]\nreaders = 2\n");
+    for i in 0..4 {
+        disks.push_str(&format!(
+            "[[cache.disk.devices]]\npath = \"{}\"\nmax_bytes = 100000000\n",
+            dir.0.join(format!("d{i}")).display()
+        ));
+    }
+    let config = node_config("edge-a", &[o.addr], &disks);
+    let n = node::start(&config, &secrets()).await.unwrap();
+    let (a, p) = (n.admin_addr, n.proxy_addr);
+    const OBJECTS: usize = 80;
+    for i in 0..OBJECTS {
+        let got = http("GET", p, &format!("/p/{i}"), &[], "").await;
+        assert_eq!(got.status, 200);
+    }
+    n.proxy.cache.flush().await;
+    let listing = |got: common::Got| -> serde_json::Value {
+        assert_eq!(got.status, 200, "{}", String::from_utf8_lossy(&got.body));
+        serde_json::from_slice(&got.body).unwrap()
+    };
+    let before = listing(http("GET", a, "/disks", &[], "").await);
+    assert_eq!(before["eligible"], 4);
+    let objects: Vec<u64> = before["disks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["objects"].as_u64().unwrap())
+        .collect();
+    assert_eq!(objects.iter().sum::<u64>(), OBJECTS as u64);
+    assert!(objects.iter().all(|&n| n > 0), "{objects:?}");
+    assert_eq!(before["disks"][2]["state"], "ok");
+    assert_eq!(before["disks"][2]["capacity"], 100_000_000);
+
+    let auth = bearer();
+    let authorized = [("authorization", auth.as_str())];
+    let post = async |path: &str, headers: &[(&str, &str)], body: &'static str| {
+        http("POST", a, path, headers, body).await
+    };
+    assert_eq!(
+        post("/disks/exclude", &[], r#"{"disk": 1}"#).await.status,
+        401
+    );
+    let bad = post(
+        "/disks/exclude",
+        &authorized,
+        r#"{"disk": 1, "path": "/x"}"#,
+    )
+    .await;
+    assert_eq!(bad.status, 400);
+    assert_eq!(
+        post("/disks/exclude", &authorized, r#"{"disk": 9}"#)
+            .await
+            .status,
+        404
+    );
+    let out = listing(post("/disks/exclude", &authorized, r#"{"disk": 1}"#).await);
+    assert_eq!(out["changed"], true);
+    assert_eq!(out["disk"]["state"], "excluded");
+    assert!(out["disk"]["reason"].as_str().unwrap().contains("operator"));
+    let again = listing(post("/disks/exclude", &authorized, r#"{"disk": 1}"#).await);
+    assert_eq!(again["changed"], false);
+    assert_eq!(
+        listing(http("GET", a, "/disks", &[], "").await)["eligible"],
+        3
+    );
+    let m = http("GET", a, "/metrics", &[], "").await;
+    let text = String::from_utf8_lossy(&m.body);
+    let d1 = dir.0.join("d1");
+    for line in [
+        "cachet_disks_eligible 3".to_string(),
+        format!(
+            "cachet_disk_excluded{{disk=\"1\",path=\"{}\"}} 1",
+            d1.display()
+        ),
+        format!(
+            "cachet_disk_queue_depth{{disk=\"0\",path=\"{}\",queue=\"read\"}} 0",
+            dir.0.join("d0").display()
+        ),
+    ] {
+        assert!(text.contains(&line), "{line} missing from:\n{text}");
+    }
+    n.shutdown().await;
+
+    // After a restart memory is empty: the three disks in use answer their
+    // objects, disk 1's are misses fetched again, and nothing fails.
+    let fetched = o.hits();
+    let n = node::start(&config, &secrets()).await.unwrap();
+    let (a, p) = (n.admin_addr, n.proxy_addr);
+    let listed = listing(http("GET", a, "/disks", &[], "").await);
+    assert_eq!(listed["eligible"], 3);
+    assert!(
+        listed["disks"][1]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("before the restart")
+    );
+    for i in 0..OBJECTS {
+        let got = http("GET", p, &format!("/p/{i}"), &[], "").await;
+        assert_eq!(got.status, 200);
+    }
+    assert_eq!(o.hits() - fetched, objects[1] as usize);
+    assert_eq!(
+        n.proxy.cache.stats.disk_hits.load(Ordering::Relaxed),
+        (OBJECTS as u64) - objects[1]
+    );
+
+    // Included again by path, empty; in use already is no change.
+    let body: &'static str =
+        Box::leak(format!(r#"{{"path": "{}"}}"#, d1.display()).into_boxed_str());
+    let a2 = n.admin_addr;
+    let included = http("POST", a2, "/disks/include", &authorized, body).await;
+    let included = listing(included);
+    assert_eq!(included["changed"], true);
+    assert_eq!(included["disk"]["state"], "ok");
+    assert_eq!(included["disk"]["objects"], 0);
+    let same = listing(http("POST", a2, "/disks/include", &authorized, body).await);
+    assert_eq!(same["changed"], false);
+    assert_eq!(
+        listing(http("GET", a2, "/disks", &[], "").await)["eligible"],
+        4
+    );
+    n.shutdown().await;
+
+    // Without a disk tier there are no disks to list or change.
+    let n = node::start(&node_config("edge-a", &[o.addr], ""), &secrets())
+        .await
+        .unwrap();
+    assert_eq!(
+        http("GET", n.admin_addr, "/disks", &[], "").await.status,
+        404
+    );
+    let none = http(
+        "POST",
+        n.admin_addr,
+        "/disks/include",
+        &authorized,
+        r#"{"disk": 0}"#,
+    )
+    .await;
+    assert_eq!(none.status, 404);
+    n.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir.0);
+}
+
 #[tokio::test]
 async fn purge_is_off_without_a_token() {
     let o = TestOrigin::start(handler(|_, _| reply(200, &[], "x"))).await;

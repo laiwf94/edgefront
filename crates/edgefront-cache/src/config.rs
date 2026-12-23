@@ -643,13 +643,30 @@ impl CacheConfig {
     }
 }
 
+/// The disk tier: one disk (`path` and `max_bytes`) or several
+/// (`[[cache.disk.devices]]`), and the queues and admission they share.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DiskConfig {
-    pub path: PathBuf,
-    pub max_bytes: u64,
+    /// One disk's directory, with `max_bytes`; leave both out to list
+    /// `devices` instead.
+    #[serde(default)]
+    pub path: Option<PathBuf>,
+    #[serde(default)]
+    pub max_bytes: Option<u64>,
+    /// Several disks, usually one directory per drive. Objects are spread
+    /// across them by weight (`crate::store::multidisk`).
+    #[serde(default)]
+    pub devices: Vec<DeviceConfig>,
+    /// Writes each disk's queue holds before further writes are skipped.
     #[serde(default = "default_disk_queue")]
     pub queue: usize,
+    /// Threads reading each disk.
+    #[serde(default = "default_disk_readers")]
+    pub readers: usize,
+    /// Reads each disk's queue holds before further reads are misses.
+    #[serde(default = "default_disk_read_queue")]
+    pub read_queue: usize,
     /// Which stored objects are written to disk: `all` (the default), or
     /// `second-hit`, an object on its second request within the window
     /// (`crate::store::admission`).
@@ -660,8 +677,95 @@ pub struct DiskConfig {
     pub admission_window: u64,
 }
 
+/// One disk of `[[cache.disk.devices]]`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceConfig {
+    pub path: PathBuf,
+    pub max_bytes: u64,
+    /// Its share of new objects relative to the other disks; its capacity
+    /// when left out.
+    #[serde(default)]
+    pub weight: Option<u64>,
+}
+
+impl DiskConfig {
+    /// The disks this section configures, in order. Empty if it names
+    /// none, which [`Config::validate`] refuses.
+    pub fn specs(&self) -> Vec<crate::store::multidisk::DiskSpec> {
+        use crate::store::multidisk::DiskSpec;
+        match (&self.path, self.max_bytes) {
+            (Some(path), Some(max_bytes)) if self.devices.is_empty() => {
+                vec![DiskSpec::new(path.clone(), max_bytes)]
+            }
+            _ => self
+                .devices
+                .iter()
+                .map(|d| DiskSpec {
+                    path: d.path.clone(),
+                    max_bytes: d.max_bytes,
+                    weight: d.weight,
+                })
+                .collect(),
+        }
+    }
+
+    fn validate(&self, max_object_bytes: u64) -> Result<(), String> {
+        use crate::store::multidisk::{MAX_DISKS, io::MAX_READERS};
+        let single = self.path.is_some() || self.max_bytes.is_some();
+        if single && !self.devices.is_empty() {
+            return Err(
+                "cache.disk: give either path and max_bytes or [[cache.disk.devices]], not both"
+                    .into(),
+            );
+        }
+        if self.devices.is_empty() && (self.path.is_none() || self.max_bytes.is_none()) {
+            return Err(
+                "cache.disk needs path and max_bytes, or a [[cache.disk.devices]] list".into(),
+            );
+        }
+        if self.devices.len() > MAX_DISKS {
+            return Err(format!(
+                "cache.disk.devices lists {} disks, at most {MAX_DISKS} are supported",
+                self.devices.len()
+            ));
+        }
+        for spec in self.specs() {
+            if spec.max_bytes < max_object_bytes {
+                return Err(format!(
+                    "cache.disk: disk {} must hold at least one object (max_bytes >= cache.max_object_bytes)",
+                    spec.path.display()
+                ));
+            }
+            if spec.weight == Some(0) {
+                return Err(format!(
+                    "cache.disk: disk {} has weight 0; weights must be positive",
+                    spec.path.display()
+                ));
+            }
+        }
+        if self.queue == 0 || self.read_queue == 0 {
+            return Err("cache.disk: queue and read_queue must be positive".into());
+        }
+        if !(1..=MAX_READERS).contains(&self.readers) {
+            return Err(format!(
+                "cache.disk.readers must be between 1 and {MAX_READERS}"
+            ));
+        }
+        Ok(())
+    }
+}
+
 fn default_disk_queue() -> usize {
-    1024
+    crate::store::multidisk::io::IoSettings::default().write_queue
+}
+
+fn default_disk_readers() -> usize {
+    crate::store::multidisk::io::IoSettings::default().readers
+}
+
+fn default_disk_read_queue() -> usize {
+    crate::store::multidisk::io::IoSettings::default().read_queue
 }
 
 fn default_admission_window() -> u64 {
@@ -854,13 +958,8 @@ impl Config {
             return Err("cache.compression.min_bytes must be positive".into());
         }
         c.images.validate()?;
-        if let Some(d) = &c.disk
-            && (d.max_bytes < c.max_object_bytes || d.queue == 0)
-        {
-            return Err(
-                "cache.disk.max_bytes must hold at least one object and queue must be positive"
-                    .into(),
-            );
+        if let Some(d) = &c.disk {
+            d.validate(c.max_object_bytes)?;
         }
         if let Some(d) = &c.disk
             && !(1..=crate::store::admission::MAX_WINDOW).contains(&d.admission_window)
@@ -1129,6 +1228,47 @@ mod tests {
     }
 
     #[test]
+    fn disk_devices_become_disk_specs() {
+        use crate::store::multidisk::DiskSpec;
+        let c = with(
+            r#"
+            [cache.disk]
+            readers = 8
+            read_queue = 64
+            [[cache.disk.devices]]
+            path = "/mnt/nvme0/cache"
+            max_bytes = 2000000000
+            [[cache.disk.devices]]
+            path = "/mnt/nvme1/cache"
+            max_bytes = 4000000000
+            weight = 3
+        "#,
+        )
+        .unwrap();
+        let disk = c.cache.disk.as_ref().unwrap();
+        assert_eq!((disk.readers, disk.read_queue, disk.queue), (8, 64, 1024));
+        assert_eq!(
+            disk.specs(),
+            vec![
+                DiskSpec::new("/mnt/nvme0/cache", 2_000_000_000),
+                DiskSpec {
+                    path: "/mnt/nvme1/cache".into(),
+                    max_bytes: 4_000_000_000,
+                    weight: Some(3),
+                },
+            ]
+        );
+        let single = with("[cache.disk]\npath = \"/d\"\nmax_bytes = 99999999").unwrap();
+        let disk = single.cache.disk.as_ref().unwrap();
+        assert_eq!(disk.specs(), vec![DiskSpec::new("/d", 99_999_999)]);
+        assert_eq!((disk.readers, disk.read_queue), (4, 256));
+        let many: String = (0..65)
+            .map(|i| format!("[[cache.disk.devices]]\npath = \"/d{i}\"\nmax_bytes = 99999999\n"))
+            .collect();
+        assert!(with(&many).unwrap_err().contains("at most 64"));
+    }
+
+    #[test]
     fn invalid_configs_are_refused() {
         let cases = [
             ("[cache]\nmemory_bytes = 10", "memory_bytes"),
@@ -1140,6 +1280,39 @@ mod tests {
             ("[cache]\nmax_variants = 0", "max_variants"),
             ("[cache]\neviction = \"lru\"", "unknown variant"),
             ("[cache.disk]\npath = \"/tmp/x\"\nmax_bytes = 1", "disk"),
+            (
+                "[cache.disk]\npath = \"/tmp/x\"",
+                "needs path and max_bytes",
+            ),
+            ("[cache.disk]\nqueue = 8", "needs path and max_bytes"),
+            (
+                "[cache.disk]\npath = \"/tmp/x\"\n[[cache.disk.devices]]\npath = \"/tmp/y\"\nmax_bytes = 99999999",
+                "not both",
+            ),
+            (
+                "[[cache.disk.devices]]\npath = \"/tmp/y\"\nmax_bytes = 99999999\n[[cache.disk.devices]]\npath = \"/tmp/z\"\nmax_bytes = 1",
+                "/tmp/z must hold at least one object",
+            ),
+            (
+                "[[cache.disk.devices]]\npath = \"/tmp/y\"\nmax_bytes = 99999999\nweight = 0",
+                "weight 0",
+            ),
+            (
+                "[cache.disk]\npath = \"/tmp/x\"\nmax_bytes = 99999999\nqueue = 0",
+                "queue and read_queue",
+            ),
+            (
+                "[cache.disk]\npath = \"/tmp/x\"\nmax_bytes = 99999999\nread_queue = 0",
+                "queue and read_queue",
+            ),
+            (
+                "[cache.disk]\npath = \"/tmp/x\"\nmax_bytes = 99999999\nreaders = 0",
+                "readers",
+            ),
+            (
+                "[cache.disk]\npath = \"/tmp/x\"\nmax_bytes = 99999999\nreaders = 65",
+                "readers",
+            ),
             (
                 "[cache.disk]\npath = \"/tmp/x\"\nmax_bytes = 99999999\nadmission_window = 0",
                 "admission_window",

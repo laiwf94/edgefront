@@ -58,6 +58,22 @@ jpeg_quality = 85
 # first, so one-hit objects cost no disk write. The default is "all".
 # admission = "second-hit"
 # admission_window = 1000000
+# Each disk is read by `readers` threads and written by one, from queues of
+# `read_queue` reads and `queue` writes; a full queue makes a read a miss
+# and skips a write, so a slow disk cannot hold up the others.
+# readers = 4
+# read_queue = 256
+# queue = 1024
+#
+# Several disks instead of path and max_bytes: objects are spread by
+# weight, which is the capacity unless given.
+# [[cache.disk.devices]]
+# path = "/mnt/nvme0/cachet"
+# max_bytes = 2000000000000
+# [[cache.disk.devices]]
+# path = "/mnt/nvme1/cachet"
+# max_bytes = 2000000000000
+# weight = 2000000000000
 
 [health]
 path = "/healthz"

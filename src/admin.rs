@@ -1,9 +1,9 @@
-//! The admin listener: health, metrics, purges and the memory tier's
-//! eviction policy.
+//! The admin listener: health, metrics, purges, the memory tier's
+//! eviction policy and the disk tier's disks.
 //!
-//! It binds to localhost by default. `POST /purge` and `PUT /eviction`
-//! need the admin token as a bearer token; without a configured token
-//! they are off. The
+//! It binds to localhost by default. `POST /purge`, `PUT /eviction` and
+//! `POST /disks/include` and `/disks/exclude` need the admin token as a
+//! bearer token; without a configured token they are off. The
 //! routing, token check and JSON errors come from `edgefront_core::admin`;
 //! this module holds cachet's routes.
 
@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use edgefront_cache::store::evict::PolicyKind;
+use edgefront_cache::store::multidisk::health::DiskRef;
 use edgefront_core::admin::{BearerToken, Router, json, problem};
 use edgefront_core::metrics;
 use http::header::{self, HeaderValue};
@@ -22,6 +23,10 @@ pub use edgefront_core::admin::{Refusal, read_body};
 
 /// The largest `PUT /eviction` body read.
 const MAX_EVICTION_BODY: usize = 1024;
+
+/// The largest `POST /disks/include` or `/disks/exclude` body read: a
+/// disk's position or its path.
+const MAX_DISK_BODY: usize = 8192;
 
 use crate::cluster::{Cluster, PEER_PATH};
 use crate::proxy::Proxy;
@@ -45,7 +50,8 @@ impl Admin {
     }
 
     /// The admin API: `GET /healthz`, `GET /metrics`, `POST /purge`, `GET`
-    /// and `PUT /eviction`, and the peer purge endpoint.
+    /// and `PUT /eviction`, `GET /disks`, `POST /disks/include` and
+    /// `/disks/exclude`, and the peer purge endpoint.
     pub fn router(self) -> Router<Admin> {
         Router::new(Arc::new(self))
             .health()
@@ -68,6 +74,25 @@ impl Admin {
                 Method::PUT,
                 "/eviction",
                 |admin: Arc<Admin>, req, peer| async move { admin.set_eviction(req, peer).await },
+            )
+            .route(
+                Method::GET,
+                "/disks",
+                |admin: Arc<Admin>, _, _| async move { admin.disks() },
+            )
+            .route(
+                Method::POST,
+                "/disks/include",
+                |admin: Arc<Admin>, req, peer| async move {
+                    admin.change_disk(req, peer, DiskChange::Include).await
+                },
+            )
+            .route(
+                Method::POST,
+                "/disks/exclude",
+                |admin: Arc<Admin>, req, peer| async move {
+                    admin.change_disk(req, peer, DiskChange::Exclude).await
+                },
             )
             .any(PEER_PATH, |admin: Arc<Admin>, req, peer| async move {
                 match &admin.cluster {
@@ -147,6 +172,79 @@ impl Admin {
         )
     }
 
+    /// Every disk of the disk tier: state, why it is excluded, errors and
+    /// contents ([`edgefront_cache::store::multidisk::DiskSet::statuses`]).
+    fn disks(&self) -> Response<Body> {
+        let Some(set) = self.proxy.cache.disk() else {
+            return problem(StatusCode::NOT_FOUND, "this node has no disk tier");
+        };
+        json(
+            StatusCode::OK,
+            &serde_json::json!({
+                "eligible": set.eligible().count_ones(),
+                "disks": set.statuses(),
+            }),
+        )
+    }
+
+    /// Takes the disk named in `{"disk": n}` or `{"path": "..."}` out of
+    /// use, or puts an excluded one back after emptying it.
+    async fn change_disk(
+        &self,
+        req: Request<Incoming>,
+        peer: SocketAddr,
+        change: DiskChange,
+    ) -> Response<Body> {
+        if let Err(refusal) = self.authorized(&req) {
+            tracing::warn!(peer = %peer, status = refusal.status.as_u16(), "disk change refused");
+            return refusal.into_response();
+        }
+        let body = match read_body(req.into_body(), MAX_DISK_BODY).await {
+            Ok(b) => b,
+            Err(refusal) => return refusal.into_response(),
+        };
+        let disk_ref = match DiskRef::parse(&body) {
+            Ok(r) => r,
+            Err(e) => return problem(StatusCode::BAD_REQUEST, &e),
+        };
+        let cache = self.proxy.cache.clone();
+        if cache.disk().is_none() {
+            return problem(StatusCode::NOT_FOUND, "this node has no disk tier");
+        }
+        // Including reopens and empties the disk's store: off the runtime.
+        let outcome = tokio::task::spawn_blocking(move || {
+            let set = cache.disk().expect("checked above");
+            let d = set
+                .find(&disk_ref)
+                .map_err(|e| (StatusCode::NOT_FOUND, e))?;
+            let changed = match change {
+                DiskChange::Exclude => {
+                    set.exclude(d, format!("excluded by an operator from {peer}"))
+                }
+                DiskChange::Include => set.include(d).map_err(|e| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("disk {d} stays excluded: {e}"),
+                    )
+                })?,
+            };
+            let status = set.statuses().swap_remove(d);
+            Ok::<_, (StatusCode, String)>((d, changed, status))
+        })
+        .await;
+        match outcome {
+            Ok(Ok((d, changed, status))) => {
+                tracing::info!(peer = %peer, disk = d, action = change.as_str(), changed, "disk change");
+                json(
+                    StatusCode::OK,
+                    &serde_json::json!({ "changed": changed, "disk": status }),
+                )
+            }
+            Ok(Err((code, message))) => problem(code, &message),
+            Err(_) => problem(StatusCode::INTERNAL_SERVER_ERROR, "disk change failed"),
+        }
+    }
+
     async fn purge(&self, req: Request<Incoming>, peer: SocketAddr) -> Response<Body> {
         if let Err(refusal) = self.authorized(&req) {
             tracing::warn!(peer = %peer, status = refusal.status.as_u16(), "purge refused");
@@ -177,5 +275,21 @@ impl Admin {
             body["id"] = id.into();
         }
         json(StatusCode::OK, &body)
+    }
+}
+
+/// What `POST /disks/include` and `/disks/exclude` do.
+#[derive(Debug, Clone, Copy)]
+enum DiskChange {
+    Include,
+    Exclude,
+}
+
+impl DiskChange {
+    fn as_str(self) -> &'static str {
+        match self {
+            DiskChange::Include => "include",
+            DiskChange::Exclude => "exclude",
+        }
     }
 }

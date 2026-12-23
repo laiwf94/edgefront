@@ -502,7 +502,7 @@ CACHET_ADMIN_TOKEN=change-me target/release/edgefront --config examples/cachet.t
 
 The `edgefront` binary takes cachet's flags, environment variables and config file unchanged and prints the same responses and log lines. The `cachet` binary (`--bin cachet`) still builds as the reference it is checked against.
 
-`examples/cachet.toml` lists every setting with its default. Secrets are read only from the environment: `CACHET_ADMIN_TOKEN` enables `POST /purge` and `PUT /eviction` (which switches the memory tier between `s3fifo`, `sieve` and `wtinylfu` while it serves, keeping every object; `cache.eviction` sets it at start), and `CACHET_CLUSTER_SECRET` (at least 32 bytes) signs purges between peers. `edgefront --check-config <file>` validates a config without starting.
+`examples/cachet.toml` lists every setting with its default. Secrets are read only from the environment: `CACHET_ADMIN_TOKEN` enables `POST /purge` and `PUT /eviction` (which switches the memory tier between `s3fifo`, `sieve` and `wtinylfu` while it serves, keeping every object; `cache.eviction` sets it at start) and `POST /disks/exclude` and `/disks/include` (which take one disk of the disk tier out of use, or put an excluded one back empty, named by `{"disk": n}` or `{"path": "..."}`; `GET /disks` lists every disk's state, errors and contents), and `CACHET_CLUSTER_SECRET` (at least 32 bytes) signs purges between peers. `edgefront --check-config <file>` validates a config without starting.
 
 To run two nodes and the origin in containers:
 

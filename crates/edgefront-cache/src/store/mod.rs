@@ -3,15 +3,19 @@
 //!
 //! The disk tier is write-through: every stored entry is queued for disk,
 //! and memory holds the hot subset. A restart therefore comes back warm, and
-//! a memory eviction costs nothing. Disk writes happen on one background
-//! thread fed by a bounded queue; when the queue is full the write is
-//! skipped, because the entry is still in memory and a cache may forget.
+//! a memory eviction costs nothing. The disk tier is a set of one or more
+//! disks ([`multidisk`]), each read and written on threads of its own fed
+//! by bounded queues ([`multidisk::io`]): a write is queued on the disk its
+//! key is placed on, and when that queue is full the write is skipped,
+//! because the entry is still in memory and a cache may forget. A read
+//! whose disk's queue is full is a miss, so a slow disk never holds up a
+//! request for long, nor the other disks' requests at all.
 //! With `admission = "second-hit"` the disk tier writes an object on its
 //! second request within a window instead of its first ([`admission`]):
 //! the first stays in memory alone, held back, so one-hit objects cost no
 //! disk write.
-//! The disk tier is a log-structured segment store ([`segment`]); the
-//! writer thread compacts it whenever the queue runs dry, and
+//! Each disk is a log-structured segment store ([`segment`]); a disk's
+//! writer thread compacts it whenever its queue runs dry, and
 //! [`Cache::shutdown`] writes its index snapshot ([`index`]) for a warm
 //! restart.
 
@@ -27,17 +31,16 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 
 use http::HeaderMap;
-use tokio::sync::oneshot;
 
 use crate::object::{CachedObject, Entry, Key};
 use crate::purge::{PurgeLog, PurgeTarget};
 use admission::{AdmissionKind, Doorkeeper};
 use evict::PolicyKind;
 use memory::MemoryStore;
-use segment::SegmentStore;
+use multidisk::io::{IoQueues, IoSettings, Read};
+use multidisk::{DiskSet, DiskSpec};
 
 /// Sizing for a [`Cache`].
 #[derive(Debug, Clone)]
@@ -54,13 +57,34 @@ pub struct CacheSettings {
 
 #[derive(Debug, Clone)]
 pub struct DiskSettings {
-    pub path: PathBuf,
-    pub max_bytes: u64,
+    /// The disks, each a directory with a capacity and an optional weight.
+    pub disks: Vec<DiskSpec>,
+    /// Writes each disk's queue holds before it skips more.
     pub queue: usize,
+    /// Threads reading each disk.
+    pub readers: usize,
+    /// Reads each disk's queue holds before further reads are misses.
+    pub read_queue: usize,
     /// Which stored objects are written to disk.
     pub admission: AdmissionKind,
     /// First sightings the admission filter remembers per window.
     pub admission_window: u64,
+}
+
+impl DiskSettings {
+    /// One disk at `path` holding `max_bytes`, with the default queues and
+    /// every stored object written.
+    pub fn single(path: impl Into<PathBuf>, max_bytes: u64) -> Self {
+        let io = IoSettings::default();
+        DiskSettings {
+            disks: vec![DiskSpec::new(path, max_bytes)],
+            queue: io.write_queue,
+            readers: io.readers,
+            read_queue: io.read_queue,
+            admission: AdmissionKind::All,
+            admission_window: admission::DEFAULT_WINDOW,
+        }
+    }
 }
 
 impl Default for CacheSettings {
@@ -91,19 +115,10 @@ pub struct CacheStats {
     pub disk_admitted_late: AtomicU64,
 }
 
-enum Job {
-    Write {
-        key: Key,
-        entry: Arc<Entry>,
-        epoch: u64,
-    },
-    Flush(oneshot::Sender<()>),
-}
-
 pub struct Cache {
     memory: MemoryStore,
-    disk: Option<Arc<SegmentStore>>,
-    writer: Option<SyncSender<Job>>,
+    disk: Option<Arc<DiskSet>>,
+    io: Option<Arc<IoQueues>>,
     /// The disk tier's admission filter, when it has one.
     admission: Option<Doorkeeper>,
     log: Arc<PurgeLog>,
@@ -116,16 +131,19 @@ impl Cache {
     pub fn new(settings: &CacheSettings) -> io::Result<Self> {
         let log = Arc::new(PurgeLog::new(settings.purge_log));
         let stats = Arc::new(CacheStats::default());
-        let (disk, writer) = match &settings.disk {
+        let (disk, io) = match &settings.disk {
             None => (None, None),
             Some(d) => {
-                let disk = Arc::new(SegmentStore::open(&d.path, d.max_bytes)?);
-                let (tx, rx) = sync_channel(d.queue.max(1));
-                let (disk2, log2, stats2) = (disk.clone(), log.clone(), stats.clone());
-                std::thread::Builder::new()
-                    .name("cachet-disk".into())
-                    .spawn(move || write_loop(rx, &disk2, &log2, &stats2))?;
-                (Some(disk), Some(tx))
+                let disk = Arc::new(DiskSet::open(&d.disks)?);
+                let io = IoQueues::start(
+                    disk.clone(),
+                    IoSettings {
+                        readers: d.readers,
+                        read_queue: d.read_queue,
+                        write_queue: d.queue,
+                    },
+                )?;
+                (Some(disk), Some(Arc::new(io)))
             }
         };
         let admission = settings
@@ -141,7 +159,7 @@ impl Cache {
                 settings.eviction,
             ),
             disk,
-            writer,
+            io,
             admission,
             log,
             max_variants: settings.max_variants,
@@ -163,8 +181,24 @@ impl Cache {
         previous
     }
 
-    pub fn disk(&self) -> Option<&SegmentStore> {
+    /// The disk tier's set of disks, when there is one.
+    pub fn disk(&self) -> Option<&DiskSet> {
         self.disk.as_deref()
+    }
+
+    /// The disk tier's per-disk I/O queues, when there is a disk tier.
+    pub fn io(&self) -> Option<&IoQueues> {
+        self.io.as_deref()
+    }
+
+    /// Writes the disk tier's per-disk families: each disk's state, errors
+    /// and contents ([`DiskSet::render_metrics`]) and its queues
+    /// ([`IoQueues::render_metrics`]). Nothing without a disk tier.
+    pub fn render_disk_metrics(&self, out: &mut String, prefix: &str) {
+        if let (Some(disk), Some(io)) = (&self.disk, &self.io) {
+            disk.render_metrics(out, prefix);
+            io.render_metrics(out, prefix);
+        }
     }
 
     /// The disk tier's admission filter, when it has one.
@@ -183,14 +217,13 @@ impl Cache {
             }
             return entry.find(req).cloned();
         }
-        let disk = self.disk.clone()?;
+        let io = self.io.as_ref()?;
         let epoch = self.epoch();
-        let k = key.clone();
-        let entry = Arc::new(
-            tokio::task::spawn_blocking(move || disk.get(&k))
-                .await
-                .ok()??,
-        );
+        // A key on no disk, or on a disk whose read queue is full, is a miss.
+        let Read::Done(Some(entry)) = io.get(key).await else {
+            return None;
+        };
+        let entry = Arc::new(entry);
         let found = entry.find(req).cloned();
         let out = self.memory.insert(key.clone(), entry.clone());
         self.count_evictions(out.evicted.len());
@@ -351,18 +384,22 @@ impl Cache {
         true
     }
 
-    /// Queues `entry` for the disk tier, when there is one.
+    /// Queues `entry` for the disk tier, when there is one, on the queue of
+    /// the disk its key is placed on among the disks in use. With every
+    /// disk excluded there is nowhere to write it.
     fn write_behind(&self, key: Key, entry: Arc<Entry>, epoch: u64) {
-        if let Some(writer) = &self.writer {
-            match writer.try_send(Job::Write { key, entry, epoch }) {
-                Ok(()) => {}
-                Err(TrySendError::Full(_)) => {
-                    self.stats.disk_queue_full.fetch_add(1, Ordering::Relaxed);
-                }
-                Err(TrySendError::Disconnected(_)) => {
-                    self.stats.disk_write_errors.fetch_add(1, Ordering::Relaxed);
-                }
-            }
+        let Some(io) = &self.io else {
+            return;
+        };
+        let set = io.set();
+        let Some(d) = set.place_among(&key, set.eligible()) else {
+            return;
+        };
+        let (log, stats) = (self.log.clone(), self.stats.clone());
+        let write =
+            Box::new(move |set: &DiskSet| write_one(set, &log, &stats, &key, &entry, epoch));
+        if !io.try_write(d, write) {
+            self.stats.disk_queue_full.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -422,71 +459,55 @@ impl Cache {
 
     /// Flushes the disk queue and writes the disk tier's index snapshot, so
     /// the next start is warm. Call once, when the node stops.
+    /// The disks' I/O threads are stopped first, so no compaction runs
+    /// while the snapshots are written; reads and writes after this are
+    /// refused.
     pub async fn shutdown(&self) {
         self.flush().await;
-        if let Some(disk) = self.disk.clone() {
-            let _ = tokio::task::spawn_blocking(move || disk.shutdown()).await;
+        if let (Some(disk), Some(io)) = (self.disk.clone(), self.io.clone()) {
+            let _ = tokio::task::spawn_blocking(move || {
+                io.close();
+                disk.shutdown()
+            })
+            .await;
         }
     }
 
     /// Waits until every disk write queued so far has finished.
     pub async fn flush(&self) {
-        let Some(writer) = self.writer.clone() else {
-            return;
-        };
-        let (tx, rx) = oneshot::channel();
-        let sent = tokio::task::spawn_blocking(move || writer.send(Job::Flush(tx)).is_ok()).await;
-        if sent.unwrap_or(false) {
-            let _ = rx.await;
+        if let Some(io) = &self.io {
+            io.flush().await;
         }
     }
 }
 
-fn write_loop(
-    rx: std::sync::mpsc::Receiver<Job>,
-    disk: &SegmentStore,
+/// A queued write, on its disk's writer thread. Skipped when a purge
+/// since the fetch named the key or one of its tags, and removed again
+/// when one arrived while it was being written: the memory tier's
+/// insert-then-check rule.
+fn write_one(
+    set: &DiskSet,
     log: &PurgeLog,
     stats: &CacheStats,
+    key: &Key,
+    entry: &Entry,
+    epoch: u64,
 ) {
-    loop {
-        // Compact while there is nothing to write, one segment at a time.
-        let job = match rx.try_recv() {
-            Ok(job) => job,
-            Err(std::sync::mpsc::TryRecvError::Empty) => {
-                if disk.compact().unwrap_or(false) {
-                    continue;
-                }
-                match rx.recv() {
-                    Ok(job) => job,
-                    Err(_) => return,
-                }
-            }
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
-        };
-        match job {
-            Job::Write { key, entry, epoch } => {
-                let tags = entry.tags();
-                if log.purged_since(epoch, &key, &tags) {
-                    continue;
-                }
-                match disk.put(&key, &entry) {
-                    Ok(true) => {
-                        stats.disk_writes.fetch_add(1, Ordering::Relaxed);
-                    }
-                    Ok(false) => {}
-                    Err(_) => {
-                        stats.disk_write_errors.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-                // Same insert-then-check rule as the memory tier.
-                if log.purged_since(epoch, &key, &tags) {
-                    disk.remove(&key);
-                }
-            }
-            Job::Flush(done) => {
-                let _ = done.send(());
-            }
+    let tags = entry.tags();
+    if log.purged_since(epoch, key, &tags) {
+        return;
+    }
+    match set.put(key, entry) {
+        Ok(true) => {
+            stats.disk_writes.fetch_add(1, Ordering::Relaxed);
         }
+        Ok(false) => {}
+        Err(_) => {
+            stats.disk_write_errors.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    if log.purged_since(epoch, key, &tags) {
+        set.remove(key);
     }
 }
 
@@ -533,11 +554,8 @@ mod tests {
             shards: 1,
             max_object_bytes: memory_bytes,
             disk: Some(DiskSettings {
-                path: dir.0.clone(),
-                max_bytes: 1 << 20,
                 queue: 64,
-                admission: AdmissionKind::All,
-                admission_window: admission::DEFAULT_WINDOW,
+                ..DiskSettings::single(dir.0.clone(), 1 << 20)
             }),
             ..CacheSettings::default()
         })
@@ -763,7 +781,7 @@ mod tests {
             c.flush().await;
         }
         let c = with_disk(&dir, 1 << 20);
-        assert!(!c.disk().unwrap().warm);
+        assert!(!c.disk().unwrap().warm());
         assert_eq!(
             c.lookup(&k("h/a"), &HeaderMap::new()).await.unwrap().body,
             "kept"
@@ -772,7 +790,7 @@ mod tests {
         drop(c);
         // After a clean shutdown the index comes from the snapshot.
         let c = with_disk(&dir, 1 << 20);
-        assert!(c.disk().unwrap().warm);
+        assert!(c.disk().unwrap().warm());
         assert_eq!(c.disk().unwrap().len(), 1);
         // Without a disk tier, shutdown only flushes.
         Cache::new(&CacheSettings::default())
@@ -804,11 +822,8 @@ mod tests {
             ..CacheSettings::default()
         };
         settings.disk = Some(DiskSettings {
-            path: dir.0.clone(),
-            max_bytes: 1 << 20,
             queue: 1,
-            admission: AdmissionKind::All,
-            admission_window: admission::DEFAULT_WINDOW,
+            ..DiskSettings::single(dir.0.clone(), 1 << 20)
         });
         let c = Cache::new(&settings).unwrap();
         for i in 0..200 {
@@ -832,11 +847,10 @@ mod tests {
             shards: 1,
             max_object_bytes: memory_bytes,
             disk: Some(DiskSettings {
-                path: dir.0.clone(),
-                max_bytes: 1 << 20,
                 queue: 64,
                 admission: AdmissionKind::SecondHit,
                 admission_window: window,
+                ..DiskSettings::single(dir.0.clone(), 1 << 20)
             }),
             ..CacheSettings::default()
         })
@@ -1018,13 +1032,7 @@ mod tests {
         let dir = TempDir::new("tier-bad");
         std::fs::write(&dir.0, b"file").unwrap();
         let settings = CacheSettings {
-            disk: Some(DiskSettings {
-                path: dir.0.clone(),
-                max_bytes: 1,
-                queue: 1,
-                admission: AdmissionKind::All,
-                admission_window: admission::DEFAULT_WINDOW,
-            }),
+            disk: Some(DiskSettings::single(dir.0.clone(), 1)),
             ..CacheSettings::default()
         };
         assert!(Cache::new(&settings).is_err());

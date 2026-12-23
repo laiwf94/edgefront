@@ -270,11 +270,9 @@ async fn streamed_slices_bypass_disk_admission() {
     let dir = std::env::temp_dir().join(format!("edgefront-slices-admit-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let disk = DiskSettings {
-        path: dir.clone(),
-        max_bytes: 64 << 20,
-        queue: 1024,
         admission: AdmissionKind::SecondHit,
         admission_window: 1_000,
+        ..DiskSettings::single(dir.clone(), 64 << 20)
     };
     let (addr, cache, _stop) = start_with(&up, Some(disk)).await;
     let first = fetch(addr, "").await;

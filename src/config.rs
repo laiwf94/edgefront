@@ -35,9 +35,10 @@ impl Settings for Config {
             max_variants: c.max_variants,
             purge_log: 4096,
             disk: c.disk.as_ref().map(|d| DiskSettings {
-                path: d.path.clone(),
-                max_bytes: d.max_bytes,
+                disks: d.specs(),
                 queue: d.queue,
+                readers: d.readers,
+                read_queue: d.read_queue,
                 admission: d.admission,
                 admission_window: d.admission_window,
             }),
@@ -151,8 +152,14 @@ mod tests {
         let c = Config::parse(text).unwrap();
         let disk = c.cache_settings().disk.unwrap();
         assert_eq!(disk.queue, 1024);
-        assert_eq!(disk.max_bytes, 1 << 30);
-        assert_eq!(disk.path, std::path::Path::new("/var/cache/cachet"));
+        assert_eq!((disk.readers, disk.read_queue), (4, 256));
+        assert_eq!(
+            disk.disks,
+            vec![crate::store::multidisk::DiskSpec::new(
+                "/var/cache/cachet",
+                1 << 30
+            )]
+        );
         assert_eq!(c.cache_settings().max_object_bytes, 1 << 20);
         assert_eq!(c.health_settings().path, "/up");
         assert_eq!(c.health_settings().interval, Duration::from_millis(500));
