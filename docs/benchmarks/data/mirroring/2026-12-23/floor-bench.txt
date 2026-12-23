@@ -1,0 +1,7 @@
+shadow_copy/get         time:   [17.325 µs 17.774 µs 18.228 µs]
+shadow_copy/post_1k     time:   [18.128 µs 18.498 µs 18.887 µs]
+shadow_copy/floor_get   time:   [15.141 µs 15.441 µs 15.759 µs]
+shadow_copy/floor_post_1k
+                        time:   [15.265 µs 15.564 µs 15.853 µs]
+shadow_copy/floor_get_busy_shadow
+                        time:   [4.9806 µs 5.3272 µs 5.6864 µs]

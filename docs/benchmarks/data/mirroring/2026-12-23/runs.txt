@@ -1,0 +1,77 @@
+23 December 2026 (#98), the same kind of 4-vCPU VM (Intel Xeon @ 2.10GHz,
+Linux 6.18, rustc 1.97.0), release build of main at 37cab71. The proxy ran
+on CPUs 0-1 and the harness on 2-3, as scripts/bench-mirroring.sh runs them.
+No perf on this host.
+
+Host probes (../2026-12-19/host/probe.toml, six baseline runs):
+
+02:54 UTC (probe-1.json): p99 262, 1146, 363, 264, 453, 295 us
+  (262 to 1146); p50 127 to 142 us.
+02:56 UTC (probe-2.json): p99 276, 404, 257, 217, 356, 334 us
+  (217 to 404, 86% apart); p50 124 to 145 us.
+
+Far noisier than 20 December's quiet host (125 to 165 us), so the 20-round
+p99 runs were not started. This run measured where a copy's CPU goes.
+
+Segments a copy adds (/proc/net/snmp Tcp OutSegs and TcpExt, around one
+run of a scenario with the baseline only and one with the baseline and
+every request mirrored to a fast shadow; 2 s warm-up and 10 s measured, so
+60,000 requests a run):
+
+  baseline only:       OutSegs 241,659 and 241,660 (4.03 a request);
+                       TCPPureAcks 550 and 573, DelayedACKs 250 and 247
+  baseline + 100%:     OutSegs 604,737 and 603,799; TCPPureAcks 1,387
+                       and 1,313, DelayedACKs 856 and 549
+  the mirrored run:    +121,417 and +120,479 segments for 60,000 copies,
+                       2.02 and 2.01 a copy: its request and its answer,
+                       with the ACKs carried by them. There is no stray
+                       ACK or split write left to cut.
+
+Context switches and CPU of the proxy's threads (ctxt-scenario.toml,
+sampled by ctxt-sample.sh every 0.5 s, summed by ctxt.py; /proc's
+per-thread schedstat and voluntary_ctxt_switches):
+
+  no mirror  voluntary 3.890  involuntary 0.026  CPU 104.3 us a request
+  fast 100%  voluntary 3.849  involuntary 0.028  CPU 109.9 us a request
+  fast 100%  voluntary 4.121  involuntary 0.036  CPU 115.1 us a request
+  no mirror  voluntary 3.932  involuntary 0.026  CPU 95.6 us a request
+  no mirror  voluntary 3.931  involuntary 0.025  CPU 98.1 us a request
+  fast 100%  voluntary 4.250  involuntary 0.031  CPU 115.8 us a request
+  fast 100%  voluntary 4.041  involuntary 0.032  CPU 118.0 us a request
+  no mirror  voluntary 3.917  involuntary 0.024  CPU 96.8 us a request
+  no mirror  voluntary 3.914  involuntary 0.024  CPU 99.2 us a request
+  fast 100%  voluntary 4.059  involuntary 0.029  CPU 109.2 us a request
+  fast 100%  voluntary 4.094  involuntary 0.033  CPU 120.7 us a request
+  no mirror  voluntary 3.838  involuntary 0.025  CPU 104.5 us a request
+
+  Medians: 3.92 voluntary switches a request with no mirror, 4.08 with
+  every request mirrored, +0.16 a copy; CPU +17.0 us a copy paired by
+  round (+5.6 to +21.2 over the six rounds). A copy rarely makes a worker
+  sleep and wake: the workers already sleep about four times a request,
+  and the answer to a copy mostly arrives while they are awake.
+
+The user and system split of the proxy's time (/proc/<pid>/stat utime and
+stime) was tried and dropped: the kernel derives it from tick samples and
+keeps both totals monotonic, and over these runs the system share of the
+same mode went from 16 to 64 us a request, so it cannot say how much of a
+copy is the kernel's on this host.
+
+The floor under a copy (floor-bench.txt; benches/shadow.rs's shadow_copy
+group, cargo bench -p edgefront-proxy --bench shadow -- shadow_copy, not
+pinned; the time is the sending thread's CPU per copy or round trip):
+
+  get                    17.8 us   a whole copy: lease, build, write, read,
+  post_1k                18.5 us   parse, through a current-thread runtime
+  floor_get              15.4 us   the same bytes on a blocking socket,
+  floor_post_1k          15.6 us   no runtime, no parsing
+  floor_get_busy_shadow   5.3 us   the same against a shadow that spins on
+                                   its socket instead of sleeping
+
+  So the proxy's own part of a copy is 2.4 us for a GET and 2.9 us for a
+  1 KiB POST; the rest is the kernel's. Of the kernel's 15.4 us, about
+  10 us is waking the shadow's sleeping thread on another CPU: on loopback
+  the sender's write runs the receiver's TCP receive and its wake-up (an
+  IPI, which on a VM exits to the hypervisor) on the sender's CPU. A shadow
+  on another host takes that work on its own CPU; the proxy's write ends
+  at its NIC. With everything on CPU 0 (taskset -c 0, so no IPI and no
+  idle), a copy cost 3.8 us and the floor 1.8 us.

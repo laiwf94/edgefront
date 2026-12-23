@@ -14,6 +14,12 @@
 //! everything the copy costs the worker: building and writing the
 //! request, reading and parsing the answer, the tasks and wake-ups in
 //! between and their system calls, but not the shadow's work.
+//! `floor_get` and `floor_post_1k` send the same bytes and read the same
+//! answer on a blocking socket with no runtime and no parsing: the
+//! kernel's part of a copy, its loopback write, read and wake-ups, which
+//! on loopback include waking the shadow's thread on its CPU.
+//! `floor_get_busy_shadow` does the same against a shadow that spins
+//! instead of sleeping, so the difference is that wake-up.
 
 use std::hint::black_box;
 use std::sync::{Arc, Barrier};
@@ -120,12 +126,66 @@ fn shadow() -> Arc<str> {
                         }
                     }
                     buf.drain(..end + 4 + length);
-                    let ok = b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok";
-                    if tcp.write_all(ok).is_err() {
+                    if tcp.write_all(ANSWER).is_err() {
                         return;
                     }
                 }
             });
+        }
+    });
+    addr
+}
+
+/// The answer both shadows give.
+const ANSWER: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok";
+
+/// Writes `req` and reads the shadow's answer, blocking.
+fn round_trip(tcp: &mut std::net::TcpStream, req: &[u8], buf: &mut [u8]) {
+    use std::io::{Read, Write};
+    tcp.write_all(req).expect("written");
+    let mut got = 0;
+    while got < ANSWER.len() {
+        match tcp.read(&mut buf[got..ANSWER.len()]) {
+            Ok(0) | Err(_) => panic!("the shadow closed"),
+            Ok(n) => got += n,
+        }
+    }
+    black_box(&buf);
+}
+
+/// A shadow that never sleeps: one connection, read without blocking in a
+/// spin, `request_len` bytes at a time, each answered with [`ANSWER`].
+/// It spins until the connection closes.
+fn busy_shadow(request_len: usize) -> Arc<str> {
+    use std::io::{ErrorKind, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback port");
+    let addr: Arc<str> = Arc::from(listener.local_addr().expect("bound").to_string());
+    std::thread::spawn(move || {
+        let Ok((mut tcp, _)) = listener.accept() else {
+            return;
+        };
+        let _ = tcp.set_nodelay(true);
+        tcp.set_nonblocking(true).expect("nonblocking");
+        let mut buf = vec![0u8; request_len];
+        let mut got = 0;
+        loop {
+            match tcp.read(&mut buf[got..]) {
+                Ok(0) => return,
+                Ok(n) => got += n,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => std::hint::spin_loop(),
+                Err(_) => return,
+            }
+            if got == request_len {
+                got = 0;
+                let mut out = ANSWER;
+                while !out.is_empty() {
+                    match tcp.write(out) {
+                        Ok(n) => out = &out[n..],
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => std::hint::spin_loop(),
+                        Err(_) => return,
+                    }
+                }
+            }
         }
     });
     addr
@@ -164,6 +224,36 @@ fn copy(c: &mut Criterion) {
                     }
                     thread_cpu() - start
                 })
+            })
+        });
+    }
+    // The floor under a copy: the same request bytes written and the same
+    // answer read on a blocking socket, with no runtime and no parsing, so
+    // what is left is the kernel's: the loopback write and read, the
+    // sender's sleep and wake-up, and on loopback the shadow's receive
+    // work and the wake-up of its thread, which run on the sender's CPU.
+    // Against a shadow that spins on its socket instead of sleeping
+    // (`floor_get_busy_shadow`), no wake-up of the shadow is needed.
+    let get = b"GET /copy?n=1 HTTP/1.1\r\nhost: shadow\r\n\r\n".to_vec();
+    let mut post =
+        b"POST /copy?n=1 HTTP/1.1\r\nhost: shadow\r\ncontent-length: 1024\r\n\r\n".to_vec();
+    post.extend_from_slice(&body);
+    let busy = busy_shadow(get.len());
+    for (name, to, req) in [
+        ("floor_get", &addr, get.clone()),
+        ("floor_post_1k", &addr, post),
+        ("floor_get_busy_shadow", &busy, get),
+    ] {
+        let mut tcp = std::net::TcpStream::connect(&**to).expect("the shadow");
+        tcp.set_nodelay(true).expect("nodelay");
+        g.bench_function(name, |b| {
+            b.iter_custom(|iters| {
+                let mut buf = [0u8; 256];
+                let start = thread_cpu();
+                for _ in 0..iters {
+                    round_trip(&mut tcp, &req, &mut buf);
+                }
+                thread_cpu() - start
             })
         });
     }
