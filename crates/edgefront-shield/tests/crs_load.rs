@@ -79,3 +79,38 @@ fn crs_rules_parse_into_what_they_say() {
     let chained = set.rules().filter(|r| r.chained.is_some()).count();
     assert!(chained > 40, "{chained}");
 }
+
+/// Every operator in the CRS compiles, regexes on the regex crate's
+/// linear-time engine and phrase lists from the data files beside the
+/// rules, except the two libinjection ports, which have their own module.
+#[test]
+fn every_crs_operator_compiles() {
+    use edgefront_shield::waf::operators::Matcher;
+
+    let set = load();
+    let dir = crs().join("rules");
+    let mut compiled = 0;
+    let mut deferred = 0;
+    for rule in set.rules() {
+        for r in std::iter::once(rule).chain(rule.chain()) {
+            match Matcher::new(&r.operator, &dir) {
+                Ok(m) => {
+                    assert_eq!(m.kind(), r.operator.kind);
+                    compiled += 1;
+                }
+                Err(e)
+                    if matches!(
+                        r.operator.kind,
+                        OperatorKind::DetectSqli | OperatorKind::DetectXss
+                    ) =>
+                {
+                    assert!(e.0.contains("libinjection"), "{e}");
+                    deferred += 1;
+                }
+                Err(e) => panic!("{}: {e}", r.location),
+            }
+        }
+    }
+    assert_eq!(compiled + deferred, 596 + 73);
+    assert_eq!(deferred, 4);
+}

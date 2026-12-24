@@ -8,6 +8,10 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+# @pm and @pmFromFile: one automaton per phrase list.
+aho-corasick.workspace = true
+# @rx and @rxGlobal, in linear time, so no input can make a rule backtrack.
+regex.workspace = true
 # SHA-1 for the WAF's `sha1` transformation.
 ring.workspace = true
 

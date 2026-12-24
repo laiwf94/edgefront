@@ -37,6 +37,10 @@ edgefront-shield = { path = "crates/edgefront-shield", version = "0.1.0" }
 
 # Runtime dependencies, pinned exactly. A crate that needs one names it with
 # `workspace = true` and adds features only where it needs more.
+# Phrase matching for the WAF's @pm and @pmFromFile (W19): one automaton
+# over every phrase of a list, matched without case. It already comes in
+# through regex's `perf` feature.
+aho-corasick = { version = "=1.1.5", default-features = false, features = ["std", "perf-literal"] }
 bytes = "=1.12.1"
 # Compression of cached responses (W07), the reference implementations, behind
 # edgefront-cache's `compression` feature: brotli in pure Rust with its custom

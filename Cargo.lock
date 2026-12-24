@@ -743,7 +743,9 @@ dependencies = [
 name = "edgefront-shield"
 version = "0.1.0"
 dependencies = [
+ "aho-corasick",
  "proptest",
+ "regex",
  "ring",
 ]
 
