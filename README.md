@@ -370,6 +370,16 @@ Every decision front end shares one listener (`edgefront_limiter::service::Decis
 
 `edgefront rls --redis ADDR` also serves the Redis front end there (`edgefront_limiter::service::resp_server`): RESP2 and RESP3 with redis-cell's `CL.THROTTLE` and the `INCR` and `EXPIRE` window commands, from keys held in the process (at most `--redis-max-memory` bytes, default 256 MiB, refused with Redis's `OOM` past that rather than evicted), with `REDIS_PASSWORD` for `AUTH`. `edgefront-bench resp` loads it and Redis with `redis-benchmark` pipelined (`crates/edgefront-bench/scenarios/resp.toml`): on two CPUs of a 4-core host, edgefront answered 1.33 million `CL.THROTTLE` and 1.60 million `INCR` a second against Redis 7.0's 0.89 million `INCR`, at the same CPU per command and about 20 MiB each ([docs/benchmarks/resp.md](docs/benchmarks/resp.md)).
 
+`examples/redis_protocol.sh` swaps Redis for edgefront under a running app (Linux, redis-server and redis-cli, python3, curl). `examples/redis_protocol/app.py` limits through whatever answers at `REDIS_URL`: five requests per window per API key with `INCR` and `EXPIRE NX` in `MULTI`, and a login route with `CL.THROTTLE`. On Redis the windows limit and the login route fails closed, since Redis has no `CL.THROTTLE` without redis-cell. Then Redis stops and `edgefront rls --redis` takes its port with the same password. The app's process, file and `REDIS_URL` are unchanged: it reconnects and gets the same 200s and 429s, a window that ends on its `EXPIRE`, and a working login route. redis-cli reads its keys there, and `EVAL` gets a reason on a connection that stays open. CI runs it, and `crates/edgefront/tests/e2e_redis_protocol.rs` runs it under `make test`.
+
+```sh
+examples/redis_protocol.sh
+# or the front end alone, for any Redis limiter client:
+mkdir -p /tmp/rls/config && printf 'domain: app\ndescriptors: []\n' > /tmp/rls/config/app.yaml
+RUNTIME_ROOT=/tmp/rls RUNTIME_SUBDIRECTORY= target/release/edgefront rls --listen 127.0.0.1:8081 --redis 127.0.0.1:6379
+redis-cli CL.THROTTLE user:1 4 1 60
+```
+
 `examples/rls_envoy.sh` runs it under Envoy (Linux, Docker, python3, curl): `edgefront rls` on an envoyproxy/ratelimit config (`examples/rls_envoy/config/demo.yaml`, 3 requests a minute per API key, the partner's key `unlimited`, a `shadow_mode` limit on `/search`) and Envoy 1.39.6 with its global rate limit filter (`examples/rls_envoy/envoy.yaml`). Through Envoy a key gets three 200s and then 429s, the draft RateLimit headers come from the answer's quota with `duration_until_reset` ending the minute, the shadow limit refuses nothing, edgefront's `/metrics` and Envoy's `ratelimit.ok` and `over_limit` counters agree, and with edgefront stopped Envoy fails open (`failure_mode_deny: false`) until it is back. CI runs it, and `crates/edgefront/tests/e2e_rls_envoy.rs` runs it under `make test`.
 
 ```sh

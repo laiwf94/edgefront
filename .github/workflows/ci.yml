@@ -35,9 +35,11 @@ jobs:
         with:
           tool: cargo-llvm-cov
       # crates/edgefront/tests/difftest_cache.rs runs nodes on a logical clock,
-      # and nasm assembles rav1e's x86 code for the AVIF encoder (#102).
-      - name: Install libfaketime and nasm
-        run: sudo apt-get update -q && sudo apt-get install -y -q libfaketime nasm
+      # nasm assembles rav1e's x86 code for the AVIF encoder (#102), and
+      # crates/edgefront/tests/e2e_redis_protocol.rs swaps a Redis for
+      # edgefront under an app (#109).
+      - name: Install libfaketime, nasm and Redis
+        run: sudo apt-get update -q && sudo apt-get install -y -q libfaketime nasm redis-server
       # The same three steps as `make check`.
       - name: Format
         run: make fmt
@@ -185,9 +187,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      # nasm assembles rav1e's x86 code for the AVIF encoder (#102).
-      - name: Install nasm
-        run: sudo apt-get update -q && sudo apt-get install -y -q nasm
+      # nasm assembles rav1e's x86 code for the AVIF encoder (#102); the
+      # Redis-protocol demo starts with a real Redis (#109).
+      - name: Install nasm and Redis
+        run: sudo apt-get update -q && sudo apt-get install -y -q nasm redis-server
       - uses: Swatinem/rust-cache@v2
       - name: Live demo against the edgefront binary
         run: examples/demo.sh
@@ -205,6 +208,8 @@ jobs:
         run: examples/shadow_replay.sh
       - name: Envoy calling edgefront rls for global limits demo
         run: examples/rls_envoy.sh
+      - name: Redis swapped for edgefront under an unchanged app demo
+        run: examples/redis_protocol.sh
       - name: Tiered caching demo (five edges and a shield)
         run: examples/tiered.sh
       - name: Compression demo (variants and a shared dictionary)
