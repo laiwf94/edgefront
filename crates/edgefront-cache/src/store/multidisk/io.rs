@@ -82,6 +82,9 @@ pub enum Read {
 struct ReadJob {
     key: Key,
     reply: oneshot::Sender<Option<Entry>>,
+    /// Whether it was passed on from another disk's queue because its key
+    /// moved; it is passed on once at most.
+    moved: bool,
 }
 
 enum WriteJob {
@@ -228,15 +231,19 @@ impl IoQueues {
             threads: Mutex::new(Vec::new()),
         };
         let mut threads = Vec::new();
+        // Every disk's read queue, which each reader holds so that it can
+        // pass a read on to the disk its key moved to.
+        let all_reads: Arc<[Arc<Queue<ReadJob>>]> = (0..set.disks().len())
+            .map(|_| Arc::new(Queue::new(settings.read_queue)))
+            .collect();
         for d in 0..set.disks().len() {
-            let reads = Arc::new(Queue::new(settings.read_queue));
             let writes = Arc::new(Queue::new(settings.write_queue));
             queues.disks.push(DiskQueues {
-                reads: reads.clone(),
+                reads: all_reads[d].clone(),
                 writes: writes.clone(),
             });
             for r in 0..settings.readers {
-                let (set, reads) = (set.clone(), reads.clone());
+                let (set, reads) = (set.clone(), all_reads.clone());
                 let spawned = std::thread::Builder::new()
                     .name(format!("cachet-disk{d}-r{r}"))
                     .spawn(move || read_loop(&set, d, &reads));
@@ -293,6 +300,7 @@ impl IoQueues {
         let job = ReadJob {
             key: key.clone(),
             reply,
+            moved: false,
         };
         if self.disks[d].reads.try_push(job).is_err() {
             return Read::Busy;
@@ -310,6 +318,12 @@ impl IoQueues {
         self.disks
             .get(d)
             .is_some_and(|q| q.writes.try_push(WriteJob::Run(write)).is_ok())
+    }
+
+    /// Whether the queues were closed ([`IoQueues::close`]), so that every
+    /// request is refused from now on.
+    pub fn closed(&self) -> bool {
+        self.disks.iter().any(|q| q.writes.lock().closed)
     }
 
     /// Waits until every write queued so far, on every disk, has run.
@@ -450,13 +464,26 @@ impl<T> Queue<T> {
     }
 }
 
-fn read_loop(set: &DiskSet, d: usize, reads: &Queue<ReadJob>) {
-    while let Some(job) = reads.pop() {
+fn read_loop(set: &DiskSet, d: usize, queues: &[Arc<Queue<ReadJob>>]) {
+    while let Some(job) = queues[d].pop() {
         // Its caller gave up (a cancelled request); the read would be lost.
         if job.reply.is_closed() {
             continue;
         }
-        let _ = job.reply.send(set.get_on(d, &job.key));
+        let found = set.get_on(d, &job.key);
+        // Moved to another disk while it waited ([`super::rebalance`]):
+        // read it there, on that disk's own threads, once.
+        if found.is_none()
+            && !job.moved
+            && let Some(to) = set.moved_from(d, &job.key)
+        {
+            let job = ReadJob { moved: true, ..job };
+            if let Err(job) = queues[to].try_push(job) {
+                let _ = job.reply.send(None);
+            }
+            continue;
+        }
+        let _ = job.reply.send(found);
     }
 }
 
@@ -756,23 +783,94 @@ mod tests {
         let mut n = 0;
         let key = key_on(&set, 0, &mut n);
         put(&set, &key, "v");
-        let reads = Queue::new(4);
+        let reads = [Arc::new(Queue::new(4))];
         let (reply, answer) = oneshot::channel();
         drop(answer);
         assert!(
-            reads
+            reads[0]
                 .try_push(ReadJob {
                     key: key.clone(),
-                    reply
+                    reply,
+                    moved: false,
                 })
                 .is_ok()
         );
         let (reply, mut answer) = oneshot::channel();
-        assert!(reads.try_push(ReadJob { key, reply }).is_ok());
-        reads.close();
+        assert!(
+            reads[0]
+                .try_push(ReadJob {
+                    key,
+                    reply,
+                    moved: false
+                })
+                .is_ok()
+        );
+        reads[0].close();
         read_loop(&set, 0, &reads);
         assert!(answer.try_recv().unwrap().is_some());
-        assert_eq!(reads.stats().jobs, 2);
+        assert_eq!(reads[0].stats().jobs, 2);
+    }
+
+    #[test]
+    fn a_read_of_a_key_moved_meanwhile_is_passed_to_its_new_disk() {
+        let dirs: Vec<TempDir> = (0..2)
+            .map(|i| TempDir::new(&format!("io-moved-{i}")))
+            .collect();
+        let specs: Vec<DiskSpec> = dirs
+            .iter()
+            .map(|d| DiskSpec::new(d.0.clone(), 1 << 20))
+            .collect();
+        // Written with one disk, so the keys placed on disk 1 are on 0.
+        let keys: Vec<Key> = (0..40).map(|i| Key::from(format!("h/{i}"))).collect();
+        {
+            let one = DiskSet::open(&specs[..1]).unwrap();
+            for key in &keys {
+                put(&one, key, "v");
+            }
+        }
+        let set = DiskSet::open(&specs).unwrap();
+        let mut moving = keys.iter().filter(|k| set.place(k) == 1).cloned();
+        let (a, b) = (moving.next().unwrap(), moving.next().unwrap());
+        let reads = [Arc::new(Queue::new(4)), Arc::new(Queue::new(1))];
+        let queue = |key: &Key| {
+            let (reply, answer) = oneshot::channel();
+            let job = ReadJob {
+                key: key.clone(),
+                reply,
+                moved: false,
+            };
+            assert!(reads[0].try_push(job).is_ok());
+            answer
+        };
+        // Queued for disk 0, then moved to disk 1 before it was read.
+        let (mut first, mut second) = (queue(&a), queue(&b));
+        for key in [&a, &b] {
+            assert!(matches!(
+                set.relocate(key, 0, 1),
+                super::super::rebalance::Relocation::Moved { .. }
+            ));
+        }
+        // Disk 1's queue takes one: the other read is a miss.
+        reads[0].close();
+        read_loop(&set, 0, &reads);
+        assert_eq!(reads[1].stats().depth, 1);
+        assert!(second.try_recv().unwrap().is_none());
+        reads[1].close();
+        read_loop(&set, 1, &reads);
+        let entry = first.try_recv().unwrap().unwrap();
+        assert_eq!(entry.variants[0].body, "v");
+        // A read passed on once is not passed on again.
+        let (reply, mut answer) = oneshot::channel();
+        let job = ReadJob {
+            key: "h/none".into(),
+            reply,
+            moved: true,
+        };
+        let reads = [Arc::new(Queue::new(1))];
+        assert!(reads[0].try_push(job).is_ok());
+        reads[0].close();
+        read_loop(&set, 0, &reads);
+        assert!(answer.try_recv().unwrap().is_none());
     }
 
     #[test]

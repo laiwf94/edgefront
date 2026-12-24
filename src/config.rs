@@ -41,6 +41,7 @@ impl Settings for Config {
                 read_queue: d.read_queue,
                 admission: d.admission,
                 admission_window: d.admission_window,
+                rebalance_bytes_per_sec: d.rebalance_bytes_per_sec,
             }),
         }
     }

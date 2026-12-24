@@ -817,6 +817,11 @@ impl SegmentStore {
         fs::rename(&temp, self.dir.join(index::SNAPSHOT))
     }
 
+    /// The size on disk of `key`'s record, header included, if indexed.
+    pub fn frame_len(&self, key: &str) -> Option<u64> {
+        self.lock().map.get(key).map(|loc| loc.frame)
+    }
+
     /// Whether `key` is indexed.
     pub fn contains(&self, key: &str) -> bool {
         self.lock().map.contains_key(key)

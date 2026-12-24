@@ -64,6 +64,11 @@ jpeg_quality = 85
 # readers = 4
 # read_queue = 256
 # queue = 1024
+# When the disks change (one added, or an excluded one included again),
+# objects whose placed disk is now another are moved there in the
+# background at up to this many bytes a second; 0 leaves them where they
+# are until written again.
+# rebalance_bytes_per_sec = 67108864
 #
 # Several disks instead of path and max_bytes: objects are spread by
 # weight, which is the capacity unless given.

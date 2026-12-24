@@ -183,6 +183,7 @@ impl Admin {
             &serde_json::json!({
                 "eligible": set.eligible().count_ones(),
                 "disks": set.statuses(),
+                "rebalance": self.proxy.cache.rebalance_progress(),
             }),
         )
     }
@@ -235,6 +236,11 @@ impl Admin {
         match outcome {
             Ok(Ok((d, changed, status))) => {
                 tracing::info!(peer = %peer, disk = d, action = change.as_str(), changed, "disk change");
+                // The disk is back, empty: move its share of the objects
+                // to it in the background.
+                if changed && matches!(change, DiskChange::Include) {
+                    self.proxy.cache.rebalance();
+                }
                 json(
                     StatusCode::OK,
                     &serde_json::json!({ "changed": changed, "disk": status }),

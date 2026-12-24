@@ -394,10 +394,41 @@ async fn a_node_spreads_objects_over_its_disks_and_takes_disk_commands() {
     assert_eq!(included["disk"]["objects"], 0);
     let same = listing(http("POST", a2, "/disks/include", &authorized, body).await);
     assert_eq!(same["changed"], false);
+    // The objects fetched again while disk 1 was out went to the other
+    // disks; including it asked for a rebalance, which moves them back.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let listed = loop {
+        let listed = listing(http("GET", a2, "/disks", &[], "").await);
+        let r = &listed["rebalance"];
+        if r["passes"] == 2 && r["state"] == "done" {
+            break listed;
+        }
+        assert!(std::time::Instant::now() < deadline, "{listed}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(listed["eligible"], 4);
+    let r = &listed["rebalance"];
+    assert_eq!(r["planned_keys"], objects[1]);
+    assert_eq!(r["moved_keys"], objects[1]);
+    assert_eq!(r["failed_keys"], 0);
+    assert_eq!(r["bytes_per_sec"], 64 << 20);
+    assert_eq!(listed["disks"][1]["objects"], objects[1]);
+    n.shutdown().await;
+    // After a restart every object is a disk hit, on its placed disk, and
+    // the start's pass finds nothing left to move.
+    let fetched = o.hits();
+    let n = node::start(&config, &secrets()).await.unwrap();
+    for i in 0..OBJECTS {
+        let got = http("GET", n.proxy_addr, &format!("/p/{i}"), &[], "").await;
+        assert_eq!(got.status, 200);
+    }
+    assert_eq!(o.hits(), fetched);
     assert_eq!(
-        listing(http("GET", a2, "/disks", &[], "").await)["eligible"],
-        4
+        n.proxy.cache.stats.disk_hits.load(Ordering::Relaxed),
+        OBJECTS as u64
     );
+    let r = listing(http("GET", n.admin_addr, "/disks", &[], "").await)["rebalance"].clone();
+    assert_eq!(r["planned_keys"], 0);
     n.shutdown().await;
 
     // Without a disk tier there are no disks to list or change.

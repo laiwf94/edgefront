@@ -675,6 +675,10 @@ pub struct DiskConfig {
     /// First sightings the `second-hit` filter remembers per window.
     #[serde(default = "default_admission_window")]
     pub admission_window: u64,
+    /// The most bytes per second moved between disks when the disks
+    /// change (`crate::store::multidisk::rebalance`); 0 turns it off.
+    #[serde(default = "default_rebalance_rate")]
+    pub rebalance_bytes_per_sec: u64,
 }
 
 /// One disk of `[[cache.disk.devices]]`.
@@ -766,6 +770,10 @@ fn default_disk_readers() -> usize {
 
 fn default_disk_read_queue() -> usize {
     crate::store::multidisk::io::IoSettings::default().read_queue
+}
+
+fn default_rebalance_rate() -> u64 {
+    crate::store::multidisk::rebalance::DEFAULT_RATE
 }
 
 fn default_admission_window() -> u64 {
@@ -1235,6 +1243,7 @@ mod tests {
             [cache.disk]
             readers = 8
             read_queue = 64
+            rebalance_bytes_per_sec = 1000000
             [[cache.disk.devices]]
             path = "/mnt/nvme0/cache"
             max_bytes = 2000000000
@@ -1247,6 +1256,7 @@ mod tests {
         .unwrap();
         let disk = c.cache.disk.as_ref().unwrap();
         assert_eq!((disk.readers, disk.read_queue, disk.queue), (8, 64, 1024));
+        assert_eq!(disk.rebalance_bytes_per_sec, 1_000_000);
         assert_eq!(
             disk.specs(),
             vec![
@@ -1262,6 +1272,7 @@ mod tests {
         let disk = single.cache.disk.as_ref().unwrap();
         assert_eq!(disk.specs(), vec![DiskSpec::new("/d", 99_999_999)]);
         assert_eq!((disk.readers, disk.read_queue), (4, 256));
+        assert_eq!(disk.rebalance_bytes_per_sec, 64 << 20);
         let many: String = (0..65)
             .map(|i| format!("[[cache.disk.devices]]\npath = \"/d{i}\"\nmax_bytes = 99999999\n"))
             .collect();

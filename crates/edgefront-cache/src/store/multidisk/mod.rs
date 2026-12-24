@@ -48,6 +48,13 @@
 //! disk comes back only by [`DiskSet::include`], an admin command, which
 //! empties it first.
 //!
+//! **Rebalance.** An object stays readable where it is after the placement
+//! changes, but a node that gains a disk would otherwise fill it only with
+//! new objects. [`rebalance`] moves the objects whose placed disk is not
+//! the one holding them, in the background and under a byte rate cap: a
+//! copy to the placed disk, then the front switches, then the old copy is
+//! removed, so a read finds the object on one disk or the other throughout.
+//!
 //! All methods block; async callers run them on the blocking pool.
 
 use std::collections::HashMap;
@@ -65,6 +72,7 @@ use crate::object::{Entry, Key};
 pub mod health;
 pub mod io;
 pub mod place;
+pub mod rebalance;
 
 use health::{DiskRef, DiskStatus, EXCLUDED_MARKER, Health, HealthPolicy, Op};
 use place::{Member, Placement};
@@ -144,6 +152,10 @@ pub struct DiskSet {
     health: Health,
     /// The segment size stores are opened with, `None` for the default.
     segment_bytes: Option<u64>,
+    /// Bumped whenever a disk is excluded or included, so a move between
+    /// disks that started under one set of disks in use can tell that it
+    /// is finishing under another ([`rebalance`]).
+    generation: AtomicU64,
 }
 
 /// FNV-1a over the key, then a 64-bit finalizer (splitmix64's) so that
@@ -256,6 +268,7 @@ impl DiskSet {
                 .collect(),
             health: Health::new(specs.len(), policy),
             segment_bytes,
+            generation: AtomicU64::new(0),
         };
         let now = Instant::now();
         for (d, spec) in specs.iter().enumerate() {
@@ -404,6 +417,7 @@ impl DiskSet {
     /// Forgets an excluded disk's objects and marks its directory, where
     /// the disk still takes a write, so a restart keeps it out.
     fn after_exclusion(&self, d: usize, reason: &str) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
         let disk = &self.disks[d];
         tracing::error!(disk = d, path = %disk.path.display(), %reason, "disk excluded");
         self.forget_disk(d);
@@ -456,6 +470,7 @@ impl DiskSet {
             }
         };
         // Writes in flight when the disk went out may have named it since.
+        self.generation.fetch_add(1, Ordering::AcqRel);
         self.forget_disk(d);
         *slot = Some(store);
         self.health.include(d);
@@ -605,10 +620,20 @@ impl DiskSet {
 
     /// Reads an entry from the disk the front names. A record that is gone
     /// or fails its checks is forgotten; one on an excluded disk, or that
-    /// the disk fails to read, is a miss.
+    /// the disk fails to read, is a miss. A key moved to another disk
+    /// while it was being read ([`rebalance`]) is read there.
     pub fn get(&self, key: &str) -> Option<Entry> {
         let d = self.disk_of(key)?;
-        self.get_on(d, key)
+        self.get_on(d, key).or_else(|| {
+            let moved = self.moved_from(d, key)?;
+            self.get_on(moved, key)
+        })
+    }
+
+    /// The disk the front now has `key` on, if a read of it on disk `d`
+    /// missed because it was moved there meanwhile.
+    pub fn moved_from(&self, d: usize, key: &str) -> Option<usize> {
+        self.disk_of(key).filter(|&now| now != d)
     }
 
     /// Reads an entry from disk `d` alone, as [`DiskSet::get`] does once

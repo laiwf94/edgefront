@@ -14,6 +14,9 @@
 //! second request within a window instead of its first ([`admission`]):
 //! the first stays in memory alone, held back, so one-hit objects cost no
 //! disk write.
+//! When the disks change (one added, or an excluded one included again),
+//! a background pass moves the objects placement now puts on another disk
+//! there, under a byte rate cap ([`multidisk::rebalance`]).
 //! Each disk is a log-structured segment store ([`segment`]); a disk's
 //! writer thread compacts it whenever its queue runs dry, and
 //! [`Cache::shutdown`] writes its index snapshot ([`index`]) for a warm
@@ -40,6 +43,7 @@ use admission::{AdmissionKind, Doorkeeper};
 use evict::PolicyKind;
 use memory::MemoryStore;
 use multidisk::io::{IoQueues, IoSettings, Read};
+use multidisk::rebalance::{RebalanceProgress, RebalanceSettings, Rebalancer};
 use multidisk::{DiskSet, DiskSpec};
 
 /// Sizing for a [`Cache`].
@@ -69,6 +73,9 @@ pub struct DiskSettings {
     pub admission: AdmissionKind,
     /// First sightings the admission filter remembers per window.
     pub admission_window: u64,
+    /// The most bytes per second a rebalance moves between disks; 0 turns
+    /// rebalancing off, and objects then move only when written again.
+    pub rebalance_bytes_per_sec: u64,
 }
 
 impl DiskSettings {
@@ -83,6 +90,7 @@ impl DiskSettings {
             read_queue: io.read_queue,
             admission: AdmissionKind::All,
             admission_window: admission::DEFAULT_WINDOW,
+            rebalance_bytes_per_sec: RebalanceSettings::default().bytes_per_sec,
         }
     }
 }
@@ -119,6 +127,8 @@ pub struct Cache {
     memory: MemoryStore,
     disk: Option<Arc<DiskSet>>,
     io: Option<Arc<IoQueues>>,
+    /// Moves objects to their placed disks, unless rebalancing is off.
+    rebalancer: Option<Arc<Rebalancer>>,
     /// The disk tier's admission filter, when it has one.
     admission: Option<Doorkeeper>,
     log: Arc<PurgeLog>,
@@ -131,8 +141,8 @@ impl Cache {
     pub fn new(settings: &CacheSettings) -> io::Result<Self> {
         let log = Arc::new(PurgeLog::new(settings.purge_log));
         let stats = Arc::new(CacheStats::default());
-        let (disk, io) = match &settings.disk {
-            None => (None, None),
+        let (disk, io, rebalancer) = match &settings.disk {
+            None => (None, None, None),
             Some(d) => {
                 let disk = Arc::new(DiskSet::open(&d.disks)?);
                 let io = IoQueues::start(
@@ -143,7 +153,24 @@ impl Cache {
                         write_queue: d.queue,
                     },
                 )?;
-                (Some(disk), Some(Arc::new(io)))
+                let io = Arc::new(io);
+                // The first pass moves what a disk added since the last
+                // start now takes; with no disk added it finds nothing.
+                let rebalancer = match d.rebalance_bytes_per_sec {
+                    0 => None,
+                    rate => {
+                        let r = Rebalancer::start(
+                            disk.clone(),
+                            Some(io.clone()),
+                            RebalanceSettings {
+                                bytes_per_sec: rate,
+                            },
+                        )?;
+                        r.request();
+                        Some(Arc::new(r))
+                    }
+                };
+                (Some(disk), Some(io), rebalancer)
             }
         };
         let admission = settings
@@ -160,6 +187,7 @@ impl Cache {
             ),
             disk,
             io,
+            rebalancer,
             admission,
             log,
             max_variants: settings.max_variants,
@@ -191,13 +219,38 @@ impl Cache {
         self.io.as_deref()
     }
 
+    /// The disk tier's rebalancer, unless there is no disk tier or
+    /// rebalancing is off.
+    pub fn rebalancer(&self) -> Option<&Rebalancer> {
+        self.rebalancer.as_deref()
+    }
+
+    /// Asks for a rebalance pass, after the disks in use changed (an
+    /// excluded disk was included again). Returns false when rebalancing
+    /// is off or there is no disk tier.
+    pub fn rebalance(&self) -> bool {
+        self.rebalancer.as_ref().is_some_and(|r| {
+            r.request();
+            true
+        })
+    }
+
+    /// The current or last rebalance pass, when rebalancing is on.
+    pub fn rebalance_progress(&self) -> Option<RebalanceProgress> {
+        self.rebalancer.as_ref().map(|r| r.progress())
+    }
+
     /// Writes the disk tier's per-disk families: each disk's state, errors
-    /// and contents ([`DiskSet::render_metrics`]) and its queues
-    /// ([`IoQueues::render_metrics`]). Nothing without a disk tier.
+    /// and contents ([`DiskSet::render_metrics`]), its queues
+    /// ([`IoQueues::render_metrics`]) and the rebalancer's progress
+    /// ([`Rebalancer::render_metrics`]). Nothing without a disk tier.
     pub fn render_disk_metrics(&self, out: &mut String, prefix: &str) {
         if let (Some(disk), Some(io)) = (&self.disk, &self.io) {
             disk.render_metrics(out, prefix);
             io.render_metrics(out, prefix);
+        }
+        if let Some(r) = &self.rebalancer {
+            r.render_metrics(out, prefix);
         }
     }
 
@@ -459,13 +512,18 @@ impl Cache {
 
     /// Flushes the disk queue and writes the disk tier's index snapshot, so
     /// the next start is warm. Call once, when the node stops.
-    /// The disks' I/O threads are stopped first, so no compaction runs
-    /// while the snapshots are written; reads and writes after this are
-    /// refused.
+    /// A rebalance pass in progress stops first, then the disks' I/O
+    /// threads, so no move or compaction runs while the snapshots are
+    /// written; reads and writes after this are refused. The next start
+    /// takes up the rebalance where it stopped.
     pub async fn shutdown(&self) {
         self.flush().await;
         if let (Some(disk), Some(io)) = (self.disk.clone(), self.io.clone()) {
+            let rebalancer = self.rebalancer.clone();
             let _ = tokio::task::spawn_blocking(move || {
+                if let Some(r) = rebalancer {
+                    r.stop();
+                }
                 io.close();
                 disk.shutdown()
             })
@@ -839,6 +897,82 @@ mod tests {
         let skipped = c.stats.disk_queue_full.load(Ordering::Relaxed);
         assert_eq!(written + skipped, 200);
         assert_eq!(c.memory().len(), 200);
+    }
+
+    fn on_disks(dirs: &[TempDir], rate: u64) -> Cache {
+        Cache::new(&CacheSettings {
+            memory_bytes: 1 << 20,
+            shards: 1,
+            disk: Some(DiskSettings {
+                disks: dirs
+                    .iter()
+                    .map(|d| DiskSpec::new(d.0.clone(), 8 << 20))
+                    .collect(),
+                rebalance_bytes_per_sec: rate,
+                ..DiskSettings::single("", 1)
+            }),
+            ..CacheSettings::default()
+        })
+        .unwrap()
+    }
+
+    async fn rebalanced(c: &Cache) -> RebalanceProgress {
+        let r = c.rebalancer().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while r.busy() {
+            assert!(std::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        r.progress()
+    }
+
+    #[tokio::test]
+    async fn a_disk_added_between_starts_gets_its_share_moved_to_it() {
+        let dirs: Vec<TempDir> = (0..4)
+            .map(|i| TempDir::new(&format!("tier-grow-{i}")))
+            .collect();
+        let keys: Vec<Key> = (0..200).map(|i| k(&format!("h/{i}"))).collect();
+        {
+            let c = on_disks(&dirs[..3], 0);
+            assert!(c.rebalancer().is_none() && !c.rebalance());
+            assert!(c.rebalance_progress().is_none());
+            for key in &keys {
+                c.store(key.clone(), obj("", "v"), &HeaderMap::new(), c.epoch());
+            }
+            c.shutdown().await;
+        }
+        let c = on_disks(&dirs, 1 << 30);
+        let p = rebalanced(&c).await;
+        let set = c.disk().unwrap();
+        let share = keys.iter().filter(|key| set.place(key) == 3).count() as u64;
+        assert!(share > 0);
+        assert_eq!(
+            (p.state, p.planned_keys, p.moved_keys),
+            ("done", share, share)
+        );
+        assert_eq!(set.disks()[3].store().as_ref().unwrap().len() as u64, share);
+        for key in &keys {
+            assert_eq!(set.disk_of(key), Some(set.place(key)));
+            assert_eq!(c.lookup(key, &HeaderMap::new()).await.unwrap().body, "v");
+        }
+        let mut out = String::new();
+        c.render_disk_metrics(&mut out, "cachet");
+        assert!(
+            out.contains(&format!("cachet_disk_rebalance_moved_keys_total {share}")),
+            "{out}"
+        );
+        // An excluded disk included again gets its objects back on request.
+        assert!(set.exclude(3, "maintenance".into()));
+        assert!(set.include(3).unwrap());
+        assert!(set.disks()[3].store().as_ref().unwrap().is_empty());
+        assert!(c.rebalance());
+        let p = rebalanced(&c).await;
+        assert_eq!(p.passes, 2);
+        // Its objects were forgotten when it went out, so none come back
+        // from the other disks; new ones go to it.
+        assert_eq!(p.planned_keys, 0);
+        c.shutdown().await;
+        assert_eq!(c.rebalance_progress().unwrap().state, "done");
     }
 
     fn second_hit(dir: &TempDir, memory_bytes: usize, window: u64) -> Cache {
