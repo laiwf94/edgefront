@@ -7,3 +7,4 @@
 *.profraw
 lcov.info
 /examples/failover/.run
+__pycache__/
