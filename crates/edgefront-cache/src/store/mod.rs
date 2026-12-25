@@ -25,6 +25,7 @@
 pub mod admission;
 pub mod codec;
 pub mod evict;
+pub mod fault;
 pub mod index;
 pub mod memory;
 pub mod multidisk;

@@ -50,7 +50,7 @@
 //! All methods block; async callers run them on the blocking pool.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::{self, File, OpenOptions};
+use std::fs;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -59,6 +59,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use sha2::{Digest, Sha256};
 
 use super::codec;
+use super::fault::{self, DiskFile, Faults};
 use super::index::{self, Snapshot};
 use crate::object::{Entry, Key, surrogate_keys};
 
@@ -111,7 +112,10 @@ pub struct SegmentStore {
     index: Mutex<Index>,
     /// Serialises appends, rotation and compaction, and holds the active
     /// segment's file open.
-    writer: Mutex<Option<(u64, File)>>,
+    writer: Mutex<Option<(u64, DiskFile)>>,
+    /// The faults injected into this store's directory, if any
+    /// ([`super::fault`]).
+    faults: Option<Arc<Faults>>,
     /// Records found corrupt or foreign and dropped, at startup or on read.
     pub dropped: AtomicU64,
     /// Bytes of records callers asked to store.
@@ -213,6 +217,7 @@ impl SegmentStore {
             segment_bytes: segment_bytes.max(FRAME_HEADER as u64 + 1),
             index: Mutex::new(Index::default()),
             writer: Mutex::new(None),
+            faults: fault::lookup(dir),
             dropped: AtomicU64::new(0),
             user_bytes: AtomicU64::new(0),
             written_bytes: AtomicU64::new(0),
@@ -321,8 +326,8 @@ impl SegmentStore {
     /// record header: reads check the frame's checksum.
     fn replay(&self, index: &mut Index, n: u64, from: u64, sealed: bool) -> io::Result<()> {
         let path = self.segment_path(n);
-        let mut file = OpenOptions::new().read(true).write(true).open(&path)?;
-        let len = file.metadata()?.len();
+        let mut file = DiskFile::open_rw(&path, self.faults.as_ref())?;
+        let len = file.len()?;
         let mut offset = from;
         file.seek(SeekFrom::Start(offset))?;
         let mut reader = io::BufReader::with_capacity(1 << 20, &mut file);
@@ -450,7 +455,7 @@ impl SegmentStore {
     /// `active` is the writer lock's open file.
     fn append(
         &self,
-        active: &mut Option<(u64, File)>,
+        active: &mut Option<(u64, DiskFile)>,
         kind: u8,
         body: &[u8],
         sync: bool,
@@ -470,16 +475,14 @@ impl SegmentStore {
             if let Some((_, file)) = active.take() {
                 file.sync_data()?;
             }
-            File::create(self.segment_path(next))?;
+            DiskFile::create(&self.segment_path(next), self.faults.as_ref())?;
             self.lock().segments.insert(next, Segment::default());
             (next, 0)
         } else {
             (newest, used)
         };
         if active.as_ref().is_none_or(|(n, _)| *n != segment) {
-            let file = OpenOptions::new()
-                .append(true)
-                .open(self.segment_path(segment))?;
+            let file = DiskFile::append(&self.segment_path(segment), self.faults.as_ref())?;
             *active = Some((segment, file));
         }
         let (_, file) = active.as_mut().expect("opened above");
@@ -607,7 +610,7 @@ impl SegmentStore {
     /// is gone with its segment, short or damaged; `Err` is the disk
     /// failing to read it.
     fn read_frame(&self, loc: &Loc) -> io::Result<Option<Vec<u8>>> {
-        let mut file = match File::open(self.segment_path(loc.segment)) {
+        let mut file = match DiskFile::open(&self.segment_path(loc.segment), self.faults.as_ref()) {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
@@ -811,7 +814,7 @@ impl SegmentStore {
         let bytes = index::encode(&index.map, &index.segments);
         drop(index);
         let temp = self.dir.join(format!("{}.tmp", index::SNAPSHOT));
-        let mut file = File::create(&temp)?;
+        let mut file = DiskFile::create(&temp, self.faults.as_ref())?;
         file.write_all(&bytes)?;
         file.sync_all()?;
         fs::rename(&temp, self.dir.join(index::SNAPSHOT))
@@ -890,6 +893,7 @@ fn index_remove(index: &mut Index, key: &str) -> bool {
 pub(crate) mod tests {
     use super::*;
     use crate::object::tests::object;
+    use std::fs::OpenOptions;
 
     /// A fresh directory under the system temp dir, removed on drop.
     pub(crate) struct TempDir(pub PathBuf);
