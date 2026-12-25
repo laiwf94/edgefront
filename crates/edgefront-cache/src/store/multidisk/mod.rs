@@ -850,16 +850,31 @@ mod tests {
         let mut s = specs(&d, 1 << 30);
         s[3].weight = Some(3 << 30);
         let set = DiskSet::open(&s).unwrap();
+        // The set places every key as a placement over its disks' seeds
+        // and weights does. The share each disk then takes is pinned in
+        // place.rs (`weights_1_1_1_3_hold_within_3_percent`): a disk's seed
+        // is its path's hash, and these temporary paths change with every
+        // run, so a share asserted here would vary run to run (#286).
+        let reference = Placement::new(
+            s.iter()
+                .map(|spec| place::Member {
+                    seed: place::seed_of(&spec.path),
+                    weight: spec.effective_weight(),
+                })
+                .collect(),
+        );
+        assert_eq!(
+            set.disks().iter().map(|d| d.weight()).collect::<Vec<_>>(),
+            [1 << 30, 1 << 30, 1 << 30, 3 << 30]
+        );
         let mut counts = [0usize; 4];
-        let n = 60_000;
-        for i in 0..n {
-            counts[set.place(&format!("h/object-{i}"))] += 1;
+        for i in 0..60_000 {
+            let key = format!("h/object-{i}");
+            let d = set.place(&key);
+            assert_eq!(Some(d), reference.place(&key), "{key}");
+            counts[d] += 1;
         }
-        // Weights 1:1:1:3, so a sixth, a sixth, a sixth and a half.
-        for (i, want) in [n / 6, n / 6, n / 6, n / 2].into_iter().enumerate() {
-            let off = counts[i].abs_diff(want) as f64 / want as f64;
-            assert!(off < 0.03, "disk {i}: {} of {want}", counts[i]);
-        }
+        assert!(counts.iter().all(|&c| c > 0), "{counts:?}");
     }
 
     #[test]

@@ -233,6 +233,23 @@ mod tests {
     const PINNED: [usize; 8] = [0, 3, 3, 0, 3, 2, 3, 3];
 
     #[test]
+    fn weights_1_1_1_3_hold_within_3_percent() {
+        // Pinned seeds (fixed paths), so this holds on every run: 60,000
+        // keys over weights 1:1:1:3 land a sixth, a sixth, a sixth and a
+        // half, each within 3%.
+        let p = Placement::new(members(&[1, 1, 1, 3]));
+        let mut counts = [0usize; 4];
+        let n = 60_000;
+        for i in 0..n {
+            counts[p.place(&format!("h/object-{i}")).unwrap()] += 1;
+        }
+        for (i, want) in [n / 6, n / 6, n / 6, n / 2].into_iter().enumerate() {
+            let off = counts[i].abs_diff(want) as f64 / want as f64;
+            assert!(off < 0.03, "disk {i}: {} of {want}", counts[i]);
+        }
+    }
+
+    #[test]
     fn nothing_to_place_on() {
         let p = Placement::new(Vec::new());
         assert_eq!(p.place("h/a"), None);
