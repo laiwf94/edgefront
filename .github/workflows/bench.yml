@@ -192,6 +192,70 @@ jobs:
           name: bench-rls
           path: target/bench/rls
 
+  # The Redis front end (crates/edgefront-bench/scenarios/resp.toml, limiter
+  # week 11): `edgefront rls --redis` against Redis 7 with redis-cell, both
+  # loaded by redis-benchmark with 16 commands pipelined on 64 connections,
+  # five rounds of CL.THROTTLE and INCR. The server gets CPUs 0-1 and
+  # redis-benchmark 2-3 of the runner's four. redis-cell is its v0.4.0
+  # release for x86_64 Linux, pinned by the tarball's SHA-256, so Redis
+  # answers CL.THROTTLE too. Every target answers every command, and the
+  # report and results are printed and uploaded (docs/benchmarks/resp.md).
+  resp:
+    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      REDIS_CELL_VERSION: v0.4.0
+      REDIS_CELL_SHA256: f86380f692c3852502e7c8924915a3424a4614ba01d7feec4cbc3c1faf22fb28
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      # nasm assembles rav1e's x86 code for the AVIF encoder (#102);
+      # redis-server brings redis-benchmark with it (redis-tools).
+      - name: Install nasm and Redis
+        run: sudo apt-get update -q && sudo apt-get install -y -q nasm redis-server
+      - uses: Swatinem/rust-cache@v2
+      - name: Build edgefront and the harness
+        run: cargo build --release --locked --bin edgefront --bin edgefront-bench
+      - name: redis-cell, pinned by SHA-256
+        run: |
+          tarball="redis-cell-$REDIS_CELL_VERSION-x86_64-unknown-linux-gnu.tar.gz"
+          mkdir -p "$RUNNER_TEMP/redis-cell"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/redis-cell/$tarball" \
+            "https://github.com/brandur/redis-cell/releases/download/$REDIS_CELL_VERSION/$tarball"
+          echo "$REDIS_CELL_SHA256  $RUNNER_TEMP/redis-cell/$tarball" | sha256sum -c -
+          tar xzf "$RUNNER_TEMP/redis-cell/$tarball" -C "$RUNNER_TEMP/redis-cell" libredis_cell.so
+          echo "REDIS_CELL=$RUNNER_TEMP/redis-cell/libredis_cell.so" >> "$GITHUB_ENV"
+      - name: CL.THROTTLE and INCR against edgefront and Redis with redis-cell
+        run: |
+          mkdir -p target/bench/resp
+          redis-server --version | tee target/bench/resp/redis-version.txt
+          sed -n 's/^model name[[:space:]]*: //p' /proc/cpuinfo | head -1 | tee target/bench/resp/cpu.txt
+          target/release/edgefront-bench resp --scenario crates/edgefront-bench/scenarios/resp.toml \
+            --edgefront target/release/edgefront \
+            --redis-server "$(command -v redis-server)" --redis-cell "$REDIS_CELL" \
+            --redis-benchmark "$(command -v redis-benchmark)" \
+            --server-cpus 0-1 --client-cpus 2-3 \
+            --json target/bench/resp/results.json > target/bench/resp/report.md
+      # Four rows (two targets by two commands), each from all five rounds,
+      # and Redis's CL.THROTTLE among them: redis-cell was loaded and
+      # answered.
+      - name: Every target answered every command
+        run: |
+          cat target/bench/resp/report.md
+          cat target/bench/resp/report.md >> "$GITHUB_STEP_SUMMARY"
+          jq -e '(.summary | length) == 4
+                 and all(.summary[]; .runs == 5 and .rps > 0)
+                 and all(.points[]; .figures != null)
+                 and any(.summary[]; .target == "Redis + redis-cell" and .command == "CL.THROTTLE")' \
+            target/bench/resp/results.json >/dev/null \
+            || { jq . target/bench/resp/results.json; exit 1; }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bench-resp
+          path: target/bench/resp
+
   # The regression gate (bench/gates.toml): the gate scenario `runs` (10)
   # times against edgefront on one CPU, judged with a Mann-Whitney U test
   # and the measured tolerances. On a CPU model whose committed samples are
