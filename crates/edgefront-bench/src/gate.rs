@@ -218,7 +218,7 @@ fn metric_of(name: &str) -> Option<Extract> {
         // path gets slower.
         "requests_per_cpu_second" => |r| {
             (r.resources.cpu_seconds > 0.0)
-                .then(|| r.measured.completed as f64 / r.resources.cpu_seconds)
+                .then_some(r.measured.completed as f64 / r.resources.cpu_seconds)
         },
         _ => return None,
     };
