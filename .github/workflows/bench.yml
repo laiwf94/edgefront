@@ -193,12 +193,12 @@ jobs:
           path: target/bench/rls
 
   # The Redis front end (crates/edgefront-bench/scenarios/resp.toml, limiter
-  # week 11): `edgefront rls --redis` against Redis 7 with redis-cell, both
-  # loaded by redis-benchmark with 16 commands pipelined on 64 connections,
-  # five rounds of CL.THROTTLE and INCR. The server gets CPUs 0-1 and
-  # redis-benchmark 2-3 of the runner's four. redis-cell is its v0.4.0
-  # release for x86_64 Linux, pinned by the tarball's SHA-256, so Redis
-  # answers CL.THROTTLE too. Every target answers every command, and the
+  # week 11): `edgefront rls --redis` against the runner's Redis with
+  # redis-cell, both loaded by redis-benchmark with 16 commands pipelined on
+  # 64 connections, five rounds of CL.THROTTLE and INCR. The server gets
+  # CPUs 0-1 and redis-benchmark 2-3 of the runner's four. redis-cell is its
+  # v0.4.0 release for x86_64 Linux, pinned by the tarball's SHA-256, so
+  # Redis answers CL.THROTTLE too. Every target answers every command, and the
   # report and results are printed and uploaded (docs/benchmarks/resp.md).
   resp:
     if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main' && github.event_name == 'push'
