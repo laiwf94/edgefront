@@ -1,0 +1,34 @@
+The second 25 December run (#98), on a fresh 4-vCPU VM (Intel Xeon,
+Linux 6.18, rustc 1.97.0), release build of main at 77f9401, whose proxy
+code is the same as 0ebfcff's (the build of 24 December's 40 rounds). The
+proxy ran on CPUs 0-1 and the harness on 2-3; nothing else ran.
+
+Probes with data/mirroring/2026-12-19/host/probe.toml (six baseline runs
+each) two to thirteen minutes apart from 04:38 to 05:55 UTC, the
+first and the third by scripts/bench-mirroring-pooled.sh itself (stopped,
+exit 3) and the rest by a loop that starts it on a quiet probe
+(watch-1 to watch-13, probes.txt). Twelve were noisy, 25% to 390% apart,
+with baseline p99 from 171 to 1,271 us. watch-13 at 05:55 was quiet (211
+to 235 us, 11% apart), so the runner started:
+
+  OUT=docs/benchmarks/data/mirroring/2026-12-25/second-vm \
+  POOL_WITH=docs/benchmarks/data/mirroring/2026-12-24 SINCE=0ebfcff \
+  scripts/bench-mirroring-pooled.sh
+
+  05:57  probe-1: p99 227 to 249 us, 10% apart, quiet
+  05:57  slow-1: 20 rounds of the slow-shadow scenario
+  06:35  probe-2: p99 184 to 296 us, 61% apart, noisy: stopped, exit 3
+
+The host turned noisy during slow-1: its own baseline p99 ranged from
+206 to 362 us across the rounds (76% apart, against 118 to 180 us on 24
+December), and the probe after it was noisy. So slow-1 is not pooled and
+no fast-shadow set ran. For the record only:
+
+  slow-1/alone.md            the set by itself: -4.1% at 10%
+                             (-10.5% to +1.8%), -0.8% at 100%
+                             (-11.8% to +7.0%)
+  slow-1/pooled-if-counted.md  with 24 December's two slow sets, 60
+                             rounds: +0.5% (-2.9% to +2.3%) and +0.1%
+                             (-3.1% to +2.6%), still past +2%
+
+The published intervals stay 24 December's.
