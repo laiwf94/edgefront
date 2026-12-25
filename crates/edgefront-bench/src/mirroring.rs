@@ -598,6 +598,159 @@ pub fn summarize(s: &Scenario, points: &[Point]) -> Vec<Summary> {
         .collect()
 }
 
+/// One mirrored mode against the baseline over several sets of rounds
+/// pooled as one sample: what `edgefront-bench mirroring-pool` prints.
+/// Each round pairs with the baseline of the same round in its own set, so
+/// sets taken at different times on the same build and host add rounds
+/// without mixing their hosts' drift.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Pooled {
+    pub mode: String,
+    /// The sets that had rounds of this mode, and the rounds paired.
+    pub sets: usize,
+    pub rounds: usize,
+    /// The lowest and highest baseline p99 of the paired rounds.
+    pub baseline_p99_us: (f64, f64),
+    /// The median of the rounds' p99 changes in percent, and its
+    /// distribution-free interval ([`median_ci`] at 95%).
+    pub p99_change_pct_median: f64,
+    pub p99_change_pct_ci: Option<(f64, f64, f64)>,
+    /// Rounds where the mode's p99 was below its baseline's.
+    pub better: usize,
+    /// The median change in the proxy's CPU per request in microseconds,
+    /// and its interval, over the rounds where both runs report it.
+    pub cpu_change_us_median: Option<f64>,
+    pub cpu_change_us_ci: Option<(f64, f64, f64)>,
+}
+
+impl Pooled {
+    /// Whether the interval's upper bound is at most `bound` percent:
+    /// `None` without an interval, too few rounds to say.
+    pub fn within(&self, bound: f64) -> Option<bool> {
+        self.p99_change_pct_ci.map(|(_, hi, _)| hi <= bound)
+    }
+}
+
+/// Every mode but `base` of `sets`, each against `base` over the rounds of
+/// every set ([`Pooled`]), in the order the modes first appear. The sets
+/// must be runs of one scenario, so a set of another is refused, as is a
+/// set without the baseline.
+pub fn pool(sets: &[Report], base: &str) -> Result<Vec<Pooled>, String> {
+    let first = sets.first().ok_or("no sets to pool")?;
+    let mut modes: Vec<&str> = Vec::new();
+    for (i, set) in sets.iter().enumerate() {
+        if set.scenario != first.scenario {
+            return Err(format!(
+                "set {} is of scenario {:?}, not {:?}: pool the sets of one scenario",
+                i + 1,
+                set.scenario,
+                first.scenario
+            ));
+        }
+        if !set.points.iter().any(|p| p.mode == base) {
+            return Err(format!(
+                "set {} has no runs of the baseline {base:?}",
+                i + 1
+            ));
+        }
+        for p in &set.points {
+            if p.mode != base && !modes.contains(&p.mode.as_str()) {
+                modes.push(&p.mode);
+            }
+        }
+    }
+    Ok(modes
+        .into_iter()
+        .map(|mode| {
+            let (mut p99, mut cpu, mut bases, mut used) = (vec![], vec![], vec![], 0);
+            for set in sets {
+                let mut any = false;
+                for p in set.points.iter().filter(|p| p.mode == mode) {
+                    let Some(b) = set
+                        .points
+                        .iter()
+                        .find(|b| b.mode == base && b.round == p.round)
+                    else {
+                        continue;
+                    };
+                    any = true;
+                    bases.push(b.p99_us);
+                    p99.push(change_pct(p.p99_us, b.p99_us));
+                    if let (Some(x), Some(y)) = (p.cpu_us_per_request, b.cpu_us_per_request) {
+                        cpu.push(x - y);
+                    }
+                }
+                used += usize::from(any);
+            }
+            let lowest = bases.iter().copied().reduce(f64::min).unwrap_or(0.0);
+            let highest = bases.iter().copied().reduce(f64::max).unwrap_or(0.0);
+            Pooled {
+                mode: mode.to_owned(),
+                sets: used,
+                rounds: p99.len(),
+                baseline_p99_us: (lowest, highest),
+                p99_change_pct_median: median(p99.clone()),
+                p99_change_pct_ci: median_ci(p99.clone(), 0.95),
+                better: p99.iter().filter(|&&v| v < 0.0).count(),
+                cpu_change_us_median: (!cpu.is_empty()).then(|| median(cpu.clone())),
+                cpu_change_us_ci: median_ci(cpu, 0.95),
+            }
+        })
+        .collect())
+}
+
+/// The pooled modes as a Markdown table, with whether each interval's
+/// upper bound is within `bound` percent.
+pub fn pooled_markdown(pooled: &[Pooled], bound: f64) -> String {
+    let mut out = format!(
+        "| mode | sets | rounds | baseline p99 (us) | median p99 change | interval | better in | proxy CPU change (us per request) | upper bound within {bound:+}% |\n|---|---:|---:|---:|---:|---:|---:|---:|---|\n"
+    );
+    for p in pooled {
+        let interval = match p.p99_change_pct_ci {
+            Some((lo, hi, c)) => format!("{lo:+.1}% to {hi:+.1}% ({:.1}%)", c * 100.0),
+            None => "-".into(),
+        };
+        let cpu = match (p.cpu_change_us_median, p.cpu_change_us_ci) {
+            (Some(m), Some((lo, hi, _))) => format!("{m:+.1} ({lo:+.1} to {hi:+.1})"),
+            (Some(m), None) => format!("{m:+.1}"),
+            (None, _) => "-".into(),
+        };
+        let within = match p.within(bound) {
+            Some(true) => "yes",
+            Some(false) => "no",
+            None => "too few rounds",
+        };
+        out.push_str(&format!(
+            "| {} | {} | {} | {:.0} to {:.0} | {:+.1}% | {} | {} of {} | {cpu} | {within} |\n",
+            p.mode,
+            p.sets,
+            p.rounds,
+            p.baseline_p99_us.0,
+            p.baseline_p99_us.1,
+            p.p99_change_pct_median,
+            interval,
+            p.better,
+            p.rounds,
+        ));
+    }
+    out
+}
+
+/// How quiet a host is, from a probe's runs of one mode: the runs' p99s,
+/// and how far the highest is above the lowest, in percent. `None` when
+/// the probe has no runs of `mode`.
+pub fn spread(report: &Report, mode: &str) -> Option<(Vec<f64>, f64)> {
+    let p99: Vec<f64> = report
+        .points
+        .iter()
+        .filter(|p| p.mode == mode)
+        .map(|p| p.p99_us)
+        .collect();
+    let lowest = p99.iter().copied().reduce(f64::min)?;
+    let highest = p99.iter().copied().fold(lowest, f64::max);
+    Some((p99, change_pct(highest, lowest)))
+}
+
 impl Report {
     /// The runs, then the summary, as Markdown tables.
     pub fn markdown(&self) -> String {
@@ -864,6 +1017,163 @@ mod tests {
         assert_eq!(median_ci(Vec::new(), 0.95), None);
         assert_eq!(median_ci(vec![3.0], 0.5), None);
         assert_eq!(median_ci(vec![3.0], 0.0), Some((3.0, 3.0, 0.0)));
+    }
+
+    fn set(scenario: &str, points: Vec<Point>) -> Report {
+        Report {
+            scenario: scenario.into(),
+            rate: 1.0,
+            connections: 1,
+            points,
+            summary: vec![],
+        }
+    }
+
+    #[test]
+    fn pooling_pairs_rounds_within_their_own_set() {
+        // Round 0 of each set pairs with its own baseline: 100 against 101
+        // and 200 against 196, never 101 against 200.
+        let a = set(
+            "s",
+            vec![
+                point("off", 0, 100.0, Some(10.0)),
+                point("on", 0, 101.0, Some(12.0)),
+                point("off", 1, 150.0, Some(10.0)),
+                point("on", 1, 153.0, None),
+                point("other", 0, 90.0, None),
+            ],
+        );
+        let b = set(
+            "s",
+            vec![
+                point("on", 0, 196.0, Some(13.0)),
+                point("off", 0, 200.0, Some(10.0)),
+                // No baseline in round 5: not paired.
+                point("on", 5, 1.0, Some(1.0)),
+            ],
+        );
+        let pooled = pool(&[a.clone(), b.clone()], "off").unwrap();
+        assert_eq!(
+            pooled.iter().map(|p| p.mode.as_str()).collect::<Vec<_>>(),
+            ["on", "other"]
+        );
+        let on = &pooled[0];
+        assert_eq!((on.sets, on.rounds, on.better), (2, 3, 1));
+        assert_eq!(on.baseline_p99_us, (100.0, 200.0));
+        assert!((on.p99_change_pct_median - 1.0).abs() < 1e-9, "{on:?}");
+        assert_eq!(on.p99_change_pct_ci, None);
+        assert_eq!(on.within(2.0), None);
+        assert_eq!(on.cpu_change_us_median, Some(2.5));
+        let other = &pooled[1];
+        assert_eq!((other.sets, other.rounds), (1, 1));
+        assert!((other.p99_change_pct_median + 10.0).abs() < 1e-9);
+        assert_eq!(other.cpu_change_us_median, None);
+        let md = pooled_markdown(&pooled, 2.0);
+        assert!(
+            md.contains("| on | 2 | 3 | 100 to 200 | +1.0% | - | 1 of 3 | +2.5 | too few rounds |"),
+            "{md}"
+        );
+        assert!(
+            md.contains("| other | 1 | 1 | 100 to 100 | -10.0% | - | 1 of 1 | - |"),
+            "{md}"
+        );
+
+        // Six rounds reach an interval, and the bound is judged on it.
+        let six = set(
+            "s",
+            (0..6)
+                .flat_map(|r| {
+                    let base = 100.0 + r as f64;
+                    [
+                        point("off", r, base, None),
+                        point("on", r, base * 1.01, None),
+                    ]
+                })
+                .collect(),
+        );
+        let p = &pool(&[six], "off").unwrap()[0];
+        let (lo, hi, c) = p.p99_change_pct_ci.unwrap();
+        assert!((lo - 1.0).abs() < 1e-9 && (hi - 1.0).abs() < 1e-9, "{p:?}");
+        assert!(c > 0.95);
+        assert_eq!(p.within(2.0), Some(true));
+        assert_eq!(p.within(0.5), Some(false));
+        let md = pooled_markdown(std::slice::from_ref(p), 0.5);
+        assert!(md.contains("+1.0% to +1.0% (96.9%)"), "{md}");
+        assert!(md.ends_with("| no |\n"), "{md}");
+        assert!(pooled_markdown(std::slice::from_ref(p), 2.0).ends_with("| yes |\n"));
+
+        // Refused: nothing to pool, another scenario, no baseline.
+        assert!(pool(&[], "off").unwrap_err().contains("no sets"));
+        let err = pool(&[a.clone(), set("t", b.points.clone())], "off").unwrap_err();
+        assert!(err.contains("set 2 is of scenario \"t\""), "{err}");
+        let err = pool(&[a, set("s", vec![point("on", 0, 1.0, None)])], "off").unwrap_err();
+        assert!(err.contains("set 2 has no runs of the baseline"), "{err}");
+    }
+
+    /// The 24 December sets, pooled as docs/benchmarks/mirroring.md
+    /// publishes them (data/mirroring/2026-12-24/runs.txt, from pooled.py).
+    #[test]
+    fn pooling_reproduces_the_published_24_december_numbers() {
+        let read = |dir: &str| -> Report {
+            let path = format!(
+                "{}/../../docs/benchmarks/data/mirroring/2026-12-24/{dir}/mirroring.json",
+                env!("CARGO_MANIFEST_DIR")
+            );
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap()
+        };
+        let round1 = |v: f64| (v * 10.0).round() / 10.0;
+        let check = |dirs: [&str; 2], want: [(&str, f64, f64, f64, f64); 2]| {
+            let pooled = pool(&dirs.map(read), "no mirror").unwrap();
+            assert_eq!(pooled.len(), 2);
+            for (p, (mode, median, lo, hi, cpu)) in pooled.iter().zip(want) {
+                let (l, h, c) = p.p99_change_pct_ci.unwrap();
+                assert_eq!(p.mode, mode);
+                assert_eq!((p.sets, p.rounds), (2, 40));
+                assert!((c - 0.961_5).abs() < 1e-3, "{c}");
+                assert_eq!(
+                    [
+                        p.p99_change_pct_median,
+                        l,
+                        h,
+                        p.cpu_change_us_median.unwrap()
+                    ]
+                    .map(round1),
+                    [median, lo, hi, cpu],
+                    "{mode}"
+                );
+            }
+        };
+        check(
+            ["slow", "slow-2"],
+            [
+                ("slow shadow, 10%", 1.5, -0.8, 3.0, 0.7),
+                ("slow shadow, 100%", 0.1, -3.1, 2.5, 0.2),
+            ],
+        );
+        check(
+            ["fast", "fast-2"],
+            [
+                ("fast shadow, 10%", -2.7, -5.1, 0.4, 1.1),
+                ("fast shadow, 100%", -0.3, -3.2, 2.5, 11.5),
+            ],
+        );
+    }
+
+    #[test]
+    fn a_probe_spread_is_the_highest_p99_over_the_lowest() {
+        let probe = set(
+            "probe",
+            vec![
+                point("no mirror", 0, 130.0, None),
+                point("no mirror", 1, 149.5, None),
+                point("no mirror", 2, 140.0, None),
+                point("other", 0, 900.0, None),
+            ],
+        );
+        let (p99, pct) = spread(&probe, "no mirror").unwrap();
+        assert_eq!(p99, [130.0, 149.5, 140.0]);
+        assert!((pct - 15.0).abs() < 1e-9, "{pct}");
+        assert_eq!(spread(&probe, "missing"), None);
     }
 
     #[test]

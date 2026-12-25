@@ -1,0 +1,28 @@
+The 25 December run (#98), on a 4-vCPU VM (Intel Xeon @ 2.10GHz, Linux
+6.18, rustc 1.97.0), release build of main at e7dd893, whose proxy code is
+the same as 0ebfcff's, the build of 24 December's 40 rounds. The proxy ran
+on CPUs 0-1 and the harness on 2-3.
+
+Three probes by hand with data/mirroring/2026-12-19/host/probe.toml (six
+baseline runs each, 15 s measured), before the runner existed in its
+final form:
+
+  02:56 UTC  p99 1185, 1149, 1257, 1493, 1232, 2052 us (79% apart)
+  02:59      p99 1416, 1419, 1184, 1648, 1576, 1519 us (39% apart)
+  03:01      p99 1612, 1386, 1487, 1052, 1539, 2429 us (131% apart)
+
+Then the runner, which probes first and stops on a noisy host:
+
+  OUT=docs/benchmarks/data/mirroring/2026-12-25 \
+  POOL_WITH=docs/benchmarks/data/mirroring/2026-12-24 SINCE=0ebfcff \
+  scripts/bench-mirroring-pooled.sh
+
+  03:18      p99 1818, 1278, 1056, 934, 700, 794 us (160% apart): stopped,
+             exit 3 (probe-1/, probes.txt, runs.txt)
+
+One more probe by hand after the local gate, with nothing else running:
+
+  04:15      p99 1244, 1084, 939, 1526, 1236, 1202 us (62% apart)
+
+The baselines are seven to ten times 24 December's (121 to 165 us) on a
+host otherwise idle, so no 20-round set ran and nothing new is pooled.

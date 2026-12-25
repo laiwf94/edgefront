@@ -52,6 +52,16 @@
 //!     mirroring to a slow shadow, the modes taking turns; prints Markdown
 //!     tables of every run and the summary. --proxy-cpus runs the proxy
 //!     under `taskset -c LIST`. See [`crate::mirroring`].
+//! edgefront-bench mirroring-pool [--baseline NAME] [--bound PCT] [--json FILE] FILE...
+//!     Pools the rounds of several `mirroring --json` sets of one scenario
+//!     and prints each mirrored mode's median p99 change against the
+//!     baseline of its own round, with the interval of that median; with
+//!     --bound, fails unless every interval's upper bound is at most PCT
+//!     percent. See [`crate::mirroring::pool`].
+//! edgefront-bench mirroring-quiet --max-spread PCT [--baseline NAME] FILE
+//!     Whether a host probe (a `mirroring --json` run of only the
+//!     baseline) is quiet: fails when its highest p99 is more than PCT
+//!     percent above its lowest.
 //! edgefront-bench resp --scenario FILE --redis-benchmark BIN [--edgefront BIN]
 //!                      [--redis-server BIN [--redis-cell MODULE]] [--runs N]
 //!                      [--server-cpus LIST] [--client-cpus LIST] [--json FILE]
@@ -92,6 +102,8 @@ pub const USAGE: &str = "usage: edgefront-bench run --scenario FILE... --targets
        edgefront-bench l4 --scenario FILE [--pacerd BIN] [--edgefront BIN] [--json FILE]
        edgefront-bench memory --keys N [--diffdrive BIN] [--difftest BIN] [--json FILE]
        edgefront-bench mirroring --scenario FILE --edgefront BIN [--proxy-cpus LIST] [--json FILE]
+       edgefront-bench mirroring-pool [--baseline NAME] [--bound PCT] [--json FILE] FILE...
+       edgefront-bench mirroring-quiet --max-spread PCT [--baseline NAME] FILE
        edgefront-bench resp --scenario FILE --redis-benchmark BIN [--edgefront BIN] [--redis-server BIN [--redis-cell MODULE]] [--runs N] [--server-cpus LIST] [--client-cpus LIST] [--json FILE]
        edgefront-bench overload --scenario FILE [--json FILE]
        edgefront-bench http-limits --scenario FILE --limits FILE [--host HOST] [--result FILE]... [--json FILE]
@@ -208,6 +220,8 @@ pub fn run(args: &[String]) -> Result<(), Failure> {
         "http-limits" => http_limits(rest),
         "overload" => overload(rest),
         "mirroring" => mirroring(rest),
+        "mirroring-pool" => mirroring_pool(rest),
+        "mirroring-quiet" => mirroring_quiet(rest),
         "resp" => resp(rest),
         "memory" => memory(rest),
         "--help" | "help" => {
@@ -769,6 +783,86 @@ fn mirroring(args: &[String]) -> Result<(), Failure> {
     write_json(flags.one("json")?, &report)
 }
 
+/// The baseline mode's name in the mirroring scenarios.
+const NO_MIRROR: &str = "no mirror";
+
+fn percent(flags: &Flags, name: &str) -> Result<Option<f64>, Failure> {
+    flags
+        .one(name)?
+        .map(|v| {
+            v.trim_end_matches('%')
+                .parse::<f64>()
+                .ok()
+                .filter(|p| p.is_finite())
+                .ok_or_else(|| usage(format!("--{name} must be a percentage, not {v:?}")))
+        })
+        .transpose()
+}
+
+fn read_mirroring(path: &str) -> Result<crate::mirroring::Report, Failure> {
+    serde_json::from_str(&read_text(path)?).map_err(|e| failed(format!("{path}: {e}")))
+}
+
+fn mirroring_pool(args: &[String]) -> Result<(), Failure> {
+    let flags = Flags::parse(args, &["baseline", "bound", "json"], &[])?;
+    if flags.positional.is_empty() {
+        return Err(usage("mirroring-pool needs at least one mirroring.json"));
+    }
+    let base = flags.one("baseline")?.unwrap_or(NO_MIRROR);
+    let bound = percent(&flags, "bound")?;
+    let sets = flags
+        .positional
+        .iter()
+        .map(|p| read_mirroring(p))
+        .collect::<Result<Vec<_>, _>>()?;
+    let pooled = crate::mirroring::pool(&sets, base).map_err(failed)?;
+    print!(
+        "{}",
+        crate::mirroring::pooled_markdown(&pooled, bound.unwrap_or(2.0))
+    );
+    write_json(flags.one("json")?, &pooled)?;
+    let Some(bound) = bound else {
+        return Ok(());
+    };
+    let past: Vec<&str> = pooled
+        .iter()
+        .filter(|p| p.within(bound) != Some(true))
+        .map(|p| p.mode.as_str())
+        .collect();
+    if past.is_empty() {
+        Ok(())
+    } else {
+        Err(failed(format!(
+            "upper bound not within {bound:+}%: {}",
+            past.join("; ")
+        )))
+    }
+}
+
+fn mirroring_quiet(args: &[String]) -> Result<(), Failure> {
+    let flags = Flags::parse(args, &["baseline", "max-spread"], &[])?;
+    let [path] = flags.positional.as_slice() else {
+        return Err(usage("mirroring-quiet needs one probe's mirroring.json"));
+    };
+    let base = flags.one("baseline")?.unwrap_or(NO_MIRROR);
+    let max = percent(&flags, "max-spread")?.ok_or_else(|| usage("--max-spread is required"))?;
+    let (p99, pct) = crate::mirroring::spread(&read_mirroring(path)?, base)
+        .ok_or_else(|| failed(format!("{path}: no runs of {base:?}")))?;
+    let list: Vec<String> = p99.iter().map(|v| format!("{v:.0}")).collect();
+    let verdict = if pct <= max { "quiet" } else { "noisy" };
+    println!(
+        "{path}: p99 {} us, {pct:.0}% apart: {verdict} (at most {max}%)",
+        list.join(", ")
+    );
+    if pct <= max {
+        Ok(())
+    } else {
+        Err(failed(format!(
+            "{path}: the host is noisy, p99 {pct:.0}% apart"
+        )))
+    }
+}
+
 fn resp(args: &[String]) -> Result<(), Failure> {
     let flags = Flags::parse(
         args,
@@ -916,6 +1010,91 @@ mod tests {
         }
         assert_eq!(failed("x").code(), ExitCode::from(1));
         run(&strings(&["--help"])).unwrap();
+    }
+
+    #[test]
+    fn mirroring_pool_and_quiet_read_sets_and_judge_them() {
+        let dir = scratch("mirroring-pool");
+        let data = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../docs/benchmarks/data/mirroring/2026-12-24"
+        );
+        let slow = [
+            format!("{data}/slow/mirroring.json"),
+            format!("{data}/slow-2/mirroring.json"),
+        ];
+        let fast = format!("{data}/fast/mirroring.json");
+        let out = dir.join("pooled.json");
+        let s = |v: &str| v.to_owned();
+        // 24 December's slow shadow: upper bounds +3.001% (10%) and +2.54% (100%).
+        let mut args = vec![s("mirroring-pool"), s("--json"), out.display().to_string()];
+        args.extend(slow.iter().cloned());
+        run(&args).unwrap();
+        let pooled: Vec<crate::mirroring::Pooled> =
+            serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+        assert_eq!(pooled.len(), 2);
+        assert_eq!(pooled[0].rounds, 40);
+        args.extend([s("--bound"), s("3.0%")]);
+        let err = run(&args).unwrap_err();
+        assert!(
+            matches!(&err, Failure::Failed(m) if m.ends_with("not within +3%: slow shadow, 10%")),
+            "{err:?}"
+        );
+        args.pop();
+        args.push(s("3.5"));
+        run(&args).unwrap();
+        // Sets of two scenarios, a set that is not JSON, a missing file.
+        let err = run(&strings(&["mirroring-pool", &slow[0], &fast])).unwrap_err();
+        assert!(
+            matches!(&err, Failure::Failed(m) if m.contains("scenario")),
+            "{err:?}"
+        );
+        let junk = dir.join("junk.json");
+        std::fs::write(&junk, "{}").unwrap();
+        let junk = junk.display().to_string();
+        assert!(matches!(
+            run(&strings(&["mirroring-pool", &junk])),
+            Err(Failure::Failed(_))
+        ));
+        assert!(matches!(
+            run(&strings(&["mirroring-pool", "/nonexistent.json"])),
+            Err(Failure::Failed(_))
+        ));
+
+        // 24 December's third probe, 131 to 149 us: quiet at 15%, not at 10%.
+        let probe = format!("{data}/probe-3.json");
+        run(&strings(&["mirroring-quiet", "--max-spread", "15", &probe])).unwrap();
+        let err = run(&strings(&["mirroring-quiet", "--max-spread", "10", &probe])).unwrap_err();
+        assert!(
+            matches!(&err, Failure::Failed(m) if m.contains("noisy")),
+            "{err:?}"
+        );
+        let err = run(&strings(&[
+            "mirroring-quiet",
+            "--max-spread",
+            "15",
+            "--baseline",
+            "nothing",
+            &probe,
+        ]))
+        .unwrap_err();
+        assert!(
+            matches!(&err, Failure::Failed(m) if m.contains("no runs")),
+            "{err:?}"
+        );
+
+        for args in [
+            vec!["mirroring-pool"],
+            vec!["mirroring-pool", "--bound", "two", &probe],
+            vec!["mirroring-pool", "--bound", "inf", &probe],
+            vec!["mirroring-quiet", &probe],
+            vec!["mirroring-quiet", "--max-spread", "15"],
+            vec!["mirroring-quiet", "--max-spread", "15", &probe, &probe],
+        ] {
+            let err = run(&strings(&args)).unwrap_err();
+            assert!(matches!(err, Failure::Usage(_)), "{args:?}: {err:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
