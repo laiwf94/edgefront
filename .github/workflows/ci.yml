@@ -218,6 +218,8 @@ jobs:
         run: examples/images.sh
       - name: Eviction demo (cache_sim on two small public traces)
         run: examples/cache-sim.sh
+      - name: Multi-disk demo (a disk fails, comes back and a fifth is added under load)
+        run: examples/multidisk.sh
 
   # steer's failover drill against edgefront: 100.00% of requests in all
   # four phases with the resilience features on, and every fault showing
