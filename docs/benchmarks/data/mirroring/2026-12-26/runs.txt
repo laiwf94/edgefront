@@ -1,0 +1,6 @@
+2026-12-26T02:53:24Z d5c4c79 proxy 0-1, harness 2-3
+02:53 docs/benchmarks/data/mirroring/2026-12-26/probe-1: docs/benchmarks/data/mirroring/2026-12-19/host/probe.toml
+02:55 stopped: the host is noisy
+02:58 watch-1 quiet: starting the runner
+03:20 watch-6 quiet: starting the runner
+03:22 run-1 exit 3
