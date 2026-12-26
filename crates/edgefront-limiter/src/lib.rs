@@ -12,6 +12,7 @@ pub mod cidr;
 pub mod class;
 pub mod client_addr;
 pub mod clock;
+pub mod cluster;
 pub mod config;
 pub mod conn;
 #[cfg(feature = "http")]

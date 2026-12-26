@@ -8,7 +8,10 @@ description = "Lock-free rate limiting primitives for edgefront, ported from lib
 publish = false
 
 [features]
-default = ["http", "service"]
+default = ["cluster", "http", "service"]
+# Cluster limits' ring built from edgefront-core's SWIM membership
+# (`cluster::ring::Ring::from_members`).
+cluster = ["dep:edgefront-core"]
 # The HTTP limiter layer for the proxy pipeline (`http` module). Without it
 # the crate is the algorithms alone, depending only on serde.
 http = ["dep:edgefront-core", "dep:edgefront-proxy", "dep:http", "dep:tokio", "dep:tracing"]
