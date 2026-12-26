@@ -915,9 +915,29 @@ mod tests {
         let set = DiskSet::open(&specs(&d, 1 << 20)).unwrap();
         let red = entry("red", "r");
         let blue = entry("blue", "b");
-        for i in 0..40 {
-            let e = if i % 2 == 0 { &red } else { &blue };
-            assert!(set.put(&k(&format!("h/{i}")), e).unwrap());
+        // 20 red and 20 blue keys, with at least one red key on every disk
+        // whatever placement this run's directories give (#281): the first
+        // key placed on a disk without a red key is red, and otherwise a
+        // key is red only while enough red keys are left for those disks.
+        let (mut reds, mut blues) = (Vec::new(), Vec::new());
+        let mut red_on = [false; 4];
+        for i in 0.. {
+            if reds.len() == 20 && blues.len() == 20 {
+                break;
+            }
+            let key = k(&format!("h/{i}"));
+            let d = set.place(&key);
+            let lacking = red_on.iter().filter(|&&on| !on).count();
+            let is_red = reds.len() < 20
+                && (!red_on[d] || ((i % 2 == 0 || blues.len() == 20) && reds.len() + lacking < 20));
+            if is_red {
+                assert!(set.put(&key, &red).unwrap());
+                red_on[d] = true;
+                reds.push(key);
+            } else if blues.len() < 20 {
+                assert!(set.put(&key, &blue).unwrap());
+                blues.push(key);
+            }
         }
         assert!(
             set.disks()
@@ -928,7 +948,8 @@ mod tests {
         assert_eq!(set.purge_tag("red"), 0);
         assert_eq!(set.len(), 20);
         assert_eq!(set.front_len(), 20);
-        assert!(set.contains("h/1") && !set.contains("h/0"));
+        assert!(blues.iter().all(|key| set.contains(key)));
+        assert!(reds.iter().all(|key| !set.contains(key)));
     }
 
     #[test]
