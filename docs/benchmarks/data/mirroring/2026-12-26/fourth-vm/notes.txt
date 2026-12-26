@@ -1,0 +1,29 @@
+The later 26 December run (#98), on a fresh 4-vCPU VM (Intel Xeon @
+2.30GHz, the model of 24 December's host, Linux 6.18, rustc 1.100.1),
+release build of main at c086337, whose proxy code is the same as
+0ebfcff's (`git diff 0ebfcff` over the proxy, its config crate, the binary
+and Cargo.lock is empty). The proxy ran on CPUs 0-1 and the harness on
+2-3; nothing else ran.
+
+watch.sh probed the host with data/mirroring/2026-12-19/host/probe.toml
+(six baseline runs) from 04:38 to 06:02 UTC, and on each quiet probe
+(at most 15% apart) started scripts/bench-mirroring-pooled.sh with
+POOL_WITH=data/mirroring/2026-12-24, SINCE=0ebfcff and MAX_SETS=3 as
+run-N. Its probes are in watch.txt, the runs in watch-runs.txt, each
+runner's own in run-N/.
+
+  41 probes: watch-1 to watch-36, and run-0 to run-4's first probe
+  5 quiet: watch-3 (04:42, 13%), watch-6 (04:51, 15%), watch-12 (05:05,
+    13%), watch-13 (05:10, 13%), watch-14 (05:14, 12%)
+  each runner's first probe, at once after: 17%, 63%, 195%, 23%, 173%
+    apart, so each stopped (exit 3) before any set
+  the other 31 probes: 15% to 155% apart
+
+The host was as fast as 24 December's: over the 246 rounds the baseline
+p99 was 127 to 394 us, median 155 us, nine in ten at or under 185 us. It
+was not as steady within a probe: 20 of 41 probes were within 26% (24
+December's four probes were 14%, 16%, 21% and 26% apart, so three of the
+four would not pass the script's 15%), and most of the rest had one or
+two rounds stalled to 200 to 394 us.
+
+Nothing new is pooled; the published intervals stay 24 December's.

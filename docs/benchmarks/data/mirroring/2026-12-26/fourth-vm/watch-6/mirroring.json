@@ -1,0 +1,110 @@
+{
+  "scenario": "probe",
+  "rate": 5000.0,
+  "connections": 64,
+  "points": [
+    {
+      "mode": "no mirror",
+      "round": 0,
+      "scheduled": 75000,
+      "completed": 75000,
+      "failed": 0,
+      "p50_us": 95.871,
+      "p99_us": 133.887,
+      "p999_us": 335.103,
+      "max_us": 3176.423,
+      "copies_per_request": 0.0,
+      "cpu_us_per_request": 66.53333333333333,
+      "peak_rss_kib": 17528
+    },
+    {
+      "mode": "no mirror",
+      "round": 1,
+      "scheduled": 75000,
+      "completed": 75000,
+      "failed": 0,
+      "p50_us": 96.447,
+      "p99_us": 141.311,
+      "p999_us": 262.911,
+      "max_us": 652.502,
+      "copies_per_request": 0.0,
+      "cpu_us_per_request": 68.00000000000001,
+      "peak_rss_kib": 17788
+    },
+    {
+      "mode": "no mirror",
+      "round": 2,
+      "scheduled": 75000,
+      "completed": 75000,
+      "failed": 0,
+      "p50_us": 103.231,
+      "p99_us": 141.055,
+      "p999_us": 176.511,
+      "max_us": 613.962,
+      "copies_per_request": 0.0,
+      "cpu_us_per_request": 70.0,
+      "peak_rss_kib": 17408
+    },
+    {
+      "mode": "no mirror",
+      "round": 3,
+      "scheduled": 75000,
+      "completed": 75000,
+      "failed": 0,
+      "p50_us": 99.455,
+      "p99_us": 153.471,
+      "p999_us": 621.567,
+      "max_us": 2947.558,
+      "copies_per_request": 0.0,
+      "cpu_us_per_request": 71.86666666666666,
+      "peak_rss_kib": 17320
+    },
+    {
+      "mode": "no mirror",
+      "round": 4,
+      "scheduled": 75000,
+      "completed": 75000,
+      "failed": 0,
+      "p50_us": 99.647,
+      "p99_us": 143.615,
+      "p999_us": 332.287,
+      "max_us": 2749.203,
+      "copies_per_request": 0.0,
+      "cpu_us_per_request": 72.26666666666667,
+      "peak_rss_kib": 17464
+    },
+    {
+      "mode": "no mirror",
+      "round": 5,
+      "scheduled": 75000,
+      "completed": 75000,
+      "failed": 0,
+      "p50_us": 99.903,
+      "p99_us": 146.559,
+      "p999_us": 259.839,
+      "max_us": 1732.927,
+      "copies_per_request": 0.0,
+      "cpu_us_per_request": 71.06666666666666,
+      "peak_rss_kib": 17828
+    }
+  ],
+  "summary": [
+    {
+      "mode": "no mirror",
+      "median_p50_us": 99.551,
+      "median_p99_us": 142.46300000000002,
+      "median_p999_us": 297.599,
+      "median_cpu_us_per_request": 70.53333333333333,
+      "p99_change_pct_median": 0.0,
+      "p99_change_pct_min": 0.0,
+      "p99_change_pct_max": 0.0,
+      "median_p99_change_pct": 0.0,
+      "p99_change_pct_ci": [
+        0.0,
+        0.0,
+        0.96875
+      ],
+      "median_copies_per_request": 0.0
+    }
+  ]
+}
