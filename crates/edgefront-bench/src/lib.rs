@@ -40,10 +40,14 @@
 //!   service decides before it is loaded.
 //! - [`resp`]: the Redis front end and Redis under `redis-benchmark`,
 //!   pipelined (`scenarios/resp.toml`).
+//! - [`diskread`]: a cache node's disk read throughput with every hit
+//!   read from its disks, and the scaling from one disk to several
+//!   (`bench/disk-read.sh`).
 //! - [`cli`]: the `edgefront-bench` command line.
 
 pub mod cli;
 pub mod client;
+pub mod diskread;
 pub mod gate;
 pub mod histogram;
 pub mod httplimits;

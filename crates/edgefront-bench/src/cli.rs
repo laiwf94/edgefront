@@ -72,6 +72,18 @@
 //! edgefront-bench overload --scenario FILE [--json FILE]
 //!     Overload mode under synthetic CPU saturation, in process: the good
 //!     clients' p50 and p99 and both kinds' goodput, with it off and on.
+//! edgefront-bench disk-fill --target HOST:PORT --objects N --size BYTES [--json FILE]
+//!     Asks a cache node for /obj/<size>/d1 to d<N> once each, in order,
+//!     on one connection, so it stores them; prints what it was answered.
+//! edgefront-bench disk-read --target HOST:PORT --objects N --size BYTES --streams N
+//!                           --duration D [--warmup D] [--seed N] [--json FILE]
+//!     Keeps --streams requests for those objects, drawn uniformly, on the
+//!     wire for --duration after --warmup; prints the hit bytes per
+//!     second, requests per second and latency as JSON.
+//! edgefront-bench disk-scaling --one FILE --many FILE --disks N [--min RATIO] [--json FILE]
+//!     The ratio of two disk-read runs' hit bytes per second, one disk
+//!     against N, as a Markdown table; exit 1 below --min. See
+//!     [`crate::diskread`].
 //! edgefront-bench memory --keys N [--diffdrive BIN] [--difftest BIN] [--json FILE]
 //!     Memory per tracked client of libpacer's table (through diffdrive)
 //!     and edgefront-limiter's (through edgefront-difftest); prints a
@@ -100,6 +112,9 @@ pub const USAGE: &str = "usage: edgefront-bench run --scenario FILE... --targets
        edgefront-bench load --scenario FILE [--name NAME] --target HOST:PORT --origin HOST:PORT [--cgroup-root DIR] [--cgroup ID]...
        edgefront-bench limiter --scenario FILE [--c-bench BIN] [--json FILE]
        edgefront-bench l4 --scenario FILE [--pacerd BIN] [--edgefront BIN] [--json FILE]
+       edgefront-bench disk-fill --target HOST:PORT --objects N --size BYTES [--json FILE]
+       edgefront-bench disk-read --target HOST:PORT --objects N --size BYTES --streams N --duration D [--warmup D] [--seed N] [--json FILE]
+       edgefront-bench disk-scaling --one FILE --many FILE --disks N [--min RATIO] [--json FILE]
        edgefront-bench memory --keys N [--diffdrive BIN] [--difftest BIN] [--json FILE]
        edgefront-bench mirroring --scenario FILE --edgefront BIN [--proxy-cpus LIST] [--json FILE]
        edgefront-bench mirroring-pool [--baseline NAME] [--bound PCT] [--json FILE] FILE...
@@ -224,6 +239,9 @@ pub fn run(args: &[String]) -> Result<(), Failure> {
         "mirroring-quiet" => mirroring_quiet(rest),
         "resp" => resp(rest),
         "memory" => memory(rest),
+        "disk-fill" => disk_fill(rest),
+        "disk-read" => disk_read(rest),
+        "disk-scaling" => disk_scaling(rest),
         "--help" | "help" => {
             print!("{USAGE}");
             Ok(())
@@ -863,6 +881,149 @@ fn mirroring_quiet(args: &[String]) -> Result<(), Failure> {
     }
 }
 
+/// A positive whole number flag.
+fn count_flag(flags: &Flags, name: &str) -> Result<u64, Failure> {
+    let text = flags.required(name)?;
+    match text.parse::<u64>() {
+        Ok(n) if n > 0 => Ok(n),
+        _ => Err(usage(format!(
+            "--{name} must be a positive whole number, not {text:?}"
+        ))),
+    }
+}
+
+/// A byte count flag: `65536` or `64KiB`.
+fn size_flag(flags: &Flags, name: &str) -> Result<u64, Failure> {
+    let text = flags.required(name)?;
+    match crate::scenario::parse_size(text) {
+        Some(n) if n > 0 => Ok(n),
+        _ => Err(usage(format!(
+            "--{name} must be a positive byte count, not {text:?}"
+        ))),
+    }
+}
+
+/// A duration flag, or `default` when it is not given.
+fn duration_flag(
+    flags: &Flags,
+    name: &str,
+    default: Option<Duration>,
+) -> Result<Duration, Failure> {
+    match flags.one(name)? {
+        Some(text) => crate::scenario::parse_duration(text).ok_or_else(|| {
+            usage(format!(
+                "--{name} must be a duration such as 20s, not {text:?}"
+            ))
+        }),
+        None => default.ok_or_else(|| usage(format!("--{name} is required"))),
+    }
+}
+
+/// `--target` as a socket address.
+fn target_flag(flags: &Flags) -> Result<std::net::SocketAddr, Failure> {
+    let text = flags.required("target")?;
+    std::net::ToSocketAddrs::to_socket_addrs(text)
+        .ok()
+        .and_then(|mut addrs| addrs.next())
+        .ok_or_else(|| usage(format!("--target {text:?} is not HOST:PORT")))
+}
+
+fn disk_fill(args: &[String]) -> Result<(), Failure> {
+    let flags = Flags::parse(args, &["target", "objects", "size", "json"], &[])?;
+    flags.no_positional()?;
+    let addr = target_flag(&flags)?;
+    let objects = count_flag(&flags, "objects")?;
+    let size = size_flag(&flags, "size")?;
+    let fill = runtime()?
+        .block_on(crate::diskread::fill(
+            addr,
+            objects,
+            size,
+            Duration::from_secs(10),
+        ))
+        .map_err(failed)?;
+    println!(
+        "{}",
+        serde_json::to_string(&fill).map_err(|e| failed(e.to_string()))?
+    );
+    write_json(flags.one("json")?, &fill)
+}
+
+fn disk_read(args: &[String]) -> Result<(), Failure> {
+    let flags = Flags::parse(
+        args,
+        &[
+            "target", "objects", "size", "streams", "duration", "warmup", "seed", "json",
+        ],
+        &[],
+    )?;
+    flags.no_positional()?;
+    let addr = target_flag(&flags)?;
+    let streams = count_flag(&flags, "streams")?;
+    if streams > crate::scenario::MAX_STREAMS as u64 {
+        return Err(usage(format!(
+            "--streams may be at most {}",
+            crate::scenario::MAX_STREAMS
+        )));
+    }
+    let settings = crate::diskread::Settings {
+        objects: count_flag(&flags, "objects")?,
+        size: size_flag(&flags, "size")?,
+        streams: streams as usize,
+        warmup: duration_flag(&flags, "warmup", Some(Duration::ZERO))?,
+        duration: duration_flag(&flags, "duration", None)?,
+        seed: match flags.one("seed")? {
+            Some(text) => text
+                .parse()
+                .map_err(|_| usage(format!("--seed must be a whole number, not {text:?}")))?,
+            None => 1,
+        },
+        timeout: Duration::from_secs(10),
+    };
+    if settings.duration.is_zero() {
+        return Err(usage("--duration must be positive"));
+    }
+    let measure = runtime()?
+        .block_on(crate::diskread::measure(addr, &settings))
+        .map_err(failed)?;
+    println!(
+        "{}",
+        serde_json::to_string(&measure).map_err(|e| failed(e.to_string()))?
+    );
+    write_json(flags.one("json")?, &measure)
+}
+
+fn disk_scaling(args: &[String]) -> Result<(), Failure> {
+    let flags = Flags::parse(args, &["one", "many", "disks", "min", "json"], &[])?;
+    flags.no_positional()?;
+    let read = |name: &str| -> Result<crate::diskread::Measure, Failure> {
+        let path = flags.required(name)?;
+        serde_json::from_str(&read_text(path)?).map_err(|e| failed(format!("{path}: {e}")))
+    };
+    let disks = count_flag(&flags, "disks")?;
+    let disks = u32::try_from(disks).map_err(|_| usage("--disks is too large"))?;
+    let min = match flags.one("min")? {
+        Some(text) => Some(
+            text.parse::<f64>()
+                .ok()
+                .filter(|m| m.is_finite() && *m > 0.0)
+                .ok_or_else(|| usage(format!("--min must be a positive ratio, not {text:?}")))?,
+        ),
+        None => None,
+    };
+    let scaling =
+        crate::diskread::Scaling::new(disks, read("one")?, read("many")?).map_err(failed)?;
+    print!("{}", scaling.markdown());
+    write_json(flags.one("json")?, &scaling)?;
+    match min {
+        Some(min) if scaling.ratio < min => Err(failed(format!(
+            "{disks} disks serve {:.2} times one disk's hit throughput, below {min}",
+            scaling.ratio
+        ))),
+        _ => Ok(()),
+    }
+}
+
 fn resp(args: &[String]) -> Result<(), Failure> {
     let flags = Flags::parse(
         args,
@@ -986,6 +1147,55 @@ mod tests {
     }
 
     #[test]
+    fn disk_scaling_reads_two_runs_and_holds_the_ratio_to_min() {
+        let dir = scratch("disk-scaling");
+        let measured = |mib: f64| crate::diskread::Measure {
+            objects: 4096,
+            object_bytes: 65536,
+            streams: 32,
+            seconds: 20.0,
+            ok: 1000,
+            hits: 1000,
+            hit_bytes_per_sec: mib * 1048576.0,
+            ..Default::default()
+        };
+        let one = dir.join("one.json");
+        let many = dir.join("many.json");
+        std::fs::write(&one, serde_json::to_string(&measured(16.0)).unwrap()).unwrap();
+        std::fs::write(&many, serde_json::to_string(&measured(60.0)).unwrap()).unwrap();
+        let out = dir.join("scaling.json");
+        let args = |min: &str| {
+            strings(&[
+                "disk-scaling",
+                "--one",
+                one.to_str().unwrap(),
+                "--many",
+                many.to_str().unwrap(),
+                "--disks",
+                "4",
+                "--min",
+                min,
+                "--json",
+                out.to_str().unwrap(),
+            ])
+        };
+        run(&args("3.5")).unwrap();
+        let written: crate::diskread::Scaling =
+            serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+        assert!((written.ratio - 3.75).abs() < 1e-9);
+        let err = run(&args("3.8")).unwrap_err();
+        assert!(
+            matches!(&err, Failure::Failed(m) if m.contains("3.75 times") && m.contains("below 3.8")),
+            "{err:?}"
+        );
+        // Runs of different workloads are not compared.
+        let mut other = measured(60.0);
+        other.streams = 8;
+        std::fs::write(&many, serde_json::to_string(&other).unwrap()).unwrap();
+        assert!(matches!(run(&args("3.5")), Err(Failure::Failed(_))));
+    }
+
+    #[test]
     fn bad_usage_exits_2() {
         for args in [
             vec![],
@@ -1003,6 +1213,84 @@ mod tests {
             vec!["origin", "--delay", "soon"],
             vec!["origin", "--delay", "11s"],
             vec!["load", "--target", "x"],
+            vec![
+                "disk-fill",
+                "--target",
+                "127.0.0.1:1",
+                "--objects",
+                "0",
+                "--size",
+                "1",
+            ],
+            vec![
+                "disk-fill",
+                "--target",
+                "nowhere",
+                "--objects",
+                "1",
+                "--size",
+                "1",
+            ],
+            vec![
+                "disk-fill",
+                "--target",
+                "127.0.0.1:1",
+                "--objects",
+                "1",
+                "--size",
+                "big",
+            ],
+            vec![
+                "disk-read",
+                "--target",
+                "127.0.0.1:1",
+                "--objects",
+                "1",
+                "--size",
+                "1",
+                "--streams",
+                "1",
+            ],
+            vec![
+                "disk-read",
+                "--target",
+                "127.0.0.1:1",
+                "--objects",
+                "1",
+                "--size",
+                "1",
+                "--streams",
+                "1",
+                "--duration",
+                "0s",
+            ],
+            vec![
+                "disk-read",
+                "--target",
+                "127.0.0.1:1",
+                "--objects",
+                "1",
+                "--size",
+                "1",
+                "--streams",
+                "1",
+                "--duration",
+                "1s",
+                "--seed",
+                "-1",
+            ],
+            vec!["disk-scaling", "--one", "a", "--many", "b"],
+            vec![
+                "disk-scaling",
+                "--one",
+                "a",
+                "--many",
+                "b",
+                "--disks",
+                "4",
+                "--min",
+                "x",
+            ],
         ] {
             let err = run(&strings(&args)).unwrap_err();
             assert!(matches!(err, Failure::Usage(_)), "{args:?}: {err:?}");
@@ -1288,6 +1576,89 @@ mod tests {
         assert!(matches!(&err, Failure::Failed(m) if m.contains("pacer-port-decisions.json")));
         assert!(summary(&result).contains("varnish: 1,000 req/s"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn disk_fill_and_disk_read_load_a_server_and_write_json() {
+        let dir = scratch("disk-read");
+        let rt = runtime().unwrap();
+        // The origin stands in for the node: every answer is a 200 and
+        // none is a hit, which is all these commands need to run.
+        let origin = rt
+            .block_on(crate::origin::Origin::bind("127.0.0.1:0".parse().unwrap()))
+            .unwrap();
+        let addr = origin.addr().to_string();
+        let fill_json = dir.join("fill.json");
+        let args = strings(&[
+            "disk-fill",
+            "--target",
+            &addr,
+            "--objects",
+            "20",
+            "--size",
+            "1KiB",
+            "--json",
+            fill_json.to_str().unwrap(),
+        ]);
+        std::thread::spawn(move || run(&args))
+            .join()
+            .unwrap()
+            .unwrap();
+        let fill: crate::diskread::Fill =
+            serde_json::from_str(&std::fs::read_to_string(&fill_json).unwrap()).unwrap();
+        assert_eq!((fill.ok, fill.hits, fill.errors), (20, 0, 0));
+        let read_json = dir.join("read.json");
+        let args = strings(&[
+            "disk-read",
+            "--target",
+            &addr,
+            "--objects",
+            "20",
+            "--size",
+            "1024",
+            "--streams",
+            "2",
+            "--warmup",
+            "50ms",
+            "--duration",
+            "200ms",
+            "--seed",
+            "3",
+            "--json",
+            read_json.to_str().unwrap(),
+        ]);
+        std::thread::spawn(move || run(&args))
+            .join()
+            .unwrap()
+            .unwrap();
+        let read: crate::diskread::Measure =
+            serde_json::from_str(&std::fs::read_to_string(&read_json).unwrap()).unwrap();
+        assert!(read.ok > 0 && read.errors == 0, "{read:?}");
+        assert_eq!((read.hits, read.streams, read.object_bytes), (0, 2, 1024));
+        assert!(origin.stats().requests >= 20 + read.ok);
+        // Nothing listening: disk-read fails.
+        let gone = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().to_string()
+        };
+        let args = strings(&[
+            "disk-read",
+            "--target",
+            &gone,
+            "--objects",
+            "5",
+            "--size",
+            "10",
+            "--streams",
+            "1",
+            "--duration",
+            "100ms",
+        ]);
+        let err = std::thread::spawn(move || run(&args))
+            .join()
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(err, Failure::Failed(_)), "{err:?}");
     }
 
     #[test]

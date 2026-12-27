@@ -1,0 +1,17 @@
+{
+  "objects": 6144,
+  "object_bytes": 65536,
+  "streams": 32,
+  "seconds": 20.0,
+  "ok": 5751,
+  "hits": 5751,
+  "errors": 0,
+  "hit_bytes": 376897536,
+  "hit_bytes_per_sec": 18844876.8,
+  "requests_per_sec": 287.55,
+  "p50_us": 101515.263,
+  "p99_us": 193855.487,
+  "max_us": 196843.736,
+  "device_read_bytes": 389300224,
+  "device_read_bytes_per_sec": 16926096.695652176
+}

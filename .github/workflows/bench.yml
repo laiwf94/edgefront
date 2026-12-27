@@ -140,6 +140,39 @@ jobs:
           name: bench-h2-grpc
           path: target/bench/h2-grpc
 
+  # Multi-disk read scaling (cache week 10, #105; docs/benchmarks/disk-read.md):
+  # the same disk-read workload on a node with one disk and with four, each
+  # disk a loop device whose reads the node's cgroup caps at 16 MiB/s
+  # (io.max), with read-ahead off and the cgroup's memory, page cache
+  # included, at 64 MiB against 384 MiB of objects. Fails unless four
+  # disks serve at least 3.5 times one disk's hit bytes per second.
+  disk-read:
+    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      # nasm assembles rav1e's x86 code for the AVIF encoder (#102).
+      - name: Install nasm
+        run: sudo apt-get update -q && sudo apt-get install -y -q nasm
+      - uses: Swatinem/rust-cache@v2
+      - name: Build edgefront and the harness
+        run: cargo build --release --locked --bin edgefront --bin edgefront-bench
+      - name: One disk against four, reads capped at 16 MiB/s a disk
+        run: sudo bench/disk-read.sh target/bench/disk-read
+      - name: Report
+        if: always()
+        run: |
+          [[ -f target/bench/disk-read/report.md ]] || exit 0
+          cat target/bench/disk-read/report.md >> "$GITHUB_STEP_SUMMARY"
+          for f in target/bench/disk-read/*.json; do echo "== $f"; cat "$f"; echo; done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bench-disk-read
+          path: target/bench/disk-read
+
   # The decision service (crates/edgefront-bench/scenarios/rls.toml, limiter
   # week 10): edgefront rls and envoyproxy/ratelimit with Redis, each on
   # two CPUs, loaded straight with Envoy's ShouldRateLimit calls at 64
