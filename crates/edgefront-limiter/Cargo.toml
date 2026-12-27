@@ -10,8 +10,9 @@ publish = false
 [features]
 default = ["cluster", "http", "service"]
 # Cluster limits' ring built from edgefront-core's SWIM membership
-# (`cluster::ring::Ring::from_members`).
-cluster = ["dep:edgefront-core"]
+# (`cluster::ring::Ring::from_members`), and the tokio UDP driver that
+# forwards decisions to their owners (`cluster::forward::spawn`).
+cluster = ["dep:edgefront-core", "dep:tokio", "dep:tracing"]
 # The HTTP limiter layer for the proxy pipeline (`http` module). Without it
 # the crate is the algorithms alone, depending only on serde.
 http = ["dep:edgefront-core", "dep:edgefront-proxy", "dep:http", "dep:tokio", "dep:tracing"]
