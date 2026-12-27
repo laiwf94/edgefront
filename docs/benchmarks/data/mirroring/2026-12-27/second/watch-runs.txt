@@ -1,0 +1,6 @@
+04:27 watch-1 quiet: starting the runner
+04:29 run-0 exit 3
+04:33 watch-3 quiet: starting the runner
+04:35 run-1 exit 3
+04:37 watch-4 quiet: starting the runner
+05:40 run-2 exit 4

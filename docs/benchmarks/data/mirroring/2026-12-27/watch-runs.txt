@@ -1,0 +1,10 @@
+03:01 watch-3 quiet: starting the runner
+03:03 run-0 exit 3
+03:05 watch-4 quiet: starting the runner
+03:07 run-1 exit 3
+03:11 watch-6 quiet: starting the runner
+03:13 run-2 exit 3
+03:15 watch-7 quiet: starting the runner
+03:17 run-3 exit 3
+03:22 watch-9 quiet: starting the runner
+04:24 run-4 stopped by hand after its first pair (see run-4/runs.txt)

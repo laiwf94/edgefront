@@ -1,0 +1,41 @@
+The 27 December run (#98), on a fresh 4-vCPU VM (Intel Xeon @ 2.30GHz,
+the model of 24 December's host, Linux 6.18, rustc 1.100.1), release build
+of main at 6e6fa9d, whose proxy code is the same as 0ebfcff's (`git diff
+0ebfcff` over the proxy, its config crate, the binary and Cargo.lock is
+empty). The proxy ran on CPUs 0-1 and the harness on 2-3; nothing else ran.
+
+watch.sh probed the host with data/mirroring/2026-12-19/host/probe.toml
+(six baseline runs) and on each quiet probe (at most 15% apart) started
+scripts/bench-mirroring-pooled.sh with SINCE=0ebfcff as run-N. Probes are
+in watch.txt, the runs in watch-runs.txt, each runner's own in run-N/.
+
+First watch (02:54 to 04:24 UTC), POOL_WITH=data/mirroring/2026-12-24,
+MAX_SETS=3:
+  16 probes, 8 quiet. run-0 to run-3 started on quiet probes (watch-3,
+    -4, -6, -7) and stopped at their own first probe, 20% to 38% apart.
+  run-4 started on watch-9 (03:22, 10%): its probes were 15%, 13% and 7%
+    apart, and it ran slow-1 (03:24 to 04:00, baseline p99 161 to 233 us)
+    and fast-1 (04:02 to 04:22, 140 to 230 us).
+  slow-2 started at 04:24 and would have outlasted the watch's time
+    limit, so run-4 was stopped by hand and slow-2's empty output removed.
+  run-4/pooled-*.md pools run-4's pair with 24 December's two sets.
+
+Second watch (04:25 to 05:40 UTC, second/), POOL_WITH holding
+data/mirroring/2026-12-24 and 2026-12-27/run-4, MAX_SETS=1:
+  9 probes, 6 quiet. run-0 and run-1 stopped at their first probe (23%
+    apart each). run-2 started on watch-4 (04:37, 12%): its probes were
+    14%, 14% and 11% apart, and it ran slow-1 (04:39 to 05:15, 152 to
+    190 us) and fast-1 (05:17 to 05:37, 125 to 180 us). It exited 4: the
+    pair ran without meeting every bound.
+  second/run-2/pooled-*.md pools 80 rounds of each scenario: 24
+    December's two sets and today's two.
+
+  slow shadow, 10%:  +0.8% (-0.8% to +2.4%)
+  slow shadow, 100%: +0.1% (-1.9% to +2.3%)
+  fast shadow, 10%:  -1.7% (-3.6% to +0.4%)   within +2%
+  fast shadow, 100%: +1.4% (-2.1% to +3.0%)
+
+Every interval contains zero, as on 24 December; one of four upper bounds
+is within +2%. Over the 25 probes' 150 baseline rounds the p99 was 134 to
+226 us, median 181 us: steadier than 26 December's hosts, a little slower
+than 24 December's (118 to 180 us).

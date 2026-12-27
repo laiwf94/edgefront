@@ -1,0 +1,8 @@
+2026-12-27T03:22:02Z 6e6fa9d proxy 0-1, harness 2-3
+03:22 docs/benchmarks/data/mirroring/2026-12-27/run-4/probe-1: docs/benchmarks/data/mirroring/2026-12-19/host/probe.toml
+03:24 docs/benchmarks/data/mirroring/2026-12-27/run-4/slow-1: crates/edgefront-bench/scenarios/mirroring.toml
+04:00 docs/benchmarks/data/mirroring/2026-12-27/run-4/probe-2: docs/benchmarks/data/mirroring/2026-12-19/host/probe.toml
+04:02 docs/benchmarks/data/mirroring/2026-12-27/run-4/fast-1: crates/edgefront-bench/scenarios/mirroring_fast_shadow.toml
+04:22 docs/benchmarks/data/mirroring/2026-12-27/run-4/probe-3: docs/benchmarks/data/mirroring/2026-12-19/host/probe.toml
+04:24 docs/benchmarks/data/mirroring/2026-12-27/run-4/slow-2: crates/edgefront-bench/scenarios/mirroring.toml
+04:24 stopped by hand: slow-2 had just started and would not have finished inside the watch's time limit; its empty output is removed, and run-4's sets pool into the next watch (second/)

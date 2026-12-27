@@ -10,11 +10,16 @@
 #
 # Earlier sets pool only with sets of the same proxy: with POOL_WITH, SINCE
 # names the commit they were taken on, and the script refuses to run if the
-# proxy's code differs from it (committed or not).
+# proxy's code differs from it (committed or not). POOL_WITH takes several
+# directories separated by spaces, so a run that added sets without meeting
+# the bound can be pooled by the next one.
 #
 #   OUT=docs/benchmarks/data/mirroring/2026-12-25 \
 #   POOL_WITH=docs/benchmarks/data/mirroring/2026-12-24 SINCE=0ebfcff \
 #   scripts/bench-mirroring-pooled.sh
+#
+#   POOL_WITH="docs/benchmarks/data/mirroring/2026-12-24 \
+#     docs/benchmarks/data/mirroring/2026-12-27/run-4" ...
 #
 # Exit codes: 0 when every bound is met, 3 when the host was noisy, 4 when
 # MAX_SETS pairs ran without meeting every bound, 1 or 2 on errors.
@@ -27,7 +32,7 @@ MAX_SETS=${MAX_SETS:-3}
 PROBE=${PROBE:-docs/benchmarks/data/mirroring/2026-12-19/host/probe.toml}
 SLOW=${SLOW:-crates/edgefront-bench/scenarios/mirroring.toml}
 FAST=${FAST:-crates/edgefront-bench/scenarios/mirroring_fast_shadow.toml}
-POOL_WITH=${POOL_WITH:-}
+read -r -a POOL_DIRS <<< "${POOL_WITH:-}"
 SINCE=${SINCE:-}
 n=$(nproc)
 half=$(( n / 2 > 0 ? n / 2 : 1 ))
@@ -36,13 +41,19 @@ HARNESS_CPUS=${HARNESS_CPUS:-$(( half < n ? half : 0 ))-$(( n - 1 ))}
 
 # The code a copy runs through: the proxy, its config and the binary.
 PROXY_PATHS=(crates/edgefront-proxy/src crates/edgefront-core/src crates/edgefront/src Cargo.lock)
-if [ -n "$POOL_WITH" ]; then
+for dir in ${POOL_DIRS[@]+"${POOL_DIRS[@]}"}; do
+    if [ ! -d "$dir" ]; then
+        echo "POOL_WITH names $dir, which is not a directory" >&2
+        exit 2
+    fi
+done
+if [ ${#POOL_DIRS[@]} -gt 0 ]; then
     if [ -z "$SINCE" ]; then
         echo "POOL_WITH needs SINCE, the commit its sets were taken on" >&2
         exit 2
     fi
     if ! git diff --quiet "$SINCE" -- "${PROXY_PATHS[@]}"; then
-        echo "the proxy differs from $SINCE, so the sets in $POOL_WITH cannot be pooled:" >&2
+        echo "the proxy differs from $SINCE, so the sets in ${POOL_DIRS[*]} cannot be pooled:" >&2
         git diff --stat "$SINCE" -- "${PROXY_PATHS[@]}" >&2
         exit 2
     fi
@@ -73,8 +84,9 @@ probe() {
 }
 
 pooled() { # KIND: slow or fast
-    local sets=()
-    for dir in ${POOL_WITH:+"$POOL_WITH/$1" "$POOL_WITH/$1"-*} "$OUT/$1"-*; do
+    local sets=() dirs=() pool
+    for pool in ${POOL_DIRS[@]+"${POOL_DIRS[@]}"}; do dirs+=("$pool/$1" "$pool/$1"-*); done
+    for dir in ${dirs[@]+"${dirs[@]}"} "$OUT/$1"-*; do
         if [ -f "$dir/mirroring.json" ]; then sets+=("$dir/mirroring.json"); fi
     done
     "$bench" mirroring-pool --bound "$BOUND" --json "$OUT/pooled-$1.json" "${sets[@]}" \

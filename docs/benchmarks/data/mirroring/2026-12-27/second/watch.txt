@@ -1,0 +1,4 @@
+04:27 docs/benchmarks/data/mirroring/2026-12-27/second/watch-1/mirroring.json: p99 183, 198, 184, 184, 177, 180 us, 12% apart: quiet (at most 15%)
+04:31 docs/benchmarks/data/mirroring/2026-12-27/second/watch-2/mirroring.json: p99 176, 198, 199, 171, 146, 200 us, 37% apart: noisy (at most 15%)
+04:33 docs/benchmarks/data/mirroring/2026-12-27/second/watch-3/mirroring.json: p99 187, 171, 184, 188, 192, 186 us, 12% apart: quiet (at most 15%)
+04:37 docs/benchmarks/data/mirroring/2026-12-27/second/watch-4/mirroring.json: p99 172, 173, 179, 184, 182, 164 us, 12% apart: quiet (at most 15%)

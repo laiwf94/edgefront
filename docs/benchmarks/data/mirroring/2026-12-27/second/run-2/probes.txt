@@ -1,0 +1,3 @@
+docs/benchmarks/data/mirroring/2026-12-27/second/run-2/probe-1/mirroring.json: p99 166, 184, 175, 190, 177, 188 us, 14% apart: quiet (at most 15%)
+docs/benchmarks/data/mirroring/2026-12-27/second/run-2/probe-2/mirroring.json: p99 159, 171, 179, 181, 181, 177 us, 14% apart: quiet (at most 15%)
+docs/benchmarks/data/mirroring/2026-12-27/second/run-2/probe-3/mirroring.json: p99 134, 139, 148, 143, 139, 143 us, 11% apart: quiet (at most 15%)

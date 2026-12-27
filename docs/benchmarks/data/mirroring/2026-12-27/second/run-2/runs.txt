@@ -1,0 +1,7 @@
+2026-12-27T04:37:43Z 6e6fa9d proxy 0-1, harness 2-3
+04:37 docs/benchmarks/data/mirroring/2026-12-27/second/run-2/probe-1: docs/benchmarks/data/mirroring/2026-12-19/host/probe.toml
+04:39 docs/benchmarks/data/mirroring/2026-12-27/second/run-2/slow-1: crates/edgefront-bench/scenarios/mirroring.toml
+05:15 docs/benchmarks/data/mirroring/2026-12-27/second/run-2/probe-2: docs/benchmarks/data/mirroring/2026-12-19/host/probe.toml
+05:17 docs/benchmarks/data/mirroring/2026-12-27/second/run-2/fast-1: crates/edgefront-bench/scenarios/mirroring_fast_shadow.toml
+05:37 docs/benchmarks/data/mirroring/2026-12-27/second/run-2/probe-3: docs/benchmarks/data/mirroring/2026-12-19/host/probe.toml
+05:40 stopped after 1 sets: a bound is still past +2%
