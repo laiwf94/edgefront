@@ -19,7 +19,7 @@ sudo bench/disk-read.sh [OUT_DIR]     # default target/bench/disk-read
   - The device bytes read during each run come from `/sys/block/loopN/stat`, which shows how much of the hit throughput the devices really served.
 - **Fill.**
   - Before it joins the cgroup, the node is filled through `edgefront-bench disk-fill`: 6,144 objects of 64 KiB (`/obj/65536/d1` to `d6144` from `edgefront-bench origin`), asked for once each, in order, on one connection.
-  - Even one connection outruns a disk's write queue, so the node skips some writes, as designed (#288). The fill therefore repeats until `GET /disks` counts every object on a disk. On one disk that takes three passes; on four, one.
+  - Even one connection outruns a disk's write queue, so the node skips some writes, as designed (#288). The fill therefore repeats until `GET /disks` counts every object on a disk. On one disk that takes three passes on the VM below and four on a GitHub runner; on four disks, one.
   - The four disks hold 1,444 to 1,591 objects each.
 - **Load.**
   - `edgefront-bench disk-read` (`crates/edgefront-bench/src/diskread.rs`) keeps 32 requests on the wire, one per HTTP/1.1 connection. Each stream sends its next request as soon as the last is answered.
@@ -50,3 +50,14 @@ Every request in every run was answered 200 from the cache, with no errors.
   - On one disk, the 32 streams queue behind a disk that answers about 290 reads a second: a p50 of 101 ms, as Little's law predicts (32 / 288 s).
   - On four disks, the p50 is 3 to 4 ms. The p99 stays at 160 to 180 ms because the throttle releases reads in bursts as its budget refills.
   - This benchmark measures throughput under a bandwidth cap. The latency of an uncapped NVMe drive is the subject of week 22's I/O path work.
+
+## 27 December 2026: GitHub runner, cgroup v2
+
+The bench workflow's `disk-read` job on c3d6082 ran on a 4-vCPU `ubuntu-latest` runner: Intel Xeon 6973P-C, Linux 7.0 (Azure), cgroup v2, so `io.max` and `memory.max` set the limits. [Run](https://github.com/laiwf94/edgefront/actions/runs/52064117432); the results are in its `bench-disk-read` artifact.
+
+| Disks | Hit MiB/s | Requests/s | Hits | Errors | p50 ms | p99 ms | Devices read, MiB/s |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 18.0 | 288 | 100.00% | 0 | 103.9 | 184.7 | 16.1 |
+| 4 | 68.9 | 1,102 | 100.00% | 0 | 4.4 | 156.5 | 62.4 |
+
+Four disks served **3.83 times** one disk's hit bytes per second, the same as on the VM. The devices again read at their caps, and the page cache again served a little more of the one-disk run's hits.
