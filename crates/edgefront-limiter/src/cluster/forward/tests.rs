@@ -1007,13 +1007,30 @@ mod driver {
         }
     }
 
+    /// The owner's side of [`patient`]: replies are kept as long as a
+    /// patient sender may retry, as `ResponderConfig::cache_ttl` asks.
+    /// With the default 500 ms a retry sent after a 1 s attempt finds its
+    /// reply gone and the batch is decided again.
+    fn remembering() -> ResponderConfig {
+        ResponderConfig {
+            cache_ttl: patient().give_up_after(),
+            ..ResponderConfig::default()
+        }
+    }
+
+    #[test]
+    fn a_patient_sender_is_remembered_for_all_its_retries() {
+        assert!(remembering().cache_ttl >= patient().give_up_after());
+        assert!(ResponderConfig::default().cache_ttl >= ForwardConfig::default().give_up_after());
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_shared_limit_holds_across_two_nodes() {
         let (_, decide) = owner_tables();
         let owner = spawn(
             socket().await,
             patient(),
-            ResponderConfig::default(),
+            remembering(),
             Arc::new(Plaintext),
             decide,
         )
@@ -1022,7 +1039,7 @@ mod driver {
             spawn(
                 socket().await,
                 patient(),
-                ResponderConfig::default(),
+                remembering(),
                 Arc::new(Plaintext),
                 never,
             )
@@ -1267,7 +1284,7 @@ mod driver {
         let owner = spawn(
             socket().await,
             patient(),
-            ResponderConfig::default(),
+            remembering(),
             Arc::new(Plaintext),
             decide,
         )
@@ -1275,7 +1292,7 @@ mod driver {
         let sender = spawn(
             socket().await,
             patient(),
-            ResponderConfig::default(),
+            remembering(),
             Arc::new(Plaintext),
             never,
         )
