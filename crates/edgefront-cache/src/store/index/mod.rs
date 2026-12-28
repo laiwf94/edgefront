@@ -15,6 +15,10 @@
 //! still on disk and at least as long as it was ([`Snapshot::covers`]):
 //! segments are append-only, so the bytes it describes are unchanged, and
 //! anything past them is replayed.
+//!
+//! [`entry`] is the compact index entry that cache week 11 builds the
+//! hundred-million-object index from: a 64-bit key fingerprint, a packed
+//! location, a size class and an expiry bucket in 20 bytes.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -23,6 +27,8 @@ use sha2::{Digest, Sha256};
 
 use super::segment::{Loc, Segment};
 use crate::object::Key;
+
+pub mod entry;
 
 /// The snapshot's file name, in the store's directory.
 pub const SNAPSHOT: &str = "index.snap";
