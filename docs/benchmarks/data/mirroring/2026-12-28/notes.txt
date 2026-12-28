@@ -1,0 +1,34 @@
+The 28 December run (#98), on a fresh 4-vCPU VM (Intel Xeon @ 2.10GHz,
+the model of 27 December's sixth host, Linux 6.18, rustc 1.100.1),
+release build of main at 82e55f2, whose proxy code is the same as
+0ebfcff's (`git diff 0ebfcff` over the proxy, its config crate, the
+binary and Cargo.lock is empty). The proxy ran on CPUs 0-1 and the
+harness on 2-3; nothing else ran.
+
+watch.sh (27 December's loop, writing here) probed the host with
+data/mirroring/2026-12-19/host/probe.toml (six baseline runs) from 02:53
+to 03:44 UTC, and on each quiet probe (at most 15% apart) started
+scripts/bench-mirroring-pooled.sh with SINCE=0ebfcff, MAX_SETS=1 and
+POOL_WITH holding data/mirroring/2026-12-24, 2026-12-27/run-4 and
+2026-12-27/second/run-2 (the 80 published rounds) as run-N. Probes are in
+watch.txt, the runs in watch-runs.txt, each runner's own in run-N/.
+
+  26 probes: watch-1 to watch-22, and the runners' four
+  4 quiet: watch-3 (02:59, 15%), watch-17 (03:31, 5%), watch-22 (03:44,
+    10%), and run-2's first probe (03:44, 11%)
+  run-0 and run-1 stopped at their own first probe, 38% and 41% apart
+  run-2 ran 20 rounds of the slow-shadow scenario (03:46 to 04:22,
+    baseline p99 133 to 209 us); the probe after it had one round
+    stalled to 3,719 us (2309% apart), so it stopped (exit 3) before the
+    fast-shadow set and pooled nothing
+
+Over the 156 probe rounds the baseline p99 was 126 to 3,719 us, median
+153 us; most noisy probes had one round stalled to 300 to 620 us or
+drifted 140 to 220 us within the probe.
+
+run-2/slow-1 is kept but not pooled, as the script requires a quiet probe
+after a set. By itself: +4.8% at 10% (-0.6% to +12.9%), +0.9% at 100%
+(-9.3% to +12.2%). Pooled by hand with the four slow sets of the 80
+published rounds and the sixth host's unpooled set, 120 rounds
+(unpooled-slow-120-rounds.md): +1.4% at 10% (-0.3% to +2.8%) and +0.7%
+at 100% (-1.6% to +2.5%). The published intervals stay the 80 rounds'.
