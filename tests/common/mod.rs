@@ -18,11 +18,28 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use tokio::task::{JoinHandle, JoinSet};
 
-/// Wall clock with an adjustable offset, so tests can age cached objects
-/// without sleeping while origin Date headers stay realistic.
-#[derive(Default)]
+/// Frozen clock with an adjustable offset, so tests can age cached objects
+/// without sleeping while origin Date headers stay realistic. The base is
+/// captured once at construction (truncated to whole seconds, matching
+/// HTTP-date granularity) and only `advance` moves it: real elapsed time
+/// between requests must not age entries, or exact assertions such as
+/// `ttl=-5` flake whenever a run is slow (e.g. under TSan).
 pub struct TestClock {
+    base: std::time::SystemTime,
     offset: Mutex<Duration>,
+}
+
+impl Default for TestClock {
+    fn default() -> Self {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        TestClock {
+            base: std::time::UNIX_EPOCH + Duration::from_secs(secs),
+            offset: Mutex::new(Duration::ZERO),
+        }
+    }
 }
 
 impl TestClock {
@@ -33,7 +50,7 @@ impl TestClock {
 
 impl cachet::proxy::Clock for TestClock {
     fn now(&self) -> std::time::SystemTime {
-        std::time::SystemTime::now() + *self.offset.lock().unwrap()
+        self.base + *self.offset.lock().unwrap()
     }
 }
 
