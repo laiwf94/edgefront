@@ -1,0 +1,46 @@
+The 28 December run, later (#98), on a fresh 4-vCPU VM (Intel Xeon @
+2.10GHz, Linux 6.18, rustc 1.100.1), release build of main at e51333a,
+whose proxy code is the same as 0ebfcff's (`git diff 0ebfcff` over the
+proxy, its config crate, the binary and Cargo.lock is empty). The proxy
+ran on CPUs 0-1 and the harness on 2-3; nothing else ran.
+
+data/mirroring/2026-12-28/watch.sh ran twice with MAX_SETS=1, SINCE=0ebfcff
+and POOL_WITH holding data/mirroring/2026-12-24, 2026-12-27/run-4 and
+2026-12-27/second/run-2 (the 80 published rounds): from 04:37 UTC writing
+here (watch.txt, run-0/), and, after that loop was stopped at 05:28 so a
+runner could not start too late to finish, from 05:28 writing to second/
+(MINUTES=30). The first loop's sixth probe was stopped unfinished and
+removed; a proxy it had started was still running for the first seconds
+of second/watch-1.
+
+  14 probes in all, 6 quiet
+  run-0: probe quiet (14%), 20 slow-shadow rounds (04:49 to 05:25,
+    baseline p99 119 to 176 us), probe after 24% apart: exit 3
+  second/run-0: its first probe 25% apart: exit 3
+  second/run-1: probe quiet (8%), 20 slow-shadow rounds (05:39 to 06:15,
+    baseline p99 128 to 218 us), probe quiet (10%), 20 fast-shadow rounds
+    (06:17 to 06:37, baseline p99 128 to 221 us), probe after 20% apart
+    (160 to 192 us, a drift, not a stall): exit 3, nothing pooled
+
+second/run-1/slow-1 has a quiet probe on each side; the script pools only
+after a pair, so it did not pool it. By itself: +0.9% at 10% (-8.2% to
++10.9%), -0.5% at 100% (-4.3% to +9.5%). With the four published slow
+sets, 100 rounds (unpooled-slow-100-rounds.md): +0.8% (-0.8% to +2.4%)
+and +0.1% (-1.9% to +2.0%). All eight slow sets taken so far, 160 rounds
+(unpooled-slow-160-rounds.md): +1.0% (-0.3% to +2.6%) and -0.2% (-1.9%
+to +1.7%).
+
+second/run-1/fast-1 shows a cost at 100% mirrored: +9.0% (+5.1% to
++13.1%), better than its baseline in 1 of 20 rounds, with a copy at
++15.9 us of proxy CPU a request (+13.6 to +17.6); at 10% +1.7% (-3.5% to
++4.1%). With the four published fast sets, 100 rounds
+(unpooled-fast-100-rounds.md): +2.6% (+0.1% to +4.7%) at 100%, an
+interval that excludes zero, and -1.0% (-3.3% to +0.6%) at 10%.
+
+Across the five fast sets, the p99 change at 100% follows the copy's
+proxy CPU on each host:
+  2026-12-24/fast       +11.3 us   +0.4% (-5.7% to +2.5%)
+  2026-12-24/fast-2     +11.6 us   -0.3% (-3.3% to +3.0%)
+  2026-12-27/run-4      +14.8 us   +1.8% (-6.3% to +7.6%)
+  2026-12-27/second     +14.8 us   +2.8% (-2.4% to +7.2%)
+  this host             +15.9 us   +9.0% (+5.1% to +13.1%)

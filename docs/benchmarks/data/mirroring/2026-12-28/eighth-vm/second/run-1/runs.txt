@@ -1,0 +1,7 @@
+2026-12-28T05:37:00Z e51333a proxy 0-1, harness 2-3
+05:37 docs/benchmarks/data/mirroring/2026-12-28/eighth-vm/second/run-1/probe-1: docs/benchmarks/data/mirroring/2026-12-19/host/probe.toml
+05:39 docs/benchmarks/data/mirroring/2026-12-28/eighth-vm/second/run-1/slow-1: crates/edgefront-bench/scenarios/mirroring.toml
+06:15 docs/benchmarks/data/mirroring/2026-12-28/eighth-vm/second/run-1/probe-2: docs/benchmarks/data/mirroring/2026-12-19/host/probe.toml
+06:17 docs/benchmarks/data/mirroring/2026-12-28/eighth-vm/second/run-1/fast-1: crates/edgefront-bench/scenarios/mirroring_fast_shadow.toml
+06:37 docs/benchmarks/data/mirroring/2026-12-28/eighth-vm/second/run-1/probe-3: docs/benchmarks/data/mirroring/2026-12-19/host/probe.toml
+06:39 stopped: the host is noisy
