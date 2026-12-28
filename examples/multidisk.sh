@@ -57,6 +57,9 @@ origin_total() {
     curl -fsS "http://$ORIGIN/stats" | python3 -c 'import json, sys; print(sum(json.load(sys.stdin).values()))'
 }
 
+# The origin's requests per path, saved to file $1.
+origin_stats() { curl -fsS "http://$ORIGIN/stats" >"$1"; }
+
 # A field of GET /disks: python3 expression over `d`, the parsed body.
 disks() {
     curl -fsS "http://$ADMIN/disks" | python3 -c "import json, sys; d = json.load(sys.stdin); print($1)"
@@ -157,7 +160,7 @@ LOAD_PID=$!
 sleep 2
 
 step "2. Disk 2 fails under load: excluded within 1 s, its objects become misses, no 5xx"
-before=$(origin_total)
+origin_stats "$WORK/before-fail.json"
 on_disk_2=$(disks 'd["disks"][2]["objects"]')
 phase fail
 t0=$(now)
@@ -168,18 +171,34 @@ for _ in $(seq 200); do
     sleep 0.005
 done
 excluded_ms=$(since "$t0")
+origin_stats "$WORK/at-exclusion.json"
 [[ $(disks 'd["disks"][2]["state"]') == excluded ]] || fail "disk 2 was not excluded"
 echo "   disk 2 excluded ${excluded_ms} ms after its directory went away, after $(disks 'd["disks"][2]["errors"]') I/O errors; $(disks 'd["eligible"]') disks in use"
 (( excluded_ms < 1000 )) || fail "exclusion took ${excluded_ms} ms, over 1 s"
 sleep 2
 pass=$(python3 examples/multidisk/load.py fill "$PROXY" "$OBJECTS" 16)
-fetched=$(( $(origin_total) - before ))
+origin_stats "$WORK/after-fail.json"
+# Objects the origin was asked for since the failure, and those asked for
+# twice. A disk-2 object fetched again before the exclusion was placed on
+# disk 2, still in use, so its write was lost with the disk and, once
+# memory evicted it, it was fetched again: only those may come twice.
+read -r fetched objects twice unexplained < <(python3 - "$WORK"/{before-fail,at-exclusion,after-fail}.json <<'PY'
+import json, sys
+before, excluded, after = (json.load(open(p)) for p in sys.argv[1:])
+new = {k: n - before.get(k, 0) for k, n in after.items() if n > before.get(k, 0)}
+early = {k for k, n in excluded.items() if n > before.get(k, 0)}
+twice = {k for k, n in new.items() if n > 1}
+print(sum(new.values()), len(new), len(twice), len(twice - early))
+PY
+)
 echo "   a pass over every object: $pass"
-echo "   origin fetches since the failure: $fetched, for the $on_disk_2 objects disk 2 held"
+echo "   origin fetches since the failure: $fetched, for $objects objects, $twice of them fetched again before the exclusion; disk 2 held $on_disk_2"
 python3 -c "import json, sys; c = json.loads(sys.argv[1]); sys.exit(c.get('200') != $OBJECTS)" "$pass" \
     || fail "every object should have been answered 200"
-(( fetched <= on_disk_2 && fetched * 10 >= on_disk_2 * 9 )) \
-    || fail "the origin should have been asked again for disk 2's objects only, about $on_disk_2"
+(( objects <= on_disk_2 && objects * 10 >= on_disk_2 * 9 )) \
+    || fail "the origin should have been asked again for disk 2's objects only, about $on_disk_2, not $objects"
+(( unexplained == 0 )) \
+    || fail "$unexplained objects were fetched twice though not fetched before disk 2 was excluded"
 ok "only disk 2's objects were fetched again"
 
 step "3. Disk 2 is repaired and included again: its share moves back while serving"
