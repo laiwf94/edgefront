@@ -48,7 +48,7 @@
 //! |---|---|---|
 //! | magic | 1 | `0xEF` |
 //! | version | 1 | `1` |
-//! | kind | 1 | `1` request, `2` reply |
+//! | kind | 1 | `1` request, `2` reply, `3` charge |
 //! | batch | 8 | the sender's batch id, echoed by the reply |
 //! | fingerprint | 8 | the sender's [`super::Ring::fingerprint`] |
 //! | count | 2 | entries, 1 to [`MAX_BATCH`] |
@@ -56,7 +56,11 @@
 //! A request entry is a key length (1 byte, 1 to [`MAX_KEY_LEN`]), the
 //! key, then `cost`, `tokens`, `period_ns` and `burst` as varints: take
 //! `cost` tokens from `key` under the rate `tokens` per `period_ns` with a
-//! bucket `burst` deep. A reply entry is a status byte: `0` allowed or `1`
+//! bucket `burst` deep. A charge has the same entries as a request, but
+//! the owner books each `cost` instead of taking it ([`Op::Charge`]): the
+//! tokens are owed whether or not the bucket has them, as when a node
+//! hands over what it granted from its local budget while the owner was
+//! out of reach ([`super::fallback`]). A reply entry is a status byte: `0` allowed or `1`
 //! denied, each followed by `granted`, `remaining` and `retry_after_ns` as
 //! varints, or one of the [`Refusal`] codes alone. A reply has as many
 //! entries as its request, in the same order.
@@ -87,6 +91,7 @@ const MAGIC: u8 = 0xEF;
 const VERSION: u8 = 1;
 const KIND_REQUEST: u8 = 1;
 const KIND_REPLY: u8 = 2;
+const KIND_CHARGE: u8 = 3;
 const MAX_VARINT: usize = 10;
 /// The largest request entry: key length, key, four varints.
 const MAX_REQUEST_ENTRY: usize = 1 + MAX_KEY_LEN + 4 * MAX_VARINT;
@@ -107,21 +112,41 @@ pub struct Item {
     pub rate: Rate,
 }
 
+/// What the owner does with an item's cost.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Op {
+    /// Take `cost` tokens if the bucket has them, all or nothing: a
+    /// decision ([`Forwarder::submit`]).
+    Take,
+    /// Book `cost` tokens whether the bucket has them or not, going into
+    /// debt: tokens already granted elsewhere, owed to the bucket
+    /// ([`Forwarder::submit_charge`]). A cost above the burst books the
+    /// burst.
+    Charge,
+}
+
 /// A decision as the owner reads it from a frame, borrowing its key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ItemRef<'a> {
     pub key: &'a [u8],
     pub cost: u64,
     pub rate: Rate,
+    pub op: Op,
 }
 
 impl Item {
-    /// The item as the owner will see it.
+    /// The item as the owner will see it in a request.
     pub fn view(&self) -> ItemRef<'_> {
+        self.view_as(Op::Take)
+    }
+
+    /// The item as the owner will see it under `op`.
+    pub fn view_as(&self, op: Op) -> ItemRef<'_> {
         ItemRef {
             key: &self.key,
             cost: self.cost,
             rate: self.rate,
+            op,
         }
     }
 }
@@ -241,6 +266,26 @@ impl std::error::Error for FrameError {}
 pub enum Kind {
     Request,
     Reply,
+    Charge,
+}
+
+impl Kind {
+    fn code(self) -> u8 {
+        match self {
+            Kind::Request => KIND_REQUEST,
+            Kind::Reply => KIND_REPLY,
+            Kind::Charge => KIND_CHARGE,
+        }
+    }
+
+    /// The operation a request or charge frame's entries ask for.
+    fn op(self) -> Option<Op> {
+        match self {
+            Kind::Request => Some(Op::Take),
+            Kind::Charge => Some(Op::Charge),
+            Kind::Reply => None,
+        }
+    }
 }
 
 /// A frame's header.
@@ -263,6 +308,7 @@ pub fn read_header(frame: &[u8]) -> Result<Header, FrameError> {
     let kind = match frame[2] {
         KIND_REQUEST => Kind::Request,
         KIND_REPLY => Kind::Reply,
+        KIND_CHARGE => Kind::Charge,
         _ => return Err(FrameError::WrongKind),
     };
     let count = u16::from_le_bytes([frame[19], frame[20]]) as usize;
@@ -378,10 +424,20 @@ fn put_reply_entry(out: &mut Vec<u8>, answer: &Answer) {
 /// Encodes a request frame of `items`, which must number 1 to
 /// [`MAX_BATCH`] and have keys of 1 to [`MAX_KEY_LEN`] bytes.
 pub fn encode_request(batch: u64, fingerprint: u64, items: &[Item]) -> Vec<u8> {
+    encode_items(Kind::Request, batch, fingerprint, items)
+}
+
+/// Encodes a charge frame of `items`, as [`encode_request`] does a
+/// request: the owner books their costs rather than taking them.
+pub fn encode_charge(batch: u64, fingerprint: u64, items: &[Item]) -> Vec<u8> {
+    encode_items(Kind::Charge, batch, fingerprint, items)
+}
+
+fn encode_items(kind: Kind, batch: u64, fingerprint: u64, items: &[Item]) -> Vec<u8> {
     assert!(!items.is_empty() && items.len() <= MAX_BATCH);
     let len = HEADER_LEN + items.iter().map(request_entry_len).sum::<usize>();
     let mut out = Vec::with_capacity(len);
-    put_header(&mut out, KIND_REQUEST, batch, fingerprint, items.len());
+    put_header(&mut out, kind.code(), batch, fingerprint, items.len());
     for item in items {
         assert!(!item.key.is_empty() && item.key.len() <= MAX_KEY_LEN);
         put_request_entry(&mut out, item);
@@ -389,13 +445,12 @@ pub fn encode_request(batch: u64, fingerprint: u64, items: &[Item]) -> Vec<u8> {
     out
 }
 
-/// Decodes a request frame: its header and its entries, borrowing their
-/// keys from `frame`.
+/// Decodes a request or charge frame: its header and its entries,
+/// borrowing their keys from `frame`, each with the [`Op`] its frame's
+/// kind asks for.
 pub fn decode_request(frame: &[u8]) -> Result<(Header, Vec<ItemRef<'_>>), FrameError> {
     let header = read_header(frame)?;
-    if header.kind != Kind::Request {
-        return Err(FrameError::WrongKind);
-    }
+    let op = header.kind.op().ok_or(FrameError::WrongKind)?;
     let mut r = Reader {
         buf: frame,
         pos: HEADER_LEN,
@@ -415,6 +470,7 @@ pub fn decode_request(frame: &[u8]) -> Result<(Header, Vec<ItemRef<'_>>), FrameE
             key,
             cost,
             rate: Rate::new(tokens, period_ns, burst),
+            op,
         });
     }
     r.finish()?;
@@ -628,9 +684,14 @@ pub struct ForwardStats {
     pub bad_replies: u64,
 }
 
+/// Items waiting for the next flush, with their tickets.
+type Queue = Vec<(Ticket, Item)>;
+
 #[derive(Debug, Default)]
 struct Peer {
-    queue: Vec<(Ticket, Item)>,
+    queue: Queue,
+    /// Charges, which go in frames of their own.
+    charges: Queue,
     /// Queued and awaiting a reply.
     in_flight: usize,
     /// The ring fingerprint of the peer's last reply.
@@ -720,6 +781,18 @@ impl Forwarder {
 
     /// Queues `item` for `to`. It goes out on the next [`Forwarder::flush`].
     pub fn submit(&mut self, to: SocketAddr, item: Item) -> Result<Ticket, SubmitError> {
+        self.enqueue(to, item, Op::Take)
+    }
+
+    /// Queues a charge of `item.cost` tokens to `item.key` at `to`: the
+    /// owner books them whether its bucket has them or not ([`Op::Charge`]).
+    /// Charges share the caps, retries and reply cache of decisions, so a
+    /// retried charge is booked once.
+    pub fn submit_charge(&mut self, to: SocketAddr, item: Item) -> Result<Ticket, SubmitError> {
+        self.enqueue(to, item, Op::Charge)
+    }
+
+    fn enqueue(&mut self, to: SocketAddr, item: Item, op: Op) -> Result<Ticket, SubmitError> {
         if item.key.is_empty() || item.key.len() > MAX_KEY_LEN {
             return Err(SubmitError::InvalidKey);
         }
@@ -734,71 +807,92 @@ impl Forwarder {
         }
         let ticket = Ticket(self.next_ticket);
         self.next_ticket += 1;
-        peer.queue.push((ticket, item));
+        match op {
+            Op::Take => peer.queue.push((ticket, item)),
+            Op::Charge => peer.charges.push((ticket, item)),
+        }
         peer.in_flight += 1;
         self.in_flight += 1;
         self.stats.submitted += 1;
         Ok(ticket)
     }
 
-    /// Cuts every peer's queue into frames of at most
+    /// Cuts every peer's queues into frames of at most
     /// [`ForwardConfig::max_batch`] decisions and
     /// [`ForwardConfig::max_datagram`] bytes, and returns them to send.
     pub fn flush(&mut self, now_us: u64) -> Vec<Transmit> {
         let mut out = Vec::new();
+        let queued: Vec<(SocketAddr, Kind, Queue)> = self
+            .peers
+            .iter_mut()
+            .flat_map(|(&to, peer)| {
+                [
+                    (to, Kind::Request, std::mem::take(&mut peer.queue)),
+                    (to, Kind::Charge, std::mem::take(&mut peer.charges)),
+                ]
+            })
+            .filter(|(_, _, q)| !q.is_empty())
+            .collect();
+        for (to, kind, queue) in queued {
+            self.cut(now_us, to, kind, &queue, &mut out);
+        }
+        out
+    }
+
+    fn cut(
+        &mut self,
+        now_us: u64,
+        to: SocketAddr,
+        kind: Kind,
+        queue: &[(Ticket, Item)],
+        out: &mut Vec<Transmit>,
+    ) {
         let max_batch = self.cfg.max_batch;
         let max_bytes = self.cfg.max_datagram;
         let deadline = now_us.saturating_add(self.attempt_us);
-        for (&to, peer) in self.peers.iter_mut() {
-            if peer.queue.is_empty() {
-                continue;
+        let mut start = 0;
+        while start < queue.len() {
+            let mut bytes = HEADER_LEN;
+            let mut end = start;
+            while end < queue.len() && end - start < max_batch {
+                let len = request_entry_len(&queue[end].1);
+                if bytes + len > max_bytes {
+                    break;
+                }
+                bytes += len;
+                end += 1;
             }
-            let queue = std::mem::take(&mut peer.queue);
-            let mut start = 0;
-            while start < queue.len() {
-                let mut bytes = HEADER_LEN;
-                let mut end = start;
-                while end < queue.len() && end - start < max_batch {
-                    let len = request_entry_len(&queue[end].1);
-                    if bytes + len > max_bytes {
-                        break;
-                    }
-                    bytes += len;
-                    end += 1;
-                }
-                let batch = self.next_batch;
-                self.next_batch = self.next_batch.wrapping_add(1);
-                let mut frame = Vec::with_capacity(bytes);
-                put_header(
-                    &mut frame,
-                    KIND_REQUEST,
-                    batch,
-                    self.fingerprint,
-                    end - start,
-                );
-                for (_, item) in &queue[start..end] {
-                    put_request_entry(&mut frame, item);
-                }
-                out.push(Transmit {
+            let batch = self.next_batch;
+            self.next_batch = self.next_batch.wrapping_add(1);
+            let mut frame = Vec::with_capacity(bytes);
+            put_header(
+                &mut frame,
+                kind.code(),
+                batch,
+                self.fingerprint,
+                end - start,
+            );
+            for (_, item) in &queue[start..end] {
+                put_request_entry(&mut frame, item);
+            }
+            out.push(Transmit {
+                to,
+                frame: frame.clone(),
+            });
+            self.batches.insert(
+                batch,
+                Batch {
                     to,
-                    frame: frame.clone(),
-                });
-                self.batches.insert(
-                    batch,
-                    Batch {
-                        to,
-                        tickets: queue[start..end].iter().map(|(t, _)| *t).collect(),
-                        frame,
-                        sends: 1,
-                        deadline,
-                    },
-                );
-                self.deadlines.insert((deadline, batch));
-                self.stats.batches += 1;
-                start = end;
-            }
+                    tickets: queue[start..end].iter().map(|(t, _)| *t).collect(),
+                    frame,
+                    sends: 1,
+                    deadline,
+                },
+            );
+            self.deadlines.insert((deadline, batch));
+            self.stats.batches += 1;
+            start = end;
         }
-        out
     }
 
     /// When [`Forwarder::poll`] next has something to do.
@@ -1074,8 +1168,16 @@ impl Responder {
 /// distinct rate, made the first time the rate is seen. Keys longer than
 /// the table's 32 bytes are kept as a 32-byte digest: their first 16 bytes
 /// and a 128-bit keyed hash of the whole key.
+///
+/// While some of the cluster's members are cut off, an owner decides at
+/// its side's share of each rate ([`RateTables::set_share`]): the tables
+/// stay those of the whole rates, so a key keeps its state, and run at
+/// the share until it is set back.
 pub struct RateTables {
     tables: RwLock<HashMap<Rate, Arc<Table>>>,
+    /// The share every table runs at, as a fraction; changed only under
+    /// the tables' write lock.
+    share: RwLock<(usize, usize)>,
     max_rates: usize,
     entries_per_rate: u32,
     digest_key: [[u8; KEY_LEN]; 2],
@@ -1098,10 +1200,34 @@ impl RateTables {
     pub fn new(max_rates: usize, entries_per_rate: u32) -> RateTables {
         RateTables {
             tables: RwLock::new(HashMap::new()),
+            share: RwLock::new((1, 1)),
             max_rates,
             entries_per_rate: entries_per_rate.clamp(1, crate::table::MAX_ENTRIES),
             digest_key: [crate::siphash::random_key(), crate::siphash::random_key()],
         }
+    }
+
+    /// Runs every table, and those made from now on, at `num / den` of
+    /// its rate ([`super::fallback::share`]), keeping each key's debt as
+    /// time; `1, 1` (or any `num >= den`) is the whole rate. Charges are
+    /// booked at the share too, as tokens.
+    pub fn set_share(&self, num: usize, den: usize) {
+        let tables = self.tables.write().unwrap_or_else(|e| e.into_inner());
+        let mut share = self.share.write().unwrap_or_else(|e| e.into_inner());
+        if *share == (num, den) {
+            return;
+        }
+        *share = (num, den);
+        for (rate, table) in tables.iter() {
+            // A share no table can hold (a burst rounded to one token of a
+            // period too long) leaves the table at its last rate.
+            let _ = table.reconfigure(&super::fallback::share(*rate, num, den));
+        }
+    }
+
+    /// The share set by [`RateTables::set_share`].
+    pub fn share(&self) -> (usize, usize) {
+        *self.share.read().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Distinct rates seen.
@@ -1109,7 +1235,8 @@ impl RateTables {
         self.tables.read().unwrap_or_else(|e| e.into_inner()).len()
     }
 
-    /// Decides `item` at `now_ns`.
+    /// Decides `item` at `now_ns`: takes its cost, or books it for a
+    /// charge ([`Op::Charge`]).
     pub fn decide(&self, item: &ItemRef<'_>, now_ns: u64) -> Answer {
         let table = match self.table(item.rate) {
             Ok(t) => t,
@@ -1124,7 +1251,11 @@ impl RateTables {
         } else {
             item.key
         };
-        match table.take(key, now_ns, item.cost) {
+        let decided = match item.op {
+            Op::Take => table.take(key, now_ns, item.cost),
+            Op::Charge => table.book(key, now_ns, item.cost),
+        };
+        match decided {
             Ok(d) => Answer::Decided(d),
             Err(e) => Answer::Refused(e.into()),
         }
@@ -1146,9 +1277,14 @@ impl RateTables {
         if tables.len() >= self.max_rates {
             return Err(Refusal::TooManyRates);
         }
+        rate.ticks().map_err(|_| Refusal::InvalidRate)?;
+        let (num, den) = self.share();
         let table = Arc::new(
-            Table::new(&TableConfig::new(self.entries_per_rate, rate))
-                .map_err(|_| Refusal::InvalidRate)?,
+            Table::new(&TableConfig::new(
+                self.entries_per_rate,
+                super::fallback::share(rate, num, den),
+            ))
+            .map_err(|_| Refusal::InvalidRate)?,
         );
         tables.insert(rate, table.clone());
         Ok(table)
@@ -1228,6 +1364,7 @@ mod driver {
 
     enum Cmd {
         Decide(SocketAddr, Item, Reply),
+        Charge(SocketAddr, Item, Reply),
         Fingerprint(u64),
         Stats(oneshot::Sender<(ForwardStats, ResponderStats)>),
         Stop,
@@ -1343,14 +1480,8 @@ mod driver {
         cmd: Cmd,
     ) -> bool {
         match cmd {
-            Cmd::Decide(to, item, reply) => match fwd.submit(to, item) {
-                Ok(ticket) => {
-                    waiting.insert(ticket, reply);
-                }
-                Err(e) => {
-                    let _ = reply.send(Err(ForwardError::Refused(e)));
-                }
-            },
+            Cmd::Decide(to, item, reply) => queued(waiting, fwd.submit(to, item), reply),
+            Cmd::Charge(to, item, reply) => queued(waiting, fwd.submit_charge(to, item), reply),
             Cmd::Fingerprint(f) => {
                 fwd.set_fingerprint(f);
                 resp.set_fingerprint(f);
@@ -1361,6 +1492,21 @@ mod driver {
             Cmd::Stop => return false,
         }
         true
+    }
+
+    fn queued(
+        waiting: &mut HashMap<Ticket, Reply>,
+        submitted: Result<Ticket, SubmitError>,
+        reply: Reply,
+    ) {
+        match submitted {
+            Ok(ticket) => {
+                waiting.insert(ticket, reply);
+            }
+            Err(e) => {
+                let _ = reply.send(Err(ForwardError::Refused(e)));
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1382,7 +1528,7 @@ mod driver {
             return;
         };
         match read_header(&frame).map(|h| h.kind) {
-            Ok(Kind::Request) => match resp.handle(now_us, from, &frame, decide) {
+            Ok(Kind::Request | Kind::Charge) => match resp.handle(now_us, from, &frame, decide) {
                 Ok(reply) => out.push(Transmit {
                     to: from,
                     frame: reply.to_vec(),
@@ -1418,13 +1564,24 @@ mod driver {
         /// queue: over a cap it fails at once with
         /// [`ForwardError::Refused`].
         pub async fn decide(&self, to: SocketAddr, item: Item) -> Result<Answer, ForwardError> {
+            self.ask(|reply| Cmd::Decide(to, item, reply)).await
+        }
+
+        /// Asks the owner at `to` to book `item.cost` tokens to `item.key`
+        /// whether its bucket has them or not ([`Op::Charge`]): how a node
+        /// hands over what it granted from its local budget once the owner
+        /// is back ([`super::super::fallback`]). Never waits for a queue,
+        /// like [`Forwarding::decide`].
+        pub async fn charge(&self, to: SocketAddr, item: Item) -> Result<Answer, ForwardError> {
+            self.ask(|reply| Cmd::Charge(to, item, reply)).await
+        }
+
+        async fn ask(&self, cmd: impl FnOnce(Reply) -> Cmd) -> Result<Answer, ForwardError> {
             let (reply, answer) = oneshot::channel();
-            self.tx
-                .try_send(Cmd::Decide(to, item, reply))
-                .map_err(|e| match e {
-                    mpsc::error::TrySendError::Full(_) => ForwardError::Refused(SubmitError::Full),
-                    mpsc::error::TrySendError::Closed(_) => ForwardError::Stopped,
-                })?;
+            self.tx.try_send(cmd(reply)).map_err(|e| match e {
+                mpsc::error::TrySendError::Full(_) => ForwardError::Refused(SubmitError::Full),
+                mpsc::error::TrySendError::Closed(_) => ForwardError::Stopped,
+            })?;
             answer.await.unwrap_or(Err(ForwardError::Stopped))
         }
 

@@ -91,6 +91,107 @@ fn a_request_round_trips() {
 }
 
 #[test]
+fn a_charge_round_trips_as_charges() {
+    let items = vec![item("a", 7), item("b", 300)];
+    let frame = encode_charge(9, 3, &items);
+    assert_eq!(read_header(&frame).unwrap().kind, Kind::Charge);
+    let (h, got) = decode_request(&frame).unwrap();
+    assert_eq!(
+        (h.kind, h.batch, h.fingerprint, h.count),
+        (Kind::Charge, 9, 3, 2)
+    );
+    let want: Vec<ItemRef<'_>> = items.iter().map(|i| i.view_as(Op::Charge)).collect();
+    assert_eq!(got, want);
+    // The same entries as a request, under another kind.
+    assert_eq!(frame[3..], encode_request(9, 3, &items)[3..]);
+    assert_eq!(decode_reply(&frame), Err(FrameError::WrongKind));
+}
+
+#[test]
+fn charges_and_decisions_go_in_frames_of_their_own() {
+    let mut f = fwd();
+    let take = f.submit(addr(1), item("k", 1)).unwrap();
+    let charge = f.submit_charge(addr(1), item("k", 40)).unwrap();
+    let other = f.submit_charge(addr(2), item("j", 2)).unwrap();
+    assert_eq!(f.in_flight_to(addr(1)), 2);
+    let mut out = f.flush(0);
+    out.sort_by_key(|t| (t.to, t.frame[2]));
+    assert_eq!(out.len(), 3);
+    let kinds: Vec<_> = out
+        .iter()
+        .map(|t| (t.to, read_header(&t.frame).unwrap().kind))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            (addr(1), Kind::Request),
+            (addr(1), Kind::Charge),
+            (addr(2), Kind::Charge)
+        ]
+    );
+    let (_, items) = decode_request(&out[1].frame).unwrap();
+    assert_eq!(items, vec![item("k", 40).view_as(Op::Charge)]);
+    // Each completes from its own reply.
+    let mut done = Vec::new();
+    for t in &out {
+        let h = read_header(&t.frame).unwrap();
+        done.extend(
+            f.receive(t.to, &encode_reply(h.batch, 0, &[allowed(0)]))
+                .unwrap(),
+        );
+    }
+    let mut tickets = tickets(&done);
+    tickets.sort();
+    assert_eq!(tickets, [take.0, charge.0, other.0]);
+    assert_eq!(f.in_flight(), 0);
+    // Charges count against the caps like decisions.
+    let mut f = Forwarder::new(
+        ForwardConfig {
+            max_in_flight_per_peer: 1,
+            ..ForwardConfig::default()
+        },
+        0,
+    )
+    .unwrap();
+    f.submit(addr(1), item("k", 1)).unwrap();
+    assert_eq!(
+        f.submit_charge(addr(1), item("k", 1)),
+        Err(SubmitError::PeerFull)
+    );
+    assert_eq!(
+        f.submit_charge(addr(1), item("", 1)),
+        Err(SubmitError::InvalidKey)
+    );
+}
+
+#[test]
+fn a_retried_charge_is_booked_once() {
+    let tables = RateTables::new(4, 1024);
+    let rate = Rate::new(1000, SEC, 1000);
+    let mut r = Responder::new(ResponderConfig::default()).unwrap();
+    let charge = encode_charge(
+        1,
+        0,
+        &[Item {
+            key: b"k".to_vec(),
+            cost: 600,
+            rate,
+        }],
+    );
+    let mut decide = |i: &ItemRef<'_>| tables.decide(i, 0);
+    let first = r.handle(0, addr(1), &charge, &mut decide).unwrap();
+    let again = r.handle(1_000, addr(1), &charge, &mut decide).unwrap();
+    assert_eq!(first, again);
+    assert_eq!(r.stats().replayed, 1);
+    // 400 left, not 0: the retry was answered from the cache.
+    let Answer::Decided(d) = tables.decide(&item("k", 1).view(), 0) else {
+        panic!()
+    };
+    assert!(d.allowed);
+    assert_eq!(d.remaining, 399);
+}
+
+#[test]
 fn a_reply_round_trips_every_status() {
     let mut answers = vec![
         allowed(9),
@@ -155,7 +256,7 @@ fn bad_frames_are_refused() {
     f[1] = 2;
     assert_eq!(decode_request(&f), Err(FrameError::BadMagic));
     let mut f = good.clone();
-    f[2] = 3;
+    f[2] = 4;
     assert_eq!(decode_request(&f), Err(FrameError::WrongKind));
     assert_eq!(decode_request(&reply), Err(FrameError::WrongKind));
     assert_eq!(decode_reply(&good), Err(FrameError::WrongKind));
@@ -286,7 +387,7 @@ proptest! {
     }
 
     #[test]
-    fn arbitrary_bytes_never_panic(bytes in prop::collection::vec(any::<u8>(), 0..512), head in 0u8..3) {
+    fn arbitrary_bytes_never_panic(bytes in prop::collection::vec(any::<u8>(), 0..512), head in 0u8..5) {
         // Mostly valid headers, so the entry parsers see the bytes.
         let mut frame = vec![MAGIC, VERSION, head];
         frame.extend_from_slice(&bytes);
@@ -717,7 +818,12 @@ fn malformed_requests_are_counted_and_not_decided() {
 fn rate_tables_limit_each_key_under_its_rate() {
     let t = RateTables::new(8, 1024);
     let rate = Rate::new(10, SEC, 10);
-    let ask = |key: &'static [u8], cost| ItemRef { key, cost, rate };
+    let ask = |key: &'static [u8], cost| ItemRef {
+        key,
+        cost,
+        rate,
+        op: Op::Take,
+    };
     for i in 0..10 {
         assert!(
             matches!(t.decide(&ask(b"a", 1), 0), Answer::Decided(d) if d.allowed),
@@ -735,6 +841,7 @@ fn rate_tables_limit_each_key_under_its_rate() {
         key: b"a",
         cost: 1,
         rate: Rate::new(5, SEC, 5),
+        op: Op::Take,
     };
     assert!(matches!(t.decide(&other, 0), Answer::Decided(d) if d.allowed && d.remaining == 4));
     assert_eq!(t.rates(), 2);
@@ -755,6 +862,7 @@ fn long_keys_are_digested_without_merging() {
             key: k,
             cost: 1,
             rate,
+            op: Op::Take,
         };
         assert!(matches!(t.decide(&item, 0), Answer::Decided(d) if d.allowed));
         assert!(matches!(t.decide(&item, 0), Answer::Decided(d) if !d.allowed));
@@ -765,7 +873,17 @@ fn long_keys_are_digested_without_merging() {
 fn rate_tables_refuse_what_they_cannot_decide() {
     let t = RateTables::new(1, 1);
     let ok = Rate::new(1, SEC, 2);
-    let ask = |key: &'static [u8], cost, rate| t.decide(&ItemRef { key, cost, rate }, 0);
+    let ask = |key: &'static [u8], cost, rate| {
+        t.decide(
+            &ItemRef {
+                key,
+                cost,
+                rate,
+                op: Op::Take,
+            },
+            0,
+        )
+    };
     assert_eq!(ask(b"", 1, ok), Answer::Refused(Refusal::InvalidKey));
     assert_eq!(ask(b"a", 3, ok), Answer::Refused(Refusal::CostExceedsBurst));
     assert!(matches!(ask(b"a", 1, ok), Answer::Decided(_)));
@@ -781,7 +899,8 @@ fn rate_tables_refuse_what_they_cannot_decide() {
             &ItemRef {
                 key: b"a",
                 cost: 1,
-                rate: Rate::new(0, SEC, 1)
+                rate: Rate::new(0, SEC, 1),
+                op: Op::Take,
             },
             0
         ),
@@ -802,7 +921,7 @@ fn rate_tables_share_one_table_between_threads() {
                     (0..500)
                         .filter(|_| {
                             matches!(
-                                t.decide(&ItemRef { key: b"shared", cost: 1, rate }, 0),
+                                t.decide(&ItemRef { key: b"shared", cost: 1, rate, op: Op::Take }, 0),
                                 Answer::Decided(d) if d.allowed
                             )
                         })
@@ -1078,6 +1197,48 @@ mod driver {
         // Concurrent decisions shared datagrams.
         assert!(fs.batches < 1000, "{fs:?}");
         sender.stop().await;
+        owner.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_charge_is_booked_on_the_owner() {
+        let (tables, decide) = owner_tables();
+        let owner = spawn(
+            socket().await,
+            patient(),
+            remembering(),
+            Arc::new(Plaintext),
+            decide,
+        )
+        .unwrap();
+        let sender = spawn(
+            socket().await,
+            patient(),
+            remembering(),
+            Arc::new(Plaintext),
+            never,
+        )
+        .unwrap();
+        let to = owner.local_addr();
+        let rate = Rate::new(1, 3600 * SEC, 100);
+        let item = |cost| Item {
+            key: b"tenant:7".to_vec(),
+            cost,
+            rate,
+        };
+        // 70 granted elsewhere while the owner was out of reach.
+        let charged = sender.charge(to, item(70)).await.unwrap();
+        assert!(matches!(charged, Answer::Decided(d) if d.allowed && d.remaining == 30));
+        let mut allowed = 0;
+        for _ in 0..100 {
+            if let Answer::Decided(d) = sender.decide(to, item(1)).await.unwrap() {
+                allowed += u32::from(d.allowed);
+            }
+        }
+        assert_eq!(allowed, 30);
+        assert_eq!(tables.rates(), 1);
+        sender.stop().await;
+        assert_eq!(sender.charge(to, item(1)).await, Err(ForwardError::Stopped));
         owner.stop().await;
     }
 

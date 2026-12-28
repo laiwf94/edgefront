@@ -7,9 +7,13 @@
 //! (edgefront-core's `cluster::swim`), which moves only the keys it must
 //! when a member joins or leaves. [`forward`] carries decisions to their
 //! owner in batches over UDP, with retries that never take tokens twice,
-//! timeouts, and caps on what may be in flight.
+//! timeouts, and caps on what may be in flight. [`fallback`] decides keys
+//! whose owner is out of reach from local budgets, each node's share of
+//! the limit, and hands what they granted to the owner when it returns.
 
+pub mod fallback;
 pub mod forward;
 pub mod ring;
 
+pub use fallback::{Fallback, FallbackConfig, Route};
 pub use ring::{Ring, RingConfig, RingError};
