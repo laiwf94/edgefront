@@ -112,7 +112,9 @@ struct Slots {
     /// Leases held: on a connection, opening one or about to take an idle
     /// one. Taken on the workers without a lock.
     busy: AtomicUsize,
-    /// Idle connections and when each went idle, the latest last. Only
+    /// Idle connections and when each stops being kept, [`IDLE_TIMEOUT`]
+    /// after it went idle, the latest last: the copy that takes one
+    /// compares the time with the clock, and works out no duration. Only
     /// a copy's task takes one, when it sends, and gives it back, when
     /// its answer ends; the lease itself never touches the list.
     idle: Mutex<Vec<(Conn, Instant)>>,
@@ -129,8 +131,8 @@ impl Slots {
     /// otherwise the copy finds out when it sends, and goes again.
     fn take_idle(&self) -> Option<Conn> {
         loop {
-            let (mut conn, since) = self.idle().pop()?;
-            if since.elapsed() < IDLE_TIMEOUT && conn.is_open() {
+            let (mut conn, expires) = self.idle().pop()?;
+            if Instant::now() < expires && conn.is_open() {
                 return Some(conn);
             }
         }
@@ -447,7 +449,10 @@ impl LeasedBody {
         };
         if self.keep_alive && conn.data().is_empty() {
             lease.kept = true;
-            lease.slots.idle().push((conn, Instant::now()));
+            lease
+                .slots
+                .idle()
+                .push((conn, Instant::now() + IDLE_TIMEOUT));
             lease.slots.end();
         }
     }

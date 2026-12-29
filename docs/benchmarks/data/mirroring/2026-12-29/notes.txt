@@ -1,0 +1,24 @@
+29 December: the proxy's own part of a copy (#98)
+
+Host: 4-vCPU VM, Intel Xeon @ 2.10GHz, rustc 1.100.1.
+
+Builds: benches/shadow.rs as of this commit, built twice:
+  shadow-old  crates/edgefront-proxy/src as of main at c554e3e
+  shadow-new  crates/edgefront-proxy/src with the one-pass answer head
+              and the idle connection's expiry (this commit)
+
+Instructions (callgrind.txt): each build run under
+  valgrind --tool=callgrind ./shadow-<build> --bench --profile-time 4 '^shadow_copy/<case>$'
+and summed by per.sh: the instructions under the bench's iter_custom
+(the sending thread: the copy, the runtime, the bench building the
+request and reading the body) divided by the number of leases.
+Instructions are counted in user space only; the system calls are the
+same in both builds (strace: one sendto, one recvfrom and one epoll_wait
+a copy on the sending thread).
+
+Time (rounds.txt, paired.md): rounds.sh 8, the two builds alternating
+in each round, every case 1 s warm-up and 3 s measured, criterion's
+median of the sending thread's CPU per copy. paired.py pairs the builds
+by round. The host's own spread (floor_get 14.3 to 16.3 us across rounds)
+is several times the change, so the times do not resolve it; the
+instruction counts do.

@@ -20,6 +20,11 @@
 //! on loopback include waking the shadow's thread on its CPU.
 //! `floor_get_busy_shadow` does the same against a shadow that spins
 //! instead of sleeping, so the difference is that wake-up.
+//! `get_busy_shadow` sends whole copies to that spinning shadow, so
+//! `get_busy_shadow` less `floor_get_busy_shadow` is the proxy's own part
+//! of a copy with no shadow's wake-up on either side: the copy's code,
+//! the runtime's and its `epoll_wait`, which a blocking socket does not
+//! need.
 
 use std::hint::black_box;
 use std::sync::{Arc, Barrier};
@@ -200,13 +205,21 @@ fn copy(c: &mut Criterion) {
     let addr = shadow();
     let conns = Arc::new(ShadowConns::new(4, Duration::from_secs(1), 0, None));
     let body = Bytes::from(vec![b'x'; 1024]);
-    for (name, post) in [("get", false), ("post_1k", true)] {
+    let get = b"GET /copy?n=1 HTTP/1.1\r\nhost: shadow\r\n\r\n".to_vec();
+    // Its own connection pool: the spinning shadow takes one connection.
+    let busy_conns = Arc::new(ShadowConns::new(1, Duration::from_secs(1), 0, None));
+    let busy_copies = busy_shadow(get.len());
+    for (name, post, conns, addr) in [
+        ("get", false, &conns, &addr),
+        ("post_1k", true, &conns, &addr),
+        ("get_busy_shadow", false, &busy_conns, &busy_copies),
+    ] {
         g.bench_function(name, |b| {
             b.iter_custom(|iters| {
                 rt.block_on(async {
                     let start = thread_cpu();
                     for _ in 0..iters {
-                        let lease = conns.lease(&addr).expect("room");
+                        let lease = conns.lease(addr).expect("room");
                         let req = Request::builder()
                             .header(http::header::HOST, "shadow")
                             .uri("/copy?n=1");
@@ -234,7 +247,6 @@ fn copy(c: &mut Criterion) {
     // work and the wake-up of its thread, which run on the sender's CPU.
     // Against a shadow that spins on its socket instead of sleeping
     // (`floor_get_busy_shadow`), no wake-up of the shadow is needed.
-    let get = b"GET /copy?n=1 HTTP/1.1\r\nhost: shadow\r\n\r\n".to_vec();
     let mut post =
         b"POST /copy?n=1 HTTP/1.1\r\nhost: shadow\r\ncontent-length: 1024\r\n\r\n".to_vec();
     post.extend_from_slice(&body);

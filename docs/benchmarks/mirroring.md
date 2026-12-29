@@ -483,6 +483,32 @@ The fast set shows a cost. At 100% mirrored, the primary's p99 rose by a median 
 
 So the cost is real and is the copies' CPU on the proxy's two cores, as on 20 December. Hosts where a copy costs about 11 µs hide it, and hosts where it costs 15 to 16 µs show it. More pooled rounds will not reach +2% at 100% to a fast shadow. A copy has to cost less. Of the 17.8 µs a whole copy takes on the sending thread ([Where a copy's CPU goes](#where-a-copys-cpu-goes-23-december)), the proxy's own code is 2.4 µs. About 10 µs is waking the shadow's thread, which loopback bills to the proxy's CPU and a shadow on another host would not. The next step cuts the first and sets the second apart.
 
+## The proxy's own part, cut and set apart (29 December)
+
+The answer's head is now parsed in one pass. `shadow::wire` used to find the empty line, split the head into lines a second time, and fill an array of 100 header fields. `head_of` then searched that array three times, for `Connection`, `Transfer-Encoding` and `Content-Length`. Now each line is checked as it is found, and each field goes straight into the little a copy needs: whether `Connection` lists `close` or `keep-alive`, the last `Transfer-Encoding` value, and the one `Content-Length` with a flag when the values disagree. Token and text characters are looked up in tables instead of searched. A line that has ended and is broken fails at once, without waiting for the rest of the head. An idle connection is now stored with the time it expires, so the copy that reuses it compares two times and works out no duration.
+
+Measured with callgrind, which counts instructions and so is not thrown off by a noisy host, on `benches/shadow.rs` built against main at c554e3e and against this change ([data](data/mirroring/2026-12-29/callgrind.txt), [how](data/mirroring/2026-12-29/notes.txt)):
+
+| case | instructions per copy, before | after | change |
+|---|---:|---:|---:|
+| whole copy, GET (`get`) | 8,420 | 7,365 | −1,055 (−12.5%) |
+| whole copy to a shadow that never sleeps (`get_busy_shadow`) | 8,419 | 7,367 | −1,052 (−12.5%) |
+
+That is everything the sending thread does in user space for a copy: the copy, the runtime, and the bench building the request and reading the body. The answer's head was about 1,390 of those instructions (`parse_head` 1,061 and `head_of` 326) and is now about 370. The system calls are unchanged, as `strace` shows: one `sendto`, one `recvfrom` and one `epoll_wait` a copy.
+
+The shadow's wake-up is now set apart in the bench. A new case, `get_busy_shadow`, sends whole copies to the shadow that spins instead of sleeping. So `get_busy_shadow` less `floor_get_busy_shadow` is the proxy's own part of a copy with no shadow wake-up on either side: the copy's code, the runtime, and the `epoll_wait` that a blocking socket does not need. Eight rounds alternated the two builds ([rounds](data/mirroring/2026-12-29/rounds.txt), [paired](data/mirroring/2026-12-29/paired.md)), on a 4-vCPU Xeon @ 2.10GHz:
+
+| case | before | after | paired change (min to max) |
+|---|---:|---:|---:|
+| `get` | 18.56 µs | 18.20 µs | −0.33 µs (−2.05 to +1.20) |
+| `get_busy_shadow` | 10.79 µs | 10.78 µs | −0.09 µs (−1.23 to +1.77) |
+| `floor_get` | 15.45 µs | 15.39 µs | −0.04 µs (−0.79 to +2.01) |
+| `floor_get_busy_shadow` | 7.72 µs | 7.44 µs | −0.23 µs (−0.93 to +2.09) |
+| own part, sleeping shadow (`get` − `floor_get`) | 3.56 µs | 2.30 µs | −0.75 µs (−1.67 to +2.00) |
+| own part, no shadow wake-up (`get_busy_shadow` − `floor_get_busy_shadow`) | 3.21 µs | 2.98 µs | −0.19 µs (−2.15 to +2.29) |
+
+On this host the floor alone moved by up to 2 µs from round to round, so the times do not resolve a change of about 0.3 µs. The instruction counts do. With the wake-up set apart, the proxy's own part of a copy is about 3 µs on this host. Most of it is now the runtime's: its park, the `epoll_wait`, the timer wheel and the socket's readiness. The copy's own code is a small share of it. Against a sleeping shadow on the same host, a copy costs 18 µs. So most of what a copy costs the primaries on loopback is still the shadow's wake-up, billed to the proxy's CPU, which a shadow on another host would not cost.
+
 ## What is left
 
 The week's target is not met. Mirroring costs the primary's p99 a few percent with a slow shadow and about 10% with a shadow that takes every copy, and in both cases the cost follows the proxy CPU the copies add: 2.5 to 4.4 µs per request with a slow shadow, 13.6 µs with every request mirrored to a fast one. The proxy here runs on two CPUs, and copies are built, written and read on the same workers as the primaries, so a primary that becomes ready while a worker is busy with a copy waits for it. p50 stays where it was, which fits that reading, but no profile has confirmed it yet.
@@ -497,4 +523,6 @@ Since 24 December a quiet host has re-measured both scenarios with 40 rounds eac
 
 Since 25 December `scripts/bench-mirroring-pooled.sh` probes the host, runs sets of both scenarios only while it stays quiet, and pools them with 24 December's while the proxy is unchanged ([Pooling sets while the host stays quiet](#pooling-sets-while-the-host-stays-quiet-25-december)). That day's first host was too noisy for any set, and the second turned noisy during the one set it started. On 26 December a third host, and then a fourth as fast as 24 December's but with short stalls in most probes, were quiet for single probes only, and no set ran. 24 December's own probes would have passed the 15% limit once in four. On 27 December a fifth host stayed quiet through two pairs of sets: pooled over 80 rounds, fast 10% is within +2% and the other three bounds are +2.3% to +3.0%, every interval still containing zero ([Eighty rounds each](#eighty-rounds-each-27-december)). A sixth host that day ran one slow set but was noisy right after it, so the set is not pooled. Pooled by hand, it would leave the slow bounds at +2.4% and +2.5% ([A sixth host, one slow set](#a-sixth-host-one-slow-set-27-december-later)). On 28 December a seventh host did the same, and with both unpooled sets added by hand the slow bounds would be +2.8% and +2.5% ([A seventh host, one slow set again](#a-seventh-host-one-slow-set-again-28-december)). Later that day an eighth host ran a pair of sets, but the probe after the fast set was noisy, so nothing was pooled. Its fast set shows a cost at 100% mirrored, +9.0% (+5.1% to +13.1%), and pooled by hand over 100 rounds +2.6% (+0.1% to +4.7%). Across the hosts, the change follows the copy's proxy CPU: about 0% where a copy costs 11 µs, +9% where it costs 16 µs ([A cost shows at 100% to a fast shadow](#a-cost-shows-at-100-to-a-fast-shadow-28-december-later)).
 
-#98 keeps a task for the rest: a cost now shows at 100% to a fast shadow, so cut a copy's CPU. Cut the proxy's own 2.4 to 2.9 µs a copy (the lease, the head, the parse and the task), and set apart the shadow's wake-up that loopback bills to the proxy. Then re-run the script without `POOL_WITH`, since the proxy will differ from 0ebfcff, until every upper bound is at most +2%.
+Since 29 December the proxy's own part of a copy is cut and set apart ([The proxy's own part, cut and set apart](#the-proxys-own-part-cut-and-set-apart-29-december)). The answer's head is parsed in one pass, and a copy takes 12.5% fewer instructions on the sending thread (8,420 to 7,365). With the shadow's wake-up set apart, what is left of the proxy's part is about 3 µs, mostly the runtime's.
+
+#98 keeps a task for the rest: re-run `scripts/bench-mirroring-pooled.sh` without `POOL_WITH`, since the proxy now differs from 0ebfcff, on a host as quiet as 24 December's, until every upper bound is at most +2%.

@@ -169,22 +169,14 @@ fn parse_decimal(digits: &[u8]) -> Option<u64> {
     })
 }
 
-/// One header field of an answer's head.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct Field<'a> {
-    name: &'a [u8],
-    value: &'a [u8],
-}
-
-/// An answer's head, parsed from the front of the buffer.
-#[derive(Debug, PartialEq, Eq)]
-struct Parsed<'a, 'f> {
+/// An answer's status line, parsed from the front of the buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Status {
     /// The head's length, its empty line included.
     len: usize,
     /// `HTTP/1.x`'s x.
     minor: u8,
     code: u16,
-    fields: &'f [Field<'a>],
 }
 
 /// Why a head could not be parsed.
@@ -200,48 +192,128 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
+/// Token characters (RFC 9110, section 5.6.2), by byte.
+const TCHAR: [bool; 256] = {
+    let mut t = [false; 256];
+    let mut i = 0;
+    while i < 256 {
+        let b = i as u8;
+        t[i] = b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'!' | b'#'
+                    | b'$'
+                    | b'%'
+                    | b'&'
+                    | b'\''
+                    | b'*'
+                    | b'+'
+                    | b'-'
+                    | b'.'
+                    | b'^'
+                    | b'_'
+                    | b'`'
+                    | b'|'
+                    | b'~'
+            );
+        i += 1;
+    }
+    t
+};
+
+/// Characters of a field value or reason phrase, by byte: visible, a
+/// space or a tab, or obs-text.
+const TEXT: [bool; 256] = {
+    let mut t = [false; 256];
+    let mut i = 0;
+    while i < 256 {
+        let b = i as u8;
+        t[i] = b == b'\t' || (b >= b' ' && b <= b'~') || b >= 0x80;
+        i += 1;
+    }
+    t
+};
+
 /// A token character (RFC 9110, section 5.6.2).
 fn is_tchar(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
+    TCHAR[usize::from(b)]
 }
 
 /// A character of a field value or reason phrase: visible, a space or a
 /// tab, or obs-text.
 fn is_text(b: u8) -> bool {
-    b == b'\t' || (b' '..=b'~').contains(&b) || b >= 0x80
+    TEXT[usize::from(b)]
 }
 
-/// The answer head at the front of `buf`, its fields in `fields`, or
-/// `None` while its empty line has not arrived. The status line is
-/// `HTTP/1.0` or `HTTP/1.1`, a three-digit code and an optional reason;
-/// each field is a token, a colon and a value, with lines ended by CRLF.
-/// Folded lines are refused, as RFC 9112 lets a client do.
-fn parse_head<'a, 'f>(
+/// The answer head at the front of `buf`, or `None` while its empty line
+/// has not arrived. The status line is `HTTP/1.0` or `HTTP/1.1`, a
+/// three-digit code and an optional reason; each field is a token, a
+/// colon and a value, with lines ended by CRLF. Folded lines are refused,
+/// as RFC 9112 lets a client do.
+///
+/// One pass over the head: each field is handed to `field`, name and
+/// value (trimmed), as its line is checked, so the caller keeps only what
+/// it needs of them and nothing is gathered or scanned twice. A line
+/// already broken is refused at once, even before the head is complete;
+/// while it is incomplete, `field` may have seen some of its fields, and
+/// sees them again on the next call.
+fn parse_head<'a>(
     buf: &'a [u8],
-    fields: &'f mut [Field<'a>; MAX_HEADERS],
-) -> Result<Option<Parsed<'a, 'f>>, HeadError> {
+    mut field: impl FnMut(&'a [u8], &'a [u8]),
+) -> Result<Option<Status>, HeadError> {
     const PREFIX: &[u8] = b"HTTP/1.";
     if !buf[..buf.len().min(PREFIX.len())].eq(&PREFIX[..buf.len().min(PREFIX.len())]) {
         return Err(HeadError::Invalid);
     }
-    let Some(end) = find(buf, b"\r\n\r\n") else {
-        return Ok(None);
-    };
-    // Lines end at CRLF only: a bare CR or LF stays in its line, where
-    // no status line, name or value allows it.
-    let mut rest = Some(&buf[..end]);
-    let mut lines = std::iter::from_fn(|| {
-        let text = rest?;
-        match find(text, b"\r\n") {
-            Some(i) => {
-                rest = Some(&text[i + 2..]);
-                Some(&text[..i])
-            }
-            None => rest.take(),
+    let mut pos = 0;
+    let mut status = None;
+    let mut fields = 0;
+    loop {
+        let rest = &buf[pos..];
+        let Some(lf) = rest.iter().position(|&b| b == b'\n') else {
+            return Ok(None);
+        };
+        // Lines end at CRLF only: a bare LF ends no line, and is allowed
+        // in none, so the head is broken; a bare CR stays in its line,
+        // where no status line, name or value allows it.
+        if lf == 0 || rest[lf - 1] != b'\r' {
+            return Err(HeadError::Invalid);
         }
-    });
-    let status = lines.next().ok_or(HeadError::Invalid)?;
-    let (minor, code) = match status {
+        let line = &rest[..lf - 1];
+        pos += lf + 1;
+        let Some((minor, code)) = status else {
+            status = Some(status_line(line)?);
+            continue;
+        };
+        if line.is_empty() {
+            return Ok(Some(Status {
+                len: pos,
+                minor,
+                code,
+            }));
+        }
+        let colon = line
+            .iter()
+            .position(|&b| b == b':')
+            .ok_or(HeadError::Invalid)?;
+        let (name, value) = (&line[..colon], line[colon + 1..].trim_ascii());
+        if name.is_empty()
+            || !name.iter().all(|&b| is_tchar(b))
+            || !value.iter().all(|&b| is_text(b))
+        {
+            return Err(HeadError::Invalid);
+        }
+        if fields == MAX_HEADERS {
+            return Err(HeadError::TooMany);
+        }
+        fields += 1;
+        field(name, value);
+    }
+}
+
+/// `HTTP/1.x`'s x and the code of a status line, CRLF left off.
+fn status_line(line: &[u8]) -> Result<(u8, u16), HeadError> {
+    match line {
         [
             b'H',
             b'T',
@@ -262,33 +334,45 @@ fn parse_head<'a, 'f>(
             let code = [a, b, c]
                 .iter()
                 .fold(0u16, |n, &&d| n * 10 + u16::from(d - b'0'));
-            (m - b'0', code)
+            Ok((m - b'0', code))
         }
-        _ => return Err(HeadError::Invalid),
-    };
-    let mut n = 0;
-    for line in lines {
-        let colon = line
-            .iter()
-            .position(|&b| b == b':')
-            .ok_or(HeadError::Invalid)?;
-        let (name, value) = (&line[..colon], line[colon + 1..].trim_ascii());
-        if name.is_empty()
-            || !name.iter().all(|&b| is_tchar(b))
-            || !value.iter().all(|&b| is_text(b))
-        {
-            return Err(HeadError::Invalid);
-        }
-        let slot = fields.get_mut(n).ok_or(HeadError::TooMany)?;
-        *slot = Field { name, value };
-        n += 1;
+        _ => Err(HeadError::Invalid),
     }
-    Ok(Some(Parsed {
-        len: end + 4,
-        minor,
-        code,
-        fields: &fields[..n],
-    }))
+}
+
+/// What a copy needs of an answer's header fields, kept as
+/// [`parse_head`] hands them over.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Fields<'a> {
+    /// A `Connection` field lists `close`.
+    close: bool,
+    /// A `Connection` field lists `keep-alive`.
+    keep_alive: bool,
+    /// The last `Transfer-Encoding` field's value.
+    codings: Option<&'a [u8]>,
+    /// The one length every `Content-Length` gives so far, if any.
+    length: Option<u64>,
+    /// The `Content-Length` fields disagree, or one is not a number.
+    bad_length: bool,
+}
+
+impl<'a> Fields<'a> {
+    fn add(&mut self, name: &'a [u8], value: &'a [u8]) {
+        if name.eq_ignore_ascii_case(CONTENT_LENGTH.as_str().as_bytes()) {
+            match one_length(std::iter::once(value)) {
+                Ok(Some(n)) if self.length.is_none_or(|l| l == n) => self.length = Some(n),
+                _ => self.bad_length = true,
+            }
+        } else if name.eq_ignore_ascii_case(TRANSFER_ENCODING.as_str().as_bytes()) {
+            self.codings = Some(value);
+        } else if name.eq_ignore_ascii_case(CONNECTION.as_str().as_bytes()) {
+            for t in value.split(|&b| b == b',') {
+                let t = t.trim_ascii();
+                self.close |= t.eq_ignore_ascii_case(b"close");
+                self.keep_alive |= t.eq_ignore_ascii_case(b"keep-alive");
+            }
+        }
+    }
 }
 
 /// The size of the chunk whose size line starts `buf`, and the line's
@@ -330,15 +414,6 @@ pub(super) fn chunk_size(buf: &[u8]) -> Result<Option<(usize, u64)>, ()> {
         n = n << 4 | u64::from(v);
     }
     Ok(Some((eol + 2, n)))
-}
-
-/// Whether a `Connection` field of `fields` lists `token`.
-fn connection_has(fields: &[Field<'_>], token: &[u8]) -> bool {
-    fields
-        .iter()
-        .filter(|h| h.name.eq_ignore_ascii_case(CONNECTION.as_str().as_bytes()))
-        .flat_map(|h| h.value.split(|&b| b == b','))
-        .any(|t| t.trim_ascii().eq_ignore_ascii_case(token))
 }
 
 /// Why an exchange failed.
@@ -559,11 +634,11 @@ impl Conn {
         let mut got_any = !self.data().is_empty();
         loop {
             if !self.data().is_empty() {
-                let mut fields = [Field::default(); MAX_HEADERS];
-                match parse_head(self.data(), &mut fields) {
-                    Ok(Some(resp)) => {
-                        let (code, n) = (resp.code, resp.len);
-                        let head = head_of(method, &resp)?;
+                let mut fields = Fields::default();
+                match parse_head(self.data(), |n, v| fields.add(n, v)) {
+                    Ok(Some(status)) => {
+                        let (code, n) = (status.code, status.len);
+                        let head = head_of(method, status, &fields)?;
                         self.consume(n);
                         match head {
                             Some(head) => return Ok(head),
@@ -597,7 +672,7 @@ impl Conn {
 
 /// The head of a parsed answer to a request with `method`, or `None` for
 /// an interim one.
-fn head_of(method: &Method, resp: &Parsed<'_, '_>) -> Result<Option<Head>, Failed> {
+fn head_of(method: &Method, resp: Status, fields: &Fields<'_>) -> Result<Option<Head>, Failed> {
     let protocol = || Failed::Wire(ClientError::Protocol);
     let status = StatusCode::from_u16(resp.code).map_err(|_| protocol())?;
     // A copy never asks to switch protocols, so a 101 is not an answer it
@@ -614,25 +689,17 @@ fn head_of(method: &Method, resp: &Parsed<'_, '_>) -> Result<Option<Head>, Faile
         Version::HTTP_10
     };
     let mut keep_alive = if version == Version::HTTP_11 {
-        !connection_has(resp.fields, b"close")
+        !fields.close
     } else {
-        connection_has(resp.fields, b"keep-alive")
+        fields.keep_alive
     };
-    // The last Transfer-Encoding field's last coding decides.
-    let codings = resp
-        .fields
-        .iter()
-        .rfind(|h| {
-            h.name
-                .eq_ignore_ascii_case(TRANSFER_ENCODING.as_str().as_bytes())
-        })
-        .map(|h| h.value);
     let decoder = if *method == Method::HEAD
         || status == StatusCode::NO_CONTENT
         || status == StatusCode::NOT_MODIFIED
     {
         Decoder::Length(0)
-    } else if let Some(codings) = codings {
+    } else if let Some(codings) = fields.codings {
+        // The last Transfer-Encoding field's last coding decides.
         let chunked = codings
             .rsplit(|&b| b == b',')
             .next()
@@ -644,16 +711,10 @@ fn head_of(method: &Method, resp: &Parsed<'_, '_>) -> Result<Option<Head>, Faile
             keep_alive = false;
             Decoder::Close
         }
+    } else if fields.bad_length {
+        return Err(protocol());
     } else {
-        let lengths = resp
-            .fields
-            .iter()
-            .filter(|h| {
-                h.name
-                    .eq_ignore_ascii_case(CONTENT_LENGTH.as_str().as_bytes())
-            })
-            .map(|h| h.value);
-        match one_length(lengths).map_err(Failed::Wire)? {
+        match fields.length {
             Some(n) => Decoder::Length(n),
             None => {
                 keep_alive = false;
@@ -979,22 +1040,14 @@ mod tests {
             ),
         ];
         for (wire, want) in cases {
-            let mut fields = [Field::default(); MAX_HEADERS];
-            let got = parse_head(wire, &mut fields).map(|p| {
-                p.map(|p| {
-                    let f = p
-                        .fields
-                        .iter()
-                        .map(|f| {
-                            (
-                                String::from_utf8_lossy(f.name).into_owned(),
-                                String::from_utf8_lossy(f.value).into_owned(),
-                            )
-                        })
-                        .collect::<Vec<_>>();
-                    (p.len, p.minor, p.code, f)
-                })
-            });
+            let mut fields = Vec::new();
+            let got = parse_head(wire, |n, v| {
+                fields.push((
+                    String::from_utf8_lossy(n).into_owned(),
+                    String::from_utf8_lossy(v).into_owned(),
+                ))
+            })
+            .map(|p| p.map(|p| (p.len, p.minor, p.code, fields)));
             let want = want.map(|w| {
                 w.map(|(l, m, c, f)| {
                     let f = f
@@ -1011,8 +1064,154 @@ mod tests {
             many.extend_from_slice(format!("x-{i}: {i}\r\n").as_bytes());
         }
         many.extend_from_slice(b"\r\n");
-        let mut fields = [Field::default(); MAX_HEADERS];
-        assert_eq!(parse_head(&many, &mut fields), Err(HeadError::TooMany));
+        assert_eq!(parse_head(&many, |_, _| {}), Err(HeadError::TooMany));
+        // Exactly the most is allowed.
+        let mut most = b"HTTP/1.1 200 OK\r\n".to_vec();
+        for i in 0..MAX_HEADERS {
+            most.extend_from_slice(format!("x-{i}: {i}\r\n").as_bytes());
+        }
+        most.extend_from_slice(b"\r\n");
+        let mut seen = 0;
+        let got = parse_head(&most, |_, _| seen += 1);
+        assert_eq!(got.map(|s| s.map(|s| s.len)), Ok(Some(most.len())));
+        assert_eq!(seen, MAX_HEADERS);
+    }
+
+    #[test]
+    fn a_broken_line_is_refused_before_the_head_is_complete() {
+        // A line that has ended and can never be valid needs no more of
+        // the head; a line still arriving is not judged.
+        for wire in [
+            &b"HTTP/1.1 200 OK\r\nno colon\r\n"[..],
+            b"HTTP/1.1 200 OK\r\nx: a\n",
+            b"HTTP/1.1 20\r\n",
+            b"HTTP/1.1 200 OK\n",
+            b"\n",
+        ] {
+            assert_eq!(
+                parse_head(wire, |_, _| {}),
+                Err(HeadError::Invalid),
+                "{:?}",
+                String::from_utf8_lossy(wire)
+            );
+        }
+        for wire in [
+            &b"HTTP/1.1 200 OK\r\nno colon"[..],
+            b"HTTP/1.1 200 OK\r\nx: a\r",
+            b"HTTP/1.1 20",
+        ] {
+            assert_eq!(parse_head(wire, |_, _| {}), Ok(None));
+        }
+    }
+
+    /// The head [`head_of`] makes of `wire`'s answer to `method`.
+    fn head(method: &Method, wire: &[u8]) -> Result<Option<(u16, Decoder, bool)>, ClientError> {
+        let mut fields = Fields::default();
+        let status = parse_head(wire, |n, v| fields.add(n, v))
+            .expect("a head")
+            .expect("all of it");
+        match head_of(method, status, &fields) {
+            Ok(h) => Ok(h.map(|h| (h.status.as_u16(), h.decoder, h.keep_alive))),
+            Err(Failed::Wire(e)) => Err(e),
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+
+    #[test]
+    fn answers_are_framed_by_their_fields() {
+        let get = Method::GET;
+        type Want = Result<Option<(u16, Decoder, bool)>, ClientError>;
+        let cases: &[(&Method, &[u8], Want)] = &[
+            (
+                &get,
+                b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n",
+                Ok(Some((200, Decoder::Length(2), true))),
+            ),
+            (
+                &get,
+                b"HTTP/1.1 200 OK\r\nContent-Length: 3, 3\r\ncontent-length: 3\r\n\r\n",
+                Ok(Some((200, Decoder::Length(3), true))),
+            ),
+            (
+                &get,
+                b"HTTP/1.1 200 OK\r\ncontent-length: 3\r\ncontent-length: 4\r\n\r\n",
+                Err(ClientError::Protocol),
+            ),
+            (
+                &get,
+                b"HTTP/1.1 200 OK\r\ncontent-length: x\r\n\r\n",
+                Err(ClientError::Protocol),
+            ),
+            // A Transfer-Encoding outranks a broken Content-Length, and
+            // so do a HEAD and a 204.
+            (
+                &get,
+                b"HTTP/1.1 200 OK\r\ncontent-length: x\r\ntransfer-encoding: chunked\r\n\r\n",
+                Ok(Some((200, Decoder::Chunked(Chunk::Size), true))),
+            ),
+            (
+                &Method::HEAD,
+                b"HTTP/1.1 200 OK\r\ncontent-length: x\r\n\r\n",
+                Ok(Some((200, Decoder::Length(0), true))),
+            ),
+            (
+                &get,
+                b"HTTP/1.1 204 No Content\r\ncontent-length: x\r\n\r\n",
+                Ok(Some((204, Decoder::Length(0), true))),
+            ),
+            // The last Transfer-Encoding field's last coding decides.
+            (
+                &get,
+                b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\nTransfer-Encoding: gzip\r\n\r\n",
+                Ok(Some((200, Decoder::Close, false))),
+            ),
+            (
+                &get,
+                b"HTTP/1.1 200 OK\r\ntransfer-encoding: gzip, Chunked\r\n\r\n",
+                Ok(Some((200, Decoder::Chunked(Chunk::Size), true))),
+            ),
+            (
+                &get,
+                b"HTTP/1.0 200 OK\r\ntransfer-encoding: chunked\r\nconnection: keep-alive\r\n\r\n",
+                Ok(Some((200, Decoder::Close, false))),
+            ),
+            (
+                &get,
+                b"HTTP/1.1 200 OK\r\n\r\n",
+                Ok(Some((200, Decoder::Close, false))),
+            ),
+            // Connection's tokens, in any field and any case.
+            (
+                &get,
+                b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: upgrade, Close\r\n\r\n",
+                Ok(Some((200, Decoder::Length(0), false))),
+            ),
+            (
+                &get,
+                b"HTTP/1.0 200 OK\r\ncontent-length: 0\r\nconnection: x\r\nConnection: Keep-Alive\r\n\r\n",
+                Ok(Some((200, Decoder::Length(0), true))),
+            ),
+            (
+                &get,
+                b"HTTP/1.0 200 OK\r\ncontent-length: 0\r\n\r\n",
+                Ok(Some((200, Decoder::Length(0), false))),
+            ),
+            (&get, b"HTTP/1.1 103 Early Hints\r\nlink: </a>\r\n\r\n", Ok(None)),
+            (
+                &get,
+                b"HTTP/1.1 101 Switching Protocols\r\n\r\n",
+                Err(ClientError::Protocol),
+            ),
+            (&get, b"HTTP/1.1 099 x\r\n\r\n", Err(ClientError::Protocol)),
+        ];
+        for (method, wire, want) in cases {
+            assert_eq!(
+                head(method, wire),
+                *want,
+                "{:?}",
+                String::from_utf8_lossy(wire)
+            );
+        }
     }
 
     #[test]

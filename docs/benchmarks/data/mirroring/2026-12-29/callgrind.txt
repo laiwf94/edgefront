@@ -1,0 +1,4 @@
+old-get.out Ir=296151869 copies=35171 per_copy=8420
+old-get_busy_shadow.out Ir=226323153 copies=26880 per_copy=8419
+new-get.out Ir=225683156 copies=30641 per_copy=7365
+new-get_busy_shadow.out Ir=188908007 copies=25641 per_copy=7367
