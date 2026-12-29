@@ -1,0 +1,25 @@
+The 29 December pooled run (#98), on a fresh 4-vCPU VM (Intel Xeon @
+2.10GHz, Linux 6.18, rustc 1.100.1), release build of main at 89fb534,
+the first proxy with the one-pass answer head. Since the proxy differs from
+0ebfcff, nothing pools with the earlier sets (no POOL_WITH). The proxy ran
+on CPUs 0-1 and the harness on 2-3; nothing else ran.
+
+watch.sh probed the host from 04:38 to 07:10 UTC (MINUTES=150) and started
+scripts/bench-mirroring-pooled.sh (MAX_SETS=3) as run-N on each quiet
+probe, each runner pooling the earlier runners' sets of the same proxy
+(SINCE=89fb534). A set whose probe after it was noisy is renamed
+unpooled-<set> so no runner pools it.
+
+  55 probes in all (48 of the loop's, 7 of the runners'), 7 quiet
+  330 probe rounds: baseline p99 152 to 2,449 us, median 188 us, nine in
+    ten at or under 241 us (24 December: 118 to 180 us)
+  run-0 to run-4: the runner's own first probe 19% to 43% apart: exit 3
+  run-5: probe quiet (9%, 166 to 182 us), 20 slow-shadow rounds (06:25 to
+    07:01, baseline p99 169 to 291 us), probe after 210% apart (202 to
+    626 us): exit 3, the set kept as run-5/unpooled-slow-1
+
+run-5/unpooled-slow-1 by itself (edgefront-bench mirroring-pool --bound 2):
+  slow shadow, 10%:  -6.7% (-11.6% to +2.9%), better in 13 of 20
+  slow shadow, 100%: -0.5% (-9.3% to +3.5%), better in 10 of 20
+No fast-shadow set ran, so nothing is pooled and the 2% target is not
+shown on 89fb534's proxy.

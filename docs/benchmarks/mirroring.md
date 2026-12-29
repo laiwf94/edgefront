@@ -509,6 +509,14 @@ The shadow's wake-up is now set apart in the bench. A new case, `get_busy_shadow
 
 On this host the floor alone moved by up to 2 µs from round to round, so the times do not resolve a change of about 0.3 µs. The instruction counts do. With the wake-up set apart, the proxy's own part of a copy is about 3 µs on this host. Most of it is now the runtime's: its park, the `epoll_wait`, the timer wheel and the socket's readiness. The copy's own code is a small share of it. Against a sleeping shadow on the same host, a copy costs 18 µs. So most of what a copy costs the primaries on loopback is still the shadow's wake-up, billed to the proxy's CPU, which a shadow on another host would not cost.
 
+## The first pooled run on the new proxy (29 December, later)
+
+The one-pass answer head changed the proxy, so the 80 published rounds, taken on 0ebfcff's, no longer pool with new sets. A fresh VM (Intel Xeon @ 2.10GHz, rustc 1.100.1) ran the script on main at 89fb534 without `POOL_WITH`, from a loop that starts it on each quiet probe and lets each runner pool the sets of the runners before it ([watch.sh](data/mirroring/2026-12-29/pooled/watch.sh), [notes](data/mirroring/2026-12-29/pooled/notes.txt), [probes](data/mirroring/2026-12-29/pooled/watch.txt)). The loop renames a set whose probe after it was noisy to `unpooled-<set>`, so no runner pools it.
+
+From 04:38 to 07:10 UTC it took 55 probes, 7 of them quiet. Over the 330 probe rounds the baseline p99 was 152 to 2,449 µs, median 188 µs, nine in ten at or under 241 µs, slower and less steady than 24 December's 118 to 180 µs. Five times the script's own probe at once after a quiet one was noisy (19% to 43% apart). Once, at 06:23, it was quiet too (166 to 182 µs, 9% apart), so 20 rounds of the slow-shadow scenario ran, with the baseline p99 at 169 to 291 µs. The probe after the set was 210% apart (202 to 626 µs), so the script stopped before the fast-shadow set.
+
+By itself the set gives −6.7% at 10% (−11.6% to +2.9%) and −0.5% at 100% (−9.3% to +3.5%), with the copies' proxy CPU unchanged within the set's spread. It ended on a noisy probe, so it is kept as [run-5/unpooled-slow-1](data/mirroring/2026-12-29/pooled/run-5/unpooled-slow-1/mirroring.md) and not pooled. No fast-shadow set ran, so the 2% target is not shown on the new proxy, and the cost at 100% to a fast shadow is still unmeasured since the head was cut.
+
 ## What is left
 
 The week's target is not met. Mirroring costs the primary's p99 a few percent with a slow shadow and about 10% with a shadow that takes every copy, and in both cases the cost follows the proxy CPU the copies add: 2.5 to 4.4 µs per request with a slow shadow, 13.6 µs with every request mirrored to a fast one. The proxy here runs on two CPUs, and copies are built, written and read on the same workers as the primaries, so a primary that becomes ready while a worker is busy with a copy waits for it. p50 stays where it was, which fits that reading, but no profile has confirmed it yet.
@@ -525,4 +533,6 @@ Since 25 December `scripts/bench-mirroring-pooled.sh` probes the host, runs sets
 
 Since 29 December the proxy's own part of a copy is cut and set apart ([The proxy's own part, cut and set apart](#the-proxys-own-part-cut-and-set-apart-29-december)). The answer's head is parsed in one pass, and a copy takes 12.5% fewer instructions on the sending thread (8,420 to 7,365). With the shadow's wake-up set apart, what is left of the proxy's part is about 3 µs, mostly the runtime's.
 
-#98 keeps a task for the rest: re-run `scripts/bench-mirroring-pooled.sh` without `POOL_WITH`, since the proxy now differs from 0ebfcff, on a host as quiet as 24 December's, until every upper bound is at most +2%.
+Later that day the first pooled run on the new proxy found no quiet host: 7 of 55 probes were quiet, one slow-shadow set ran and ended on a probe 210% apart, so nothing is pooled ([The first pooled run on the new proxy](#the-first-pooled-run-on-the-new-proxy-29-december-later)).
+
+#98 keeps a task for the rest: re-run `scripts/bench-mirroring-pooled.sh` without `POOL_WITH`, since the proxy now differs from 0ebfcff, on a host as quiet as 24 December's, until every upper bound is at most +2%. The loop in docs/benchmarks/data/mirroring/2026-12-29/pooled/watch.sh runs it on each quiet probe and pools the sets of one day's runners.
