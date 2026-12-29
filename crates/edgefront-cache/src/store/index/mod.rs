@@ -18,7 +18,8 @@
 //!
 //! [`entry`] is the compact index entry that cache week 11 builds the
 //! hundred-million-object index from: a 64-bit key fingerprint, a packed
-//! location, a size class and an expiry bucket in 20 bytes.
+//! location, a size class and an expiry bucket in 20 bytes. [`table`]
+//! keeps those entries in sharded open-addressing arrays that grow in place.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -29,6 +30,7 @@ use super::segment::{Loc, Segment};
 use crate::object::Key;
 
 pub mod entry;
+pub mod table;
 
 /// The snapshot's file name, in the store's directory.
 pub const SNAPSHOT: &str = "index.snap";
