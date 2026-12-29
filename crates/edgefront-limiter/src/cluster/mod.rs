@@ -10,10 +10,17 @@
 //! timeouts, and caps on what may be in flight. [`fallback`] decides keys
 //! whose owner is out of reach from local budgets, each node's share of
 //! the limit, and hands what they granted to the owner when it returns.
+//! [`wire`] seals what nodes send each other with ChaCha20-Poly1305 under
+//! rotating cluster keys, and refuses forged, replayed and misdirected
+//! datagrams.
 
 pub mod fallback;
 pub mod forward;
 pub mod ring;
+#[cfg(feature = "cluster")]
+pub mod wire;
 
 pub use fallback::{Fallback, FallbackConfig, Route};
 pub use ring::{Ring, RingConfig, RingError};
+#[cfg(feature = "cluster")]
+pub use wire::{Key, Sealer, WireConfig};

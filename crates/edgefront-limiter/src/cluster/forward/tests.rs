@@ -1286,8 +1286,8 @@ mod driver {
     struct Mark(u8);
 
     impl Seal for Mark {
-        fn seal(&self, _: SocketAddr, frame: &[u8]) -> Vec<u8> {
-            [&[self.0][..], frame].concat()
+        fn seal(&self, _: SocketAddr, frame: &[u8]) -> Option<Vec<u8>> {
+            Some([&[self.0][..], frame].concat())
         }
 
         fn open(&self, _: SocketAddr, datagram: &[u8]) -> Option<Vec<u8>> {

@@ -116,6 +116,7 @@ jobs:
           - { crate: edgefront-limiter, target: forwarded, secs: 1800, timeout: 50 }
           - { crate: edgefront-limiter, target: cidr_list, secs: 1800, timeout: 50 }
           - { crate: edgefront-limiter, target: resp, secs: 1800, timeout: 50 }
+          - { crate: edgefront-limiter, target: cluster_wire, secs: 1800, timeout: 50 }
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly

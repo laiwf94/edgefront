@@ -1311,14 +1311,19 @@ mod driver {
     use super::*;
 
     /// Seals frames on their way out and opens them on their way in. The
-    /// cluster's authenticated encryption implements it; a datagram that
-    /// does not open is dropped unparsed.
+    /// cluster's authenticated encryption ([`super::super::wire::Sealer`])
+    /// implements it; a datagram that does not open is dropped unparsed.
     pub trait Seal: Send + Sync + 'static {
-        /// The datagram that carries `frame` to `to`.
-        fn seal(&self, to: SocketAddr, frame: &[u8]) -> Vec<u8>;
+        /// The datagram that carries `frame` to `to`, or `None` if it
+        /// cannot be sealed, in which case the frame is not sent.
+        fn seal(&self, to: SocketAddr, frame: &[u8]) -> Option<Vec<u8>>;
         /// The frame `datagram` from `from` carries, or `None` if it is
         /// not genuine.
         fn open(&self, from: SocketAddr, datagram: &[u8]) -> Option<Vec<u8>>;
+        /// How many bytes sealing adds to a frame at most.
+        fn overhead(&self) -> usize {
+            0
+        }
     }
 
     /// Frames as they are, for a network where nobody else can send to the
@@ -1327,8 +1332,8 @@ mod driver {
     pub struct Plaintext;
 
     impl Seal for Plaintext {
-        fn seal(&self, _to: SocketAddr, frame: &[u8]) -> Vec<u8> {
-            frame.to_vec()
+        fn seal(&self, _to: SocketAddr, frame: &[u8]) -> Option<Vec<u8>> {
+            Some(frame.to_vec())
         }
 
         fn open(&self, _from: SocketAddr, datagram: &[u8]) -> Option<Vec<u8>> {
@@ -1389,7 +1394,9 @@ mod driver {
     /// for other owners go out in batches, and batches from other nodes
     /// are answered with `decide`. Every datagram passes through `seal`.
     /// Fails with [`std::io::ErrorKind::InvalidInput`] when a
-    /// configuration is out of range.
+    /// configuration is out of range, or when a frame of
+    /// [`ForwardConfig::max_datagram`] bytes would no longer fit a UDP
+    /// datagram once sealed.
     pub fn spawn<D>(
         socket: UdpSocket,
         forward: ForwardConfig,
@@ -1403,6 +1410,17 @@ mod driver {
         let queue = forward.max_in_flight;
         let first = u64::from_le_bytes(crate::siphash::random_key()[..8].try_into().unwrap());
         let invalid = |e: ConfigError| std::io::Error::new(std::io::ErrorKind::InvalidInput, e);
+        if forward.max_datagram.saturating_add(seal.overhead()) > MAX_DATAGRAM {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "max_datagram is {}; sealing adds {} bytes, so it must be at most {}",
+                    forward.max_datagram,
+                    seal.overhead(),
+                    MAX_DATAGRAM.saturating_sub(seal.overhead())
+                ),
+            ));
+        }
         let mut fwd = Forwarder::new(forward, first).map_err(invalid)?;
         let mut resp = Responder::new(respond).map_err(invalid)?;
         let local = socket.local_addr()?;
@@ -1411,7 +1429,9 @@ mod driver {
             let start = Instant::now();
             let now = || u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
             let mut waiting: HashMap<Ticket, Reply> = HashMap::new();
-            let mut buf = vec![0u8; MAX_DATAGRAM + 1];
+            // Room for the largest UDP payload over IPv6 too, so no
+            // datagram is cut short.
+            let mut buf = vec![0u8; u16::MAX as usize];
             let mut out: Vec<Transmit> = Vec::new();
             'run: loop {
                 let deadline = fwd
@@ -1451,8 +1471,12 @@ mod driver {
                 complete(&mut waiting, done);
                 out.extend(fwd.flush(t));
                 for o in out.drain(..) {
-                    let datagram = seal.seal(o.to, &o.frame);
-                    let _ = socket.send_to(&datagram, o.to).await;
+                    match seal.seal(o.to, &o.frame) {
+                        Some(datagram) => {
+                            let _ = socket.send_to(&datagram, o.to).await;
+                        }
+                        None => tracing::warn!(to = %o.to, "forwarding frame could not be sealed"),
+                    }
                 }
             }
             for (_, reply) in waiting.drain() {

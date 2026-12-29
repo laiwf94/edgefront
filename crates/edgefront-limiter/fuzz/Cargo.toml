@@ -50,3 +50,10 @@ path = "fuzz_targets/resp.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "cluster_wire"
+path = "fuzz_targets/cluster_wire.rs"
+test = false
+doc = false
+bench = false

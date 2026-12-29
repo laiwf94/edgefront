@@ -11,8 +11,10 @@ publish = false
 default = ["cluster", "http", "service"]
 # Cluster limits' ring built from edgefront-core's SWIM membership
 # (`cluster::ring::Ring::from_members`), and the tokio UDP driver that
-# forwards decisions to their owners (`cluster::forward::spawn`).
-cluster = ["dep:edgefront-core", "dep:tokio", "dep:tracing"]
+# forwards decisions to their owners (`cluster::forward::spawn`), sealing
+# them with ring's ChaCha20-Poly1305 and HKDF (`cluster::wire`): ring is
+# already the TLS stack's one crypto provider, so this adds no crate.
+cluster = ["dep:edgefront-core", "dep:ring", "dep:tokio", "dep:tracing"]
 # The HTTP limiter layer for the proxy pipeline (`http` module). Without it
 # the crate is the algorithms alone, depending only on serde.
 http = ["dep:edgefront-core", "dep:edgefront-proxy", "dep:http", "dep:tokio", "dep:tracing"]
@@ -42,6 +44,7 @@ edgefront-proxy = { workspace = true, optional = true }
 http = { workspace = true, optional = true }
 http-body-util = { workspace = true, optional = true }
 hyper = { workspace = true, optional = true }
+ring = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 tracing = { workspace = true, optional = true }
 prost = { workspace = true, optional = true }

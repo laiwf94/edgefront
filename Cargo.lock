@@ -704,6 +704,7 @@ dependencies = [
  "prost",
  "prost-build",
  "protox",
+ "ring",
  "rustls",
  "serde",
  "serde_json",
