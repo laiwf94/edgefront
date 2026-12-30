@@ -15,6 +15,12 @@
 //! cluster's shared key, and the tag is checked before the body is parsed,
 //! so a node never decodes bytes from outside the cluster.
 //!
+//! A partition ends with each side holding the other dead, and dead
+//! members are never probed, so every [`Settings::reconnect`] a node also
+//! pings one member it holds dead, with that member's dead record: a
+//! member that is alive after all refutes it, and the two sides find each
+//! other again (as Serf reconnects to failed members).
+//!
 //! [`Swim`] is the protocol as a pure state machine over a millisecond
 //! clock: [`Swim::tick`] and [`Swim::receive`] return the datagrams to send.
 //! Tests drive it over a simulated network with loss; [`run`] drives it over
@@ -74,6 +80,12 @@ pub struct Settings {
     pub retransmit_mult: u32,
     /// Changes piggybacked on one message at most.
     pub max_piggyback: usize,
+    /// How often to ping one member held dead, picked at random, so that a
+    /// healed partition or a restarted node is noticed: once the two sides
+    /// of a partition have declared each other dead, neither probes the
+    /// other again, and only these pings bring them back together. Zero
+    /// never reconnects.
+    pub reconnect: Duration,
 }
 
 impl Default for Settings {
@@ -85,6 +97,7 @@ impl Default for Settings {
             suspicion: Duration::from_millis(1000),
             retransmit_mult: 3,
             max_piggyback: 8,
+            reconnect: Duration::from_millis(500),
         }
     }
 }
@@ -161,6 +174,8 @@ pub struct Swim {
     next: usize,
     probe: Option<Probe>,
     next_period: u64,
+    /// When the next reconnect ping to a dead member may go, in ms.
+    next_reconnect: u64,
     relays: Vec<Relay>,
     seq: u64,
     rng: u64,
@@ -207,6 +222,7 @@ impl Swim {
             next: 0,
             probe: None,
             next_period: 0,
+            next_reconnect: 0,
             relays: Vec::new(),
             seq: 0,
             rng: seed ^ 0x9e37_79b9_7f4a_7c15,
@@ -285,7 +301,13 @@ impl Swim {
     }
 
     fn encode(&mut self, msg: Msg) -> Vec<u8> {
-        let mut updates = self.piggyback();
+        self.encode_with(msg, None)
+    }
+
+    /// Encodes `msg` with `first` ahead of the piggybacked changes.
+    fn encode_with(&mut self, msg: Msg, first: Option<Member>) -> Vec<u8> {
+        let mut updates: Vec<Member> = first.into_iter().collect();
+        updates.extend(self.piggyback());
         loop {
             let wire = Wire {
                 from: self.me.id.clone(),
@@ -300,7 +322,8 @@ impl Swim {
                 out.extend_from_slice(&body);
                 return out;
             }
-            // Too big: drop the last change and try again; it stays queued.
+            // Too big: drop the last change and try again; it stays queued
+            // (and `first`, which goes first, is dropped last).
             updates.pop();
         }
     }
@@ -333,9 +356,15 @@ impl Swim {
     /// whether it changed anything (and so is passed on).
     fn apply(&mut self, m: Member, now: u64) -> bool {
         if m.id == self.me.id {
-            // Someone believes this node suspect or dead: refute it.
-            if m.state != State::Alive && m.incarnation >= self.me.incarnation {
-                self.me.incarnation = m.incarnation + 1;
+            // Someone believes this node suspect or dead: refute it. A
+            // rumour older than this node's incarnation needs no new one,
+            // but whoever passed it on has not heard the refutation, so it
+            // is announced again (for one, a member that holds this node
+            // dead since a partition, and pings it to reconnect).
+            if m.state != State::Alive {
+                if m.incarnation >= self.me.incarnation {
+                    self.me.incarnation = m.incarnation + 1;
+                }
                 let me = self.me.clone();
                 self.enqueue(me);
             }
@@ -461,6 +490,11 @@ impl Swim {
                 probe.indirect_sent = true;
             }
         }
+        let reconnect = self.settings.reconnect.as_millis() as u64;
+        if reconnect > 0 && now >= self.next_reconnect {
+            self.next_reconnect = now + reconnect;
+            out.extend(self.reconnect());
+        }
         if now < self.next_period {
             return out;
         }
@@ -492,6 +526,38 @@ impl Swim {
             out.push(self.send(addr, Msg::Ping { seq }));
         }
         out
+    }
+
+    /// A ping to one member held dead, picked at random, carrying its dead
+    /// record first. If it is alive after all (the partition healed, or a
+    /// new process took its address) it refutes the record with a higher
+    /// incarnation, which its ack carries back; and since it holds this
+    /// node dead too, its ack carries that record for this node to refute
+    /// (see [`Swim::receive`]). Each side then learns the other's members
+    /// from the two refuting, so the cluster comes back together. No
+    /// answer changes nothing: a dead member is not suspected again.
+    fn reconnect(&mut self) -> Option<Outgoing> {
+        let dead = self
+            .members
+            .values()
+            .filter(|m| m.state == State::Dead)
+            .count();
+        if dead == 0 {
+            return None;
+        }
+        let pick = (self.random() as usize) % dead;
+        let target = self
+            .members
+            .values()
+            .filter(|m| m.state == State::Dead)
+            .nth(pick)
+            .cloned()?;
+        let seq = self.next_seq();
+        let to = target.addr;
+        Some(Outgoing {
+            to,
+            bytes: self.encode_with(Msg::Ping { seq }, Some(target)),
+        })
     }
 
     /// Handles a datagram from `from` at `now` (ms).
@@ -709,6 +775,16 @@ mod tests {
         rng: u64,
         sent: u64,
         dropped: u64,
+        /// While set, each node's side of a partition: datagrams between
+        /// sides are lost.
+        sides: Option<Vec<u8>>,
+    }
+
+    fn index(a: SocketAddr) -> usize {
+        match a.ip() {
+            std::net::IpAddr::V4(ip) => usize::from(ip.octets()[3]) - 1,
+            std::net::IpAddr::V6(_) => unreachable!("the simulation is IPv4"),
+        }
     }
 
     impl Net {
@@ -735,6 +811,7 @@ mod tests {
                 rng: seed,
                 sent: 0,
                 dropped: 0,
+                sides: None,
             }
         }
 
@@ -763,15 +840,13 @@ mod tests {
                 self.in_flight.drain(..).partition(|(t, ..)| *t <= now);
             self.in_flight = later;
             for (_, from, to, bytes) in due {
-                let i = (to
-                    .ip()
-                    .to_string()
-                    .rsplit('.')
-                    .next()
-                    .unwrap()
-                    .parse::<usize>()
-                    .unwrap())
-                    - 1;
+                let i = index(to);
+                if let Some(sides) = &self.sides
+                    && sides[index(from)] != sides[i]
+                {
+                    self.dropped += 1;
+                    continue;
+                }
                 if let Some(node) = self.nodes[i].as_mut() {
                     let out = node.receive(now, from, &bytes).unwrap();
                     let me = node.me().addr;
@@ -860,6 +935,89 @@ mod tests {
             assert!(net.converged(&rest), "loss {loss}: {:?}", net.view(2));
         }
         println!("slowest detection over 60 runs: {slowest} ms");
+    }
+
+    /// Splits five nodes {n0, n1, n2} from {n3, n4} for `split_ms`, then
+    /// heals the network. Returns how long after healing every node held
+    /// every other alive, or `None` if they had not within `wait_ms`.
+    fn partition_and_heal(
+        settings: Settings,
+        loss: f64,
+        seed: u64,
+        split_ms: u64,
+        wait_ms: u64,
+    ) -> Option<u64> {
+        let mut net = Net::new(5, loss, seed);
+        for node in net.nodes.iter_mut().flatten() {
+            node.settings = settings.clone();
+        }
+        net.run_ms(5_000);
+        assert!(net.converged(&ids(0..5)), "{:?}", net.view(0));
+        net.sides = Some(vec![0, 0, 0, 1, 1]);
+        net.run_ms(split_ms);
+        // Each side declared the other dead.
+        for i in 0..5 {
+            let want = if i < 3 { ids(0..3) } else { ids(3..5) };
+            assert_eq!(net.alive_ids(i), want, "node {i} during the split");
+        }
+        net.sides = None;
+        let healed = net.now;
+        while net.now - healed <= wait_ms {
+            if net.converged(&ids(0..5)) {
+                return Some(net.now - healed);
+            }
+            net.step();
+        }
+        None
+    }
+
+    #[test]
+    fn a_healed_partition_comes_back_together() {
+        let mut slowest = 0;
+        for (loss, seed) in [0.0, 0.05, 0.1]
+            .into_iter()
+            .flat_map(|loss| (0..20).map(move |s| (loss, 300 + s)))
+        {
+            let took =
+                partition_and_heal(settings(), loss, seed, 5_000, 1_500).unwrap_or_else(|| {
+                    panic!("loss {loss} seed {seed}: still split 1.5 s after healing")
+                });
+            slowest = slowest.max(took);
+        }
+        println!("slowest merge over 60 runs: {slowest} ms");
+        // Without reconnecting, neither side ever probes the other again.
+        let never = Settings {
+            reconnect: Duration::ZERO,
+            ..settings()
+        };
+        assert_eq!(partition_and_heal(never, 0.0, 300, 5_000, 10_000), None);
+    }
+
+    #[test]
+    fn a_reconnect_ping_carries_the_dead_record_and_nothing_else_changes() {
+        let mut net = Net::new(2, 0.0, 9);
+        net.run_ms(3_000);
+        assert!(net.converged(&ids(0..2)));
+        net.nodes[1] = None;
+        net.run_ms(3_000);
+        let n0 = net.nodes[0].as_mut().unwrap();
+        assert_eq!(n0.members.get("n1").unwrap().state, State::Dead);
+        // Due now: a ping to n1 whose first change is n1's dead record.
+        n0.next_reconnect = 0;
+        let out = n0.tick(net.now);
+        let ping = out
+            .iter()
+            .find(|o| o.to == addr(1))
+            .expect("a reconnect ping");
+        let wire = n0.decode(&ping.bytes).unwrap();
+        assert!(matches!(wire.msg, Msg::Ping { .. }));
+        assert_eq!(wire.updates[0].id, "n1");
+        assert_eq!(wire.updates[0].state, State::Dead);
+        // No answer: n1 stays dead, and is not suspected or probed.
+        net.run_ms(3_000);
+        let n0 = net.nodes[0].as_ref().unwrap();
+        assert_eq!(n0.members.get("n1").unwrap().state, State::Dead);
+        assert!(n0.probe.is_none());
     }
 
     #[test]
