@@ -67,6 +67,11 @@ disks() {
 
 phase() { echo "$1" >"$WORK/phase"; }
 
+# Writes skipped so far because their disk's write queue was full.
+skipped_writes() {
+    curl -fsS "http://$ADMIN/metrics" | awk '$1 ~ /^cachet_disk_queue_rejected_total\{.*queue="write"/ { n += $2 } END { print n + 0 }'
+}
+
 # Objects on no disk. An object only memory held when its disk failed is
 # one: when memory evicts it, it is a miss and is fetched again.
 absent() { echo $((OBJECTS - $(disks 'sum(x["objects"] for x in d["disks"])'))); }
@@ -139,12 +144,24 @@ filled=$(python3 examples/multidisk/load.py fill "$PROXY" "$OBJECTS" 16)
 echo "   fill: $filled"
 python3 -c "import json, sys; c = json.loads(sys.argv[1]); sys.exit(c.get('200') != $OBJECTS)" "$filled" \
     || fail "every object should have been answered 200 once"
-# Writes reach the disks through their queues; wait for the last.
-for _ in $(seq 100); do
-    [[ $(disks 'sum(x["objects"] for x in d["disks"])') == "$OBJECTS" ]] && break
-    sleep 0.1
+# Writes reach the disks through their queues; wait for the last. A write
+# whose disk's queue is full is skipped, as a cache may forget, so a slow
+# disk (a shared CI runner's) can leave objects off every disk. Those are
+# misses on the next pass and are written then; a pass is made again only
+# while the node reports skipped writes, so an object missing without one
+# still fails the step.
+for fill_pass in 1 2 3 4 5; do
+    for _ in $(seq 100); do
+        [[ $(disks 'sum(x["objects"] for x in d["disks"])') == "$OBJECTS" ]] && break
+        sleep 0.1
+    done
+    held=$(disks 'sum(x["objects"] for x in d["disks"])')
+    [[ $held == "$OBJECTS" ]] && break
+    skipped=$(skipped_writes)
+    (( skipped > 0 )) || break
+    echo "   pass $fill_pass left $((OBJECTS - held)) objects off the disks, with $skipped writes skipped so far on full queues: another pass"
+    python3 examples/multidisk/load.py fill "$PROXY" "$OBJECTS" 16 >/dev/null
 done
-held=$(disks 'sum(x["objects"] for x in d["disks"])')
 [[ $held == "$OBJECTS" ]] || fail "the disks hold $held objects, not $OBJECTS"
 disks '"\n".join("   disk {disk}: {objects:>6} objects {bytes:>10} bytes".format(**x) for x in d["disks"])'
 spread=$(disks 'max(abs(x["bytes"] / (sum(y["bytes"] for y in d["disks"]) / 4) - 1) for x in d["disks"]) * 100')
