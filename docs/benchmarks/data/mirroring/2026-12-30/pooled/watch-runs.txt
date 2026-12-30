@@ -1,0 +1,13 @@
+03:01 watch-3 quiet: starting the runner
+03:41 run-0 exit 3
+03:41 run-0: slow-1 ended on a noisy probe, kept as unpooled-slow-1
+03:45 watch-5 quiet: starting the runner
+03:47 run-1 exit 3
+04:00 watch-11 quiet: starting the runner
+04:40 run-2 exit 3
+04:40 run-2: slow-1 ended on a noisy probe, kept as unpooled-slow-1
+04:44 watch-13 quiet: starting the runner
+04:46 run-3 exit 3
+04:48 watch-14 quiet: starting the runner
+05:51 run-4 exit 3
+05:51 run-4: fast-1 ended on a noisy probe, kept as unpooled-fast-1

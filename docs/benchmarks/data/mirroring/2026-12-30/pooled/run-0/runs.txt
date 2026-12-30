@@ -1,0 +1,5 @@
+2026-12-30T03:01:08Z 8fef9ec proxy 0-1, harness 2-3
+03:01 docs/benchmarks/data/mirroring/2026-12-30/pooled/run-0/probe-1: docs/benchmarks/data/mirroring/2026-12-19/host/probe.toml
+03:03 docs/benchmarks/data/mirroring/2026-12-30/pooled/run-0/slow-1: crates/edgefront-bench/scenarios/mirroring.toml
+03:39 docs/benchmarks/data/mirroring/2026-12-30/pooled/run-0/probe-2: docs/benchmarks/data/mirroring/2026-12-19/host/probe.toml
+03:41 stopped: the host is noisy
