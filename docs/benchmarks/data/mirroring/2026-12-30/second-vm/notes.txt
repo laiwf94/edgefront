@@ -1,0 +1,46 @@
+The second 30 December pooled run (#98), on another fresh 4-vCPU VM
+(Intel Xeon @ 2.10GHz, Linux 6.18, rustc 1.100.1), release build of main
+at 8fef9ec, whose proxy is 89fb534's (one-pass answer head). It ran at the
+same time as the run in ../pooled, on a different VM, and started before
+that run's one pooled set was published, so it starts without POOL_WITH.
+It was taken in a directory named pooled and moved here before it was
+committed; the paths in the .txt files are rewritten to match. The proxy
+ran on CPUs 0-1 and the harness on 2-3; nothing else ran.
+
+docs/benchmarks/data/mirroring/2026-12-29/pooled/watch.sh, started with
+WATCH_OUT=docs/benchmarks/data/mirroring/2026-12-30/pooled MINUTES=150
+MAX_SETS=3, probed the host from 04:37 to 07:35 UTC (the loop's last probe
+started before 07:07, and the set it led to ran on). On each quiet probe it
+started scripts/bench-mirroring-pooled.sh as run-N, each runner pooling the
+earlier runners' sets of the same proxy (SINCE=8fef9ec). A set whose probe
+after it was noisy is renamed unpooled-<set> so no runner pools it.
+
+  50 probes in all (38 of the loop's, 12 of the runners'), 12 quiet
+  300 probe rounds: baseline p99 166 to 646 us, median 194 us, nine in
+    ten at or under 256 us (29 December: median 188 us, nine in ten at or
+    under 241 us; 24 December: 118 to 180 us)
+  run-0, run-2 to run-8: the runner's own first probe 16% to 74% apart:
+    exit 3
+  run-1: probe quiet (13%, 169 to 191 us), 20 slow-shadow rounds (04:50
+    to 05:26, baseline p99 165 to 387 us), probe after 17% apart (173 to
+    202 us): exit 3, the set kept as run-1/unpooled-slow-1
+  run-9: probe quiet (8%, 172 to 185 us), 20 slow-shadow rounds (06:56
+    to 07:32, baseline p99 175 to 282 us), probe after 45% apart (209 to
+    303 us): exit 3, the set kept as run-9/unpooled-slow-1
+
+Each set by itself (edgefront-bench mirroring-pool --bound 2):
+  run-1, slow shadow, 10%:  +0.9% (-5.1% to +7.5%), better in 9 of 20
+  run-1, slow shadow, 100%: -5.4% (-7.6% to +1.9%), better in 14 of 20
+  run-9, slow shadow, 10%:  +0.3% (-5.0% to +3.8%), better in 10 of 20
+  run-9, slow shadow, 100%: -0.0% (-4.2% to +6.2%), better in 10 of 20
+
+Pooled by hand, every slow set taken on this proxy: ../pooled/run-4/slow-1
+(the one that pools), the three that ended on noisy probes there and on
+29 December, and these two (6 sets, 120 rounds,
+unpooled-slow-120-rounds.md):
+  slow shadow, 10%:  -1.8% (-3.5% to -0.1%), better in 72 of 120
+  slow shadow, 100%: -0.7% (-2.7% to +0.5%), better in 66 of 120
+Five of the six sets ended on noisy probes, so this only points the way.
+No fast-shadow set ran on this host, and the one fast set on this proxy
+(../pooled/run-4/unpooled-fast-1) is unpooled, so the 2% target is still
+not shown on 89fb534's proxy.
