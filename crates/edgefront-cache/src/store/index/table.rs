@@ -216,6 +216,33 @@ impl Shard {
         }
     }
 
+    /// Moves the entries into the smallest array that holds them within
+    /// [`MAX_LOAD`], or frees the array when there are none, if that is at
+    /// least four times smaller than the one there now. The new array is
+    /// built beside the old one, which is freed after: a shrink follows a
+    /// spill that has just emptied most of the shard.
+    fn shrink(&mut self) {
+        let want = if self.len == 0 {
+            0
+        } else {
+            (self.len * MAX_LOAD.1)
+                .div_ceil(MAX_LOAD.0)
+                .max(MIN_SLOTS)
+                .next_power_of_two()
+        };
+        if want * 4 > self.slots.len() {
+            return;
+        }
+        let old = std::mem::take(&mut self.slots);
+        self.len = 0;
+        if want > 0 {
+            self.slots = vec![CompactEntry::EMPTY; want];
+            for e in old.into_iter().filter(|e| !e.is_empty()) {
+                self.insert(e);
+            }
+        }
+    }
+
     /// Removes the entry at `pos`, shifting the run after it back.
     fn remove_at(&mut self, mut pos: usize) -> CompactEntry {
         let removed = self.slots[pos];
@@ -562,43 +589,96 @@ impl Table {
         }
     }
 
+    /// Adds exactly `entry`, which must not be empty, beside any entries
+    /// with its fingerprint, with no record read: for an entry known to be
+    /// the only one for its key, as one promoted from a spilled run is.
+    pub fn insert_entry(&self, entry: CompactEntry) {
+        assert!(!entry.is_empty(), "the empty entry cannot be inserted");
+        self.write(self.shard_of(entry.fingerprint())).insert(entry);
+    }
+
+    /// The entries in shard `shard`.
+    pub fn shard_len(&self, shard: usize) -> usize {
+        self.read(shard).len
+    }
+
+    /// Copies out the entries in shard `shard`, in slot order.
+    pub fn shard_entries(&self, shard: usize) -> Vec<CompactEntry> {
+        let s = self.read(shard);
+        let mut out = Vec::with_capacity(s.len);
+        out.extend(s.slots.iter().filter(|e| !e.is_empty()));
+        out
+    }
+
+    /// Removes each of `entries`, all in shard `shard`, that is there
+    /// exactly, under one write lock, then shrinks the shard's array if it
+    /// is now at most a quarter full. Whether each was there.
+    pub fn remove_entries(&self, shard: usize, entries: &[CompactEntry]) -> Vec<bool> {
+        let mut s = self.write(shard);
+        let gone = entries
+            .iter()
+            .map(|e| {
+                debug_assert!(e.is_empty() || self.shard_of(e.fingerprint()) == shard);
+                match s.find_exact(e) {
+                    Some(pos) if !e.is_empty() => {
+                        s.remove_at(pos);
+                        true
+                    }
+                    _ => false,
+                }
+            })
+            .collect();
+        s.shrink();
+        gone
+    }
+
     /// Calls `f` with every entry, one shard at a time under its read lock.
     pub fn for_each(&self, mut f: impl FnMut(&CompactEntry)) {
         for i in 0..self.shards.len() {
-            self.read(i)
-                .slots
-                .iter()
-                .filter(|e| !e.is_empty())
-                .for_each(&mut f);
+            self.for_each_in(i, &mut f);
         }
+    }
+
+    /// Calls `f` with every entry in shard `shard`, under its read lock.
+    pub fn for_each_in(&self, shard: usize, f: impl FnMut(&CompactEntry)) {
+        self.read(shard)
+            .slots
+            .iter()
+            .filter(|e| !e.is_empty())
+            .for_each(f);
     }
 
     /// Removes every entry for which `keep` is false, one shard at a time
     /// under its write lock, and returns how many went. `keep` sees each
     /// entry once.
     pub fn retain(&self, mut keep: impl FnMut(&CompactEntry) -> bool) -> usize {
+        (0..self.shards.len())
+            .map(|i| self.retain_in(i, &mut keep))
+            .sum()
+    }
+
+    /// As [`Table::retain`], for shard `shard` alone.
+    pub fn retain_in(&self, shard: usize, mut keep: impl FnMut(&CompactEntry) -> bool) -> usize {
         let mut gone = 0;
-        for i in 0..self.shards.len() {
-            let mut s = self.write(i);
-            let n = s.slots.len();
-            // Start after an empty slot, which the load limit guarantees:
-            // a removal shifts back only entries not yet seen, and never
-            // across that slot, so nothing seen moves and nothing is missed.
-            let Some(start) = s.slots.iter().position(CompactEntry::is_empty) else {
+        let mut s = self.write(shard);
+        let n = s.slots.len();
+        // Start after an empty slot, which the load limit guarantees:
+        // a removal shifts back only entries not yet seen, and never
+        // across that slot, so nothing seen moves and nothing is missed.
+        let Some(start) = s.slots.iter().position(CompactEntry::is_empty) else {
+            return 0;
+        };
+        let mut step = 1;
+        while step < n {
+            let pos = (start + step) & s.mask();
+            let e = s.slots[pos];
+            if !e.is_empty() && !keep(&e) {
+                s.remove_at(pos);
+                gone += 1;
+                // The next entry, unseen, may have shifted into `pos`.
                 continue;
-            };
-            let mut step = 1;
-            while step < n {
-                let pos = (start + step) & s.mask();
-                let e = s.slots[pos];
-                if !e.is_empty() && !keep(&e) {
-                    s.remove_at(pos);
-                    gone += 1;
-                    // The next entry, unseen, may have shifted into `pos`.
-                    continue;
-                }
-                step += 1;
             }
+            step += 1;
         }
         gone
     }

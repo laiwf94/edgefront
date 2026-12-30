@@ -338,7 +338,39 @@ impl CompactEntry {
     pub fn may_be(&self, fingerprint: u64) -> bool {
         self.fingerprint() == fingerprint
     }
+
+    /// The entry in [`ENTRY_BYTES`] big-endian bytes, as an on-disk run of
+    /// the spilled index keeps it: fingerprint, packed location, size class
+    /// and expiry bucket.
+    pub fn to_bytes(&self) -> [u8; ENTRY_BYTES] {
+        let mut out = [0u8; ENTRY_BYTES];
+        out[..8].copy_from_slice(&self.fingerprint().to_be_bytes());
+        out[8..16].copy_from_slice(&join(self.location).to_be_bytes());
+        out[16..18].copy_from_slice(&self.size.to_be_bytes());
+        out[18..].copy_from_slice(&self.expiry.to_be_bytes());
+        out
+    }
+
+    /// The entry [`CompactEntry::to_bytes`] wrote, or `None` for the empty
+    /// entry, which no run holds. Every packed location, size class and
+    /// expiry bucket is valid, so nothing else is refused.
+    pub fn from_bytes(bytes: &[u8; ENTRY_BYTES]) -> Option<Self> {
+        let u64_at = |i: usize| u64::from_be_bytes(bytes[i..i + 8].try_into().expect("8 bytes"));
+        let fingerprint = u64_at(0);
+        if fingerprint == 0 {
+            return None;
+        }
+        Some(CompactEntry {
+            fingerprint: split(fingerprint),
+            location: split(u64_at(8)),
+            size: u16::from_be_bytes([bytes[16], bytes[17]]),
+            expiry: u16::from_be_bytes([bytes[18], bytes[19]]),
+        })
+    }
 }
+
+/// The bytes of an entry on disk ([`CompactEntry::to_bytes`]).
+pub const ENTRY_BYTES: usize = 20;
 
 /// What [`resolve`] found.
 #[derive(Debug, PartialEq, Eq)]
@@ -410,6 +442,33 @@ mod tests {
     use super::*;
     use crate::store::codec;
     use crate::store::segment::tests::entry as sample_entry;
+
+    #[test]
+    fn entry_bytes_round_trip() {
+        let loc = Location {
+            disk: 63,
+            segment: (1 << SEGMENT_BITS) - 1,
+            offset: 0x0123_4567,
+        };
+        let e =
+            CompactEntry::with_fingerprint(0x0102_0304_0506_0708, loc, 5000, Expiry::from_bits(9))
+                .unwrap();
+        let b = e.to_bytes();
+        assert_eq!(
+            b[..8],
+            [1, 2, 3, 4, 5, 6, 7, 8],
+            "fingerprint first, big-endian"
+        );
+        assert_eq!(CompactEntry::from_bytes(&b), Some(e));
+        assert_eq!(CompactEntry::from_bytes(&[0; ENTRY_BYTES]), None);
+        assert_eq!(CompactEntry::EMPTY.to_bytes(), [0; ENTRY_BYTES]);
+        // Every bit pattern past the fingerprint is an entry.
+        let mut any = [0xff; ENTRY_BYTES];
+        any[..8].copy_from_slice(&7u64.to_be_bytes());
+        let e = CompactEntry::from_bytes(&any).unwrap();
+        assert_eq!(e.to_bytes(), any);
+        assert_eq!(e.expiry(), Expiry::NEVER);
+    }
 
     #[test]
     fn fingerprints_are_stable_and_never_zero() {

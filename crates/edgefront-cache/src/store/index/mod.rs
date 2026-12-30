@@ -19,7 +19,10 @@
 //! [`entry`] is the compact index entry that cache week 11 builds the
 //! hundred-million-object index from: a 64-bit key fingerprint, a packed
 //! location, a size class and an expiry bucket in 20 bytes. [`table`]
-//! keeps those entries in sharded open-addressing arrays that grow in place.
+//! keeps those entries in sharded open-addressing arrays that grow in place,
+//! and [`spill`] writes its cold shards to sorted runs on disk, each with a
+//! Bloom filter, promoting entries back to the table when they are asked
+//! for.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -30,6 +33,7 @@ use super::segment::{Loc, Segment};
 use crate::object::Key;
 
 pub mod entry;
+pub mod spill;
 pub mod table;
 
 /// The snapshot's file name, in the store's directory.
