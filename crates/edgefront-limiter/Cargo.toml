@@ -111,3 +111,7 @@ required-features = ["http"]
 name = "http_api"
 harness = false
 required-features = ["service"]
+
+[[test]]
+name = "cluster_accuracy"
+required-features = ["cluster"]

@@ -194,6 +194,42 @@ fn an_unreachable_owner_is_probed_once_per_interval() {
     assert_eq!((s.failures, s.probes, s.recoveries), (1, 2, 1));
 }
 
+/// A failed forward to an owner the membership holds reachable is a
+/// moment's loss, not a partition: the owner decides at the whole rate,
+/// leaving nothing for a local budget, so later decisions keep going to
+/// it. Only once the membership loses the owner do its keys go local.
+#[test]
+fn an_owner_the_membership_holds_reachable_is_still_forwarded_to() {
+    let f = with_members(3);
+    let rate = Rate::new(1000, SEC, 1000);
+    assert!(f.is_reachable("n1") && !f.is_reachable("b"));
+    f.failed("n1", 0);
+    assert!(f.is_down("n1"));
+    // The decision whose forward failed was decided locally.
+    assert!(allowed(f.decide("n1", b"k", 1, rate, 0)));
+    for now in [0, MS, 249 * MS, 250 * MS, 251 * MS] {
+        assert_eq!(f.route("n1", now), Route::Forward, "at {now}");
+    }
+    // The next answer clears it and charges the local grant.
+    let charges = f.reached("n1", MS);
+    assert_eq!(charges.len(), 1);
+    assert_eq!(charges[0].item.cost, 1);
+    assert!(!f.is_down("n1"));
+    // Once the membership holds n1 unreachable, a failure sends its keys
+    // to the local budget until a probe.
+    f.observe(SEC, [("n0", true), ("n1", false), ("n2", true)]);
+    assert!(!f.is_reachable("n1"));
+    f.failed("n1", SEC);
+    assert_eq!(f.route("n1", SEC), Route::Local);
+    assert_eq!(f.route("n1", SEC + 250 * MS), Route::Probe);
+    // Alive again: forwarded to, though the probe has not been answered.
+    f.observe(2 * SEC, [("n0", true), ("n1", true), ("n2", true)]);
+    assert_eq!(f.route("n1", 2 * SEC), Route::Forward);
+    assert!(f.is_down("n1"));
+    let s = f.stats();
+    assert_eq!((s.failures, s.probes, s.recoveries), (2, 1, 1));
+}
+
 #[test]
 fn one_probe_goes_however_many_threads_ask() {
     let f = fallback();

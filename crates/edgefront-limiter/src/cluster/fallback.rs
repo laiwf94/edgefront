@@ -34,7 +34,15 @@
 //! After a forward to an owner fails ([`Fallback::failed`]),
 //! [`Fallback::route`] sends that owner's keys to the local budget, and
 //! once every [`FallbackConfig::probe_interval`] lets one decision through
-//! to probe it. When a forward is answered again ([`Fallback::reached`]),
+//! to probe it. That is, unless the membership still holds the owner
+//! reachable: then the owner holds this node reachable too, as far as
+//! anyone can tell, and decides at a share that leaves nothing for this
+//! node's local budget, so every token granted locally would be on top of
+//! the limit. A failure the membership has not noticed (a batch lost
+//! three times, an owner busy for a moment) sends only the decisions
+//! whose forward failed to the local budget, and the rest keep going to
+//! the owner; the local grants are charged with its next answer. Once the
+//! membership holds the owner unreachable, its keys are decided locally. When a forward is answered again ([`Fallback::reached`]),
 //! the node hands over what it granted meanwhile: one [`Charge`] per key,
 //! of the tokens its local bucket has not yet won back, which the caller
 //! sends with [`super::forward::Forwarding::charge`]. The owner books them
@@ -48,7 +56,7 @@
 //! [`FallbackConfig::max_keys`]; buckets that have refilled are dropped by
 //! [`Fallback::sweep`] and owe nothing.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -257,6 +265,8 @@ pub struct Fallback {
     members: AtomicUsize,
     /// Of those, reachable now, at least one.
     reachable: AtomicUsize,
+    /// The ids of the members reachable at the last observation.
+    up: RwLock<HashSet<String>>,
     down: RwLock<HashMap<Arc<str>, Down>>,
     shards: Box<[Mutex<Buckets>]>,
     shard_key: [u8; KEY_LEN],
@@ -302,6 +312,7 @@ impl Fallback {
             census: Mutex::new(Census::default()),
             members: AtomicUsize::new(1),
             reachable: AtomicUsize::new(1),
+            up: RwLock::new(HashSet::new()),
             down: RwLock::new(HashMap::new()),
             shards: (0..SHARDS).map(|_| Mutex::new(HashMap::new())).collect(),
             shard_key: random_key(),
@@ -326,9 +337,11 @@ impl Fallback {
     {
         let mut census = lock(&self.census);
         let mut reachable = 0;
+        let mut ups = HashSet::new();
         for (id, up) in members {
             if up {
                 reachable += 1;
+                ups.insert(id.to_owned());
                 match census.seen.get_mut(id) {
                     Some(t) => *t = (*t).max(now_ns),
                     None => {
@@ -346,7 +359,16 @@ impl Fallback {
         let m = reachable.clamp(1, n);
         self.members.store(n, Ordering::Relaxed);
         self.reachable.store(m, Ordering::Relaxed);
+        *self.up.write().unwrap_or_else(|e| e.into_inner()) = ups;
         (n, m)
+    }
+
+    /// Whether `id` was reachable at the last [`Fallback::observe`].
+    pub fn is_reachable(&self, id: &str) -> bool {
+        self.up
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(id)
     }
 
     /// [`Fallback::observe`] from edgefront-core's SWIM membership, which
@@ -410,12 +432,19 @@ impl Fallback {
     // -----------------------------------------------------------------
     // Owners
 
-    /// Where to decide a key that `owner` owns, at `now_ns`.
+    /// Where to decide a key that `owner` owns, at `now_ns`. An owner
+    /// that failed is still forwarded to while the last
+    /// [`Fallback::observe`] held it reachable, since it then decides at
+    /// a share that leaves nothing for a local budget: only a decision
+    /// whose forward fails is decided locally.
     pub fn route(&self, owner: &str, now_ns: u64) -> Route {
         let down = self.down.read().unwrap_or_else(|e| e.into_inner());
         let Some(d) = down.get(owner) else {
             return Route::Forward;
         };
+        if self.is_reachable(owner) {
+            return Route::Forward;
+        }
         let due = d.next_probe.load(Ordering::Acquire);
         if now_ns >= due
             && d.next_probe
