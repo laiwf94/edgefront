@@ -545,6 +545,12 @@ Eight times the script's own probe at once after a quiet one was noisy (16% to 7
 
 Pooled by hand, all six slow sets on this proxy (the first host's three, 29 December's and these two, 120 rounds) give −1.8% (−3.5% to −0.1%) at 10% and −0.7% (−2.7% to +0.5%) at 100%, both within +2% ([pooled by hand](data/mirroring/2026-12-30/second-vm/unpooled-slow-120-rounds.md)). Five of the six sets ended on noisy probes, so this only points the way. No fast-shadow set ran on this host, so the fast shadow at 100% still has only the one unpooled set above.
 
+## Two quiet probes in forty-eight (31 December)
+
+A fresh VM (Intel Xeon @ 2.30GHz, rustc 1.100.1) ran the loop again from 02:53 to 04:34 UTC, building 8fef9ec's code in a worktree so that its sets could pool with 30 December's one pooled set (`run-4/slow-1`). Main's proxy differs from 8fef9ec only in cluster membership, which a copy does not pass through, but the script refuses to pool across any change to `crates/edgefront-core/src`. The loop is [watch.sh](data/mirroring/2026-12-31/watch.sh), 29 December's with one change: `POOL_START` seeds the pool its runners start from ([notes](data/mirroring/2026-12-31/pooled/notes.txt), [probes](data/mirroring/2026-12-31/pooled/watch.txt), [runs](data/mirroring/2026-12-31/pooled/watch-runs.txt)).
+
+It took 48 probes, and 2 were quiet. Over the 288 probe rounds the baseline p99 was 145 to 324 µs, median 229 µs, nine in ten at or under 279 µs. Most noisy probes had one or two rounds well off the rest (19% to 65% apart), so the host was not slow throughout, only unsteady. Both times a probe was quiet, the runner's own probe at once after was noisy (27% and 37% apart), so no set ran and nothing is added to the pool.
+
 ## What is left
 
 The week's target is not met. Mirroring costs the primary's p99 a few percent with a slow shadow and about 10% with a shadow that takes every copy, and in both cases the cost follows the proxy CPU the copies add: 2.5 to 4.4 µs per request with a slow shadow, 13.6 µs with every request mirrored to a fast one. The proxy here runs on two CPUs, and copies are built, written and read on the same workers as the primaries, so a primary that becomes ready while a worker is busy with a copy waits for it. p50 stays where it was, which fits that reading, but no profile has confirmed it yet.
@@ -566,5 +572,7 @@ Later that day the first pooled run on the new proxy found no quiet host: 7 of 5
 On 30 December a steadier host ran three slow sets and one fast set. Only one slow set had a quiet probe on each side. The fast set gives −1.1% (−8.5% to +1.0%) at 100% with a copy at +15.3 µs of proxy CPU, but the probe after it was 16% apart, so it is not pooled ([A quiet fast set, a noisy probe after it](#a-quiet-fast-set-a-noisy-probe-after-it-30-december)).
 
 A second host that day, without that pooled set, ran two more slow sets, each ending on a noisy probe, and no fast set. Pooled by hand, the six slow sets on this proxy are within +2% at both shares (+0.5% at most); the fast shadow is what is left to show ([A second host the same day, two slow sets](#a-second-host-the-same-day-two-slow-sets-30-december-later)).
+
+On 31 December a host running 8fef9ec's code, to pool with that set, was quiet for 2 probes in 48, and each time the next probe was noisy, so no set ran ([Two quiet probes in forty-eight](#two-quiet-probes-in-forty-eight-31-december)).
 
 #98 keeps a task for the rest: re-run `scripts/bench-mirroring-pooled.sh` on the new proxy, on a host as quiet as 24 December's, until every upper bound is at most +2%, pooling with 30 December's one pooled set (`POOL_WITH=docs/benchmarks/data/mirroring/2026-12-30/pooled/run-4 SINCE=8fef9ec`) only if the run builds 8fef9ec's proxy code. Main has since changed `crates/edgefront-core/src` (cluster membership, off a copy's path), and the script refuses to pool across any change there, so a run on newer main starts without it. The loop in docs/benchmarks/data/mirroring/2026-12-29/pooled/watch.sh runs it on each quiet probe and pools the sets of one day's runners.

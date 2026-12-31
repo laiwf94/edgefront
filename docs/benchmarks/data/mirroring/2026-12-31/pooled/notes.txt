@@ -1,0 +1,28 @@
+The 31 December pooled run (#98), on a fresh 4-vCPU VM (Intel Xeon @
+2.30GHz, Linux 6.18, rustc 1.100.1), release build of 8fef9ec's code,
+checked out in a worktree of main at 1a7f7a7: main's proxy differs from
+8fef9ec only in crates/edgefront-core/src/cluster/swim.rs (cluster
+membership, off a copy's path), and the script refuses to pool across any
+change there, so building 8fef9ec lets this run pool with 30 December's
+one pooled set. The proxy ran on CPUs 0-1 and the harness on 2-3; nothing
+else ran.
+
+../watch.sh is docs/benchmarks/data/mirroring/2026-12-29/pooled/watch.sh
+with one change: POOL_START seeds the pool the runners start from. It ran
+with WATCH_OUT=docs/benchmarks/data/mirroring/2026-12-31/pooled
+SINCE=8fef9ec MINUTES=100 MAX_SETS=2
+POOL_START=docs/benchmarks/data/mirroring/2026-12-30/pooled/run-4 and
+probed the host from 02:53 to 04:34 UTC.
+
+  48 probes in all (46 of the loop's, 2 of the runners'), 2 quiet
+  288 probe rounds: baseline p99 145 to 324 us, median 229 us, nine in
+    ten at or under 279 us (30 December: medians 250 and 194 us; 24
+    December: 118 to 180 us). Most noisy probes were 19% to 65% apart,
+    with one or two rounds off the rest, not a slow host throughout.
+  run-0: after watch-3 quiet (7%, 188 to 201 us), the runner's own first
+    probe 27% apart (195 to 248 us): exit 3, no set
+  run-1: after watch-26 quiet (13%, 238 to 269 us), the runner's own first probe 37% apart
+    (236 to 324 us): exit 3, no set
+
+No set ran, so nothing is added to the pool: 30 December's run-4/slow-1 is
+still the only pooled set on this proxy, and no fast-shadow set pools.
