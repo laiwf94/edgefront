@@ -1,0 +1,8 @@
+02:57 watch-2 quiet: starting the runner
+03:37 run-0 exit 3
+03:37 run-0: slow-1 ended on a noisy probe, kept as unpooled-slow-1
+03:41 watch-4 quiet: starting the runner
+04:55 watch loop stopped at the session's 2-hour limit during run-1/slow-2, its partial set (no rounds written) removed
+04:55 run-2 started by hand with the loop's pool (2026-12-30/pooled/run-4 and run-1), MAX_SETS=1
+05:57 run-2 exit 3
+05:57 run-2: fast-1 ended on a noisy probe, kept as unpooled-fast-1

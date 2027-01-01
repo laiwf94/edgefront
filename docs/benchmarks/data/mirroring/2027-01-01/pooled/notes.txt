@@ -1,0 +1,52 @@
+The 1 January pooled run (#98), on a fresh 4-vCPU VM (Intel Xeon @
+2.30GHz, Linux 6.18, rustc 1.100.1), release build of 8fef9ec's code,
+checked out in a worktree of main at 8d68bac: main's proxy still differs
+from 8fef9ec only in crates/edgefront-core/src/cluster/swim.rs (cluster
+membership, off a copy's path), and the script refuses to pool across any
+change there, so building 8fef9ec lets this run pool with 30 December's
+one pooled set. The proxy ran on CPUs 0-1 and the harness on 2-3; nothing
+else ran.
+
+The loop is docs/benchmarks/data/mirroring/2026-12-31/watch.sh, unchanged,
+run with WATCH_OUT=docs/benchmarks/data/mirroring/2027-01-01/pooled
+SINCE=8fef9ec MINUTES=100 MAX_SETS=2
+POOL_START=docs/benchmarks/data/mirroring/2026-12-30/pooled/run-4 (given
+as absolute paths, since the script ran from the worktree). It probed from
+02:53 UTC. The session stopped it at its 2-hour limit at 04:53, ten
+minutes into run-1's second slow set; that partial set wrote no rounds and
+is removed. While the host stayed quiet, run-2 was started by hand at
+04:55 with the loop's pool (run-4 and run-1) and MAX_SETS=1.
+
+  12 probes in all (4 of the loop's, 8 of the runners'), 8 quiet
+  72 probe rounds: baseline p99 139 to 197 us, median 167 us, nine in
+    ten at or under 184 us (31 December: median 229 us; 24 December:
+    118 to 180 us). The noisy probes were 16% to 21% apart.
+  run-0: probe 3%, slow-1, probe 16% apart (162 to 189 us, a drift up,
+    not a stall): exit 3, the set kept as unpooled-slow-1
+  run-1: probe 13%, slow-1, probe 8%, fast-1, probe 10%; both sets pool.
+    The second pair's slow set was cut by the session limit.
+  run-2: probe 8%, slow-1, probe 12%, fast-1, probe 21% apart (163 to
+    197 us): exit 3, slow-1 pools, the fast set kept as unpooled-fast-1
+
+Pooled by the script's rule (pooled-slow.md, pooled-fast.md, redone with
+`edgefront-bench mirroring-pool --bound 2` over the pooled sets of
+2026-12-30/pooled/run-4, run-1 and run-2):
+
+  slow shadow, 10%:  3 sets, 60 rounds, +0.1% (-1.8% to +2.4%)
+  slow shadow, 100%: 3 sets, 60 rounds, +0.3% (-0.9% to +2.3%)
+  fast shadow, 10%:  1 set, 20 rounds, +0.6% (-0.6% to +2.2%)
+  fast shadow, 100%: 1 set, 20 rounds, +3.1% (+0.3% to +4.6%), a copy
+    +12.3 us of proxy CPU (+9.9 to +15.6)
+
+By hand, not the script's result:
+
+  all nine slow sets on this proxy (29 December to today, 180 rounds):
+    -0.9% (-1.8% to +1.0%) at 10%, +0.2% (-0.7% to +1.2%) at 100%
+  today's two fast sets (40 rounds): +0.1% (-2.7% to +2.1%) at 10%,
+    +2.6% (+0.7% to +4.6%) at 100%, a copy +12.6 us of proxy CPU
+  with 30 December's unpooled fast set (60 rounds): -0.2% (-2.7% to
+    +0.9%) at 10%, +1.0% (-0.2% to +3.5%) at 100%, a copy +14.1 us
+
+The fast shadow at 100% mirrored shows a cost on this host: the script's
+one pooled fast set has an interval above zero, as on 28 December's
+eighth VM, and the copy's proxy CPU is +12.3 us a request next to it.

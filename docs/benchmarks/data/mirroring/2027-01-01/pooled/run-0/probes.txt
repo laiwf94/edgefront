@@ -1,0 +1,2 @@
+docs/benchmarks/data/mirroring/2027-01-01/pooled/run-0/probe-1/mirroring.json: p99 176, 174, 173, 170, 174, 176 us, 3% apart: quiet (at most 15%)
+docs/benchmarks/data/mirroring/2027-01-01/pooled/run-0/probe-2/mirroring.json: p99 162, 175, 185, 187, 188, 189 us, 16% apart: noisy (at most 15%)

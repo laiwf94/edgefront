@@ -551,6 +551,25 @@ A fresh VM (Intel Xeon @ 2.30GHz, rustc 1.100.1) ran the loop again from 02:53 t
 
 It took 48 probes, and 2 were quiet. Over the 288 probe rounds the baseline p99 was 145 to 324 µs, median 229 µs, nine in ten at or under 279 µs. Most noisy probes had one or two rounds well off the rest (19% to 65% apart), so the host was not slow throughout, only unsteady. Both times a probe was quiet, the runner's own probe at once after was noisy (27% and 37% apart), so no set ran and nothing is added to the pool.
 
+## The first pooled fast set, and a cost at 100% (1 January)
+
+A fresh VM (Intel Xeon @ 2.30GHz, rustc 1.100.1) built 8fef9ec's code in a worktree again, so its sets could pool with 30 December's `run-4/slow-1`, and ran [31 December's loop](data/mirroring/2026-12-31/watch.sh) unchanged from 02:53 UTC ([notes](data/mirroring/2027-01-01/pooled/notes.txt), [probes](data/mirroring/2027-01-01/pooled/watch.txt), [runs](data/mirroring/2027-01-01/pooled/watch-runs.txt)). This host was the steadiest since 24 December: 8 of 12 probes were quiet. Over the 72 probe rounds the baseline p99 was 139 to 197 µs, median 167 µs, and the noisy probes were 16% to 21% apart. The session stopped the loop at its 2-hour limit ten minutes into a set that had written no rounds yet. While the host stayed quiet, a third runner was started by hand with the same pool.
+
+- `run-0` ran one slow set and ended on a probe 16% apart, a drift up from 162 to 189 µs, so the set is kept as `unpooled-slow-1`.
+- `run-1` ran a slow set and a fast set, each with a quiet probe on both sides: the first fast set on this proxy that pools.
+- `run-2` ran a slow set that pools and a fast set that ended on a probe 21% apart, so it is kept as `unpooled-fast-1`.
+
+Pooled by the script's rule ([slow](data/mirroring/2027-01-01/pooled/pooled-slow.md), [fast](data/mirroring/2027-01-01/pooled/pooled-fast.md)):
+
+| mode | sets | rounds | median p99 change | interval | proxy CPU change (µs per request) |
+|---|---:|---:|---:|---:|---:|
+| slow shadow, 10% | 3 | 60 | +0.1% | −1.8% to +2.4% | +0.4 (−1.2 to +2.1) |
+| slow shadow, 100% | 3 | 60 | +0.3% | −0.9% to +2.3% | +0.5 (−0.9 to +1.4) |
+| fast shadow, 10% | 1 | 20 | +0.6% | −0.6% to +2.2% | +3.0 (+0.5 to +4.4) |
+| fast shadow, 100% | 1 | 20 | +3.1% | +0.3% to +4.6% | +12.3 (+9.9 to +15.6) |
+
+At 100% to a fast shadow the cost shows again: the interval is above zero, as on 28 December's eighth VM (+9.0% with a copy at 16 µs), and here a copy adds 12.3 µs of proxy CPU. By hand, not the script's result: today's two fast sets together give +2.6% (+0.7% to +4.6%) at 100%, and with 30 December's unpooled fast set +1.0% (−0.2% to +3.5%) over 60 rounds, a copy at +14.1 µs. All nine slow sets on this proxy, 180 rounds, give −0.9% (−1.8% to +1.0%) at 10% and +0.2% (−0.7% to +1.2%) at 100%. The slow shadow is within 2% by hand, and the pooled slow bounds are a few tenths above it. The fast shadow at 100% is not within 2%, and more rounds on quiet hosts are unlikely to change that while a copy costs 12 to 14 µs of proxy CPU on two cores.
+
 ## What is left
 
 The week's target is not met. Mirroring costs the primary's p99 a few percent with a slow shadow and about 10% with a shadow that takes every copy, and in both cases the cost follows the proxy CPU the copies add: 2.5 to 4.4 µs per request with a slow shadow, 13.6 µs with every request mirrored to a fast one. The proxy here runs on two CPUs, and copies are built, written and read on the same workers as the primaries, so a primary that becomes ready while a worker is busy with a copy waits for it. p50 stays where it was, which fits that reading, but no profile has confirmed it yet.
@@ -575,4 +594,6 @@ A second host that day, without that pooled set, ran two more slow sets, each en
 
 On 31 December a host running 8fef9ec's code, to pool with that set, was quiet for 2 probes in 48, and each time the next probe was noisy, so no set ran ([Two quiet probes in forty-eight](#two-quiet-probes-in-forty-eight-31-december)).
 
-#98 keeps a task for the rest: re-run `scripts/bench-mirroring-pooled.sh` on the new proxy, on a host as quiet as 24 December's, until every upper bound is at most +2%, pooling with 30 December's one pooled set (`POOL_WITH=docs/benchmarks/data/mirroring/2026-12-30/pooled/run-4 SINCE=8fef9ec`) only if the run builds 8fef9ec's proxy code. Main has since changed `crates/edgefront-core/src` (cluster membership, off a copy's path), and the script refuses to pool across any change there, so a run on newer main starts without it. The loop in docs/benchmarks/data/mirroring/2026-12-29/pooled/watch.sh runs it on each quiet probe and pools the sets of one day's runners.
+On 1 January a steadier host running 8fef9ec's code pooled two more slow sets and the first fast set on this proxy. Pooled over 60 rounds, the slow bounds are +2.4% and +2.3%. The fast set shows a cost at 100%, +3.1% (+0.3% to +4.6%), with a copy at +12.3 µs of proxy CPU ([The first pooled fast set, and a cost at 100%](#the-first-pooled-fast-set-and-a-cost-at-100-1-january)).
+
+#98 keeps a task for the rest: re-run `scripts/bench-mirroring-pooled.sh` on the new proxy, on a host as quiet as 24 December's, until every upper bound is at most +2%, pooling with the pooled sets of 30 December and 1 January (`POOL_WITH="docs/benchmarks/data/mirroring/2026-12-30/pooled/run-4 docs/benchmarks/data/mirroring/2027-01-01/pooled/run-1 docs/benchmarks/data/mirroring/2027-01-01/pooled/run-2" SINCE=8fef9ec`) only if the run builds 8fef9ec's proxy code. The fast shadow at 100% mirrored now shows a cost with an interval above zero, so the bound there may need a copy that costs the proxy less CPU rather than more rounds. Main has since changed `crates/edgefront-core/src` (cluster membership, off a copy's path), and the script refuses to pool across any change there, so a run on newer main starts without it. The loop in docs/benchmarks/data/mirroring/2026-12-29/pooled/watch.sh runs it on each quiet probe and pools the sets of one day's runners.
