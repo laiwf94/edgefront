@@ -12,15 +12,20 @@
 //! the limit, and hands what they granted to the owner when it returns.
 //! [`wire`] seals what nodes send each other with ChaCha20-Poly1305 under
 //! rotating cluster keys, and refuses forged, replayed and misdirected
-//! datagrams.
+//! datagrams. [`node`] runs them together on two UDP sockets: a node
+//! that joins the cluster and decides any key, wherever it is owned.
 
 pub mod fallback;
 pub mod forward;
+#[cfg(feature = "cluster")]
+pub mod node;
 pub mod ring;
 #[cfg(feature = "cluster")]
 pub mod wire;
 
 pub use fallback::{Fallback, FallbackConfig, Route};
+#[cfg(feature = "cluster")]
+pub use node::{Node, NodeConfig, NodeDecision, NodeError, NodeStats, Path};
 pub use ring::{Ring, RingConfig, RingError};
 #[cfg(feature = "cluster")]
 pub use wire::{Key, Sealer, WireConfig};
