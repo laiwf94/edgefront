@@ -1,0 +1,15 @@
+# cargo bench -p edgefront-proxy --bench shadow -- mirror_copy   (sample size 10, 0.2 s warm-up, 5 s measurement, set in the bench)
+# 2 January 2027, a 4-vCPU Intel(R) Xeon(R) Processor @ 2.30GHz, rustc 1.100.1, main at 8d28d59 with copies gathered on the request path.
+# GETs teed through a Mirror at 5,000 a second, every one mirrored, to a sleeping shadow on another thread; one current-thread runtime.
+# Thread CPU per request: [low estimate median high]. A copy's proxy CPU is alone or gathered_8_1ms less none.
+
+## round 1
+mirror_copy/none        [2.7544 µs 2.8718 µs 3.1460 µs]
+mirror_copy/alone       [20.599 µs 20.877 µs 21.341 µs]
+mirror_copy/gathered_8_1ms  [6.7621 µs 7.1014 µs 7.3069 µs]
+# mirror_copy/gathered_8_1ms: 22363 copies in 2800 batches, 7.99 a batch
+## round 2
+mirror_copy/none        [2.1791 µs 2.2355 µs 2.3447 µs]
+mirror_copy/alone       [18.748 µs 19.417 µs 19.943 µs]
+mirror_copy/gathered_8_1ms  [6.1784 µs 6.5701 µs 6.7845 µs]
+# mirror_copy/gathered_8_1ms: 22363 copies in 2800 batches, 7.99 a batch

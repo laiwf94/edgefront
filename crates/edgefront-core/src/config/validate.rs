@@ -14,8 +14,9 @@ use super::{
     Acme, AcmeChallenge, Budget, Certificate, CipherSuite, ClientAuth, Cluster, Cohort, Config,
     ConfigError, DeltaSource, Discovery, DiscoverySource, Endpoint, FieldError, HeaderAction,
     HeaderAdd, HeaderEdits, HealthCheck, HostRewrite, Http2, IpPrefix, KubernetesSource, Mirror,
-    Ocsp, OutlierDetection, Policy, Retry, RetryOverride, Route, Tls, TlsVersion, UpstreamProtocol,
-    UpstreamTls, ValueMatch, ValueTest, WeightedCluster, WeightedClusters, defaults, go, limits,
+    MirrorBatch, Ocsp, OutlierDetection, Policy, Retry, RetryOverride, Route, Tls, TlsVersion,
+    UpstreamProtocol, UpstreamTls, ValueMatch, ValueTest, WeightedCluster, WeightedClusters,
+    defaults, go, limits,
 };
 
 const MS: i64 = 1_000_000;
@@ -648,6 +649,34 @@ impl Validator {
             1,
             limits::MAX_MIRROR_CONNECTIONS.into(),
         );
+        let batch = rm.batch.as_ref().map(|rb| {
+            let max_batch = self.int_in(
+                &format!("{path}.batch.max_batch"),
+                rb.max_batch,
+                defaults::MIRROR_MAX_BATCH.into(),
+                1,
+                limits::MAX_MIRROR_BATCH.into(),
+            );
+            let window = self.dur_in(
+                &format!("{path}.batch.window"),
+                rb.window,
+                nanos(defaults::MIRROR_BATCH_WINDOW),
+                nanos(limits::MIN_MIRROR_BATCH_WINDOW),
+                nanos(limits::MAX_MIRROR_BATCH_WINDOW),
+            );
+            // A batch's copies share the mirror's timeout from its first
+            // copy, so a window as long would leave them no time.
+            if max_batch > 1 && window >= timeout {
+                self.add(
+                    format!("{path}.batch.window"),
+                    "must be shorter than the mirror's timeout",
+                );
+            }
+            MirrorBatch {
+                max_batch: narrow(max_batch),
+                window: to_std(window),
+            }
+        });
         Mirror {
             cluster: rm.cluster.clone(),
             sample_per_million: narrow(sample),
@@ -656,6 +685,7 @@ impl Validator {
             max_in_flight: narrow(in_flight),
             max_connections: narrow(connections),
             shadow_host_suffix: rm.shadow_host_suffix.unwrap_or(true),
+            batch,
         }
     }
 

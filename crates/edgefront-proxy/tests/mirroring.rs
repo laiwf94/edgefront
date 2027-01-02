@@ -763,3 +763,196 @@ async fn a_slow_http2_shadow_resets_late_streams_on_shared_connections() {
     assert!(shadow.connections() <= 3, "{}", shadow.connections());
     assert_eq!(p.proxy.shadow_counts(0), None);
 }
+
+/// Sends `n` GETs at once, each to its own path under `prefix`, and
+/// returns their answers.
+async fn send_many(c: &Http, addr: SocketAddr, prefix: &str, n: usize) -> Vec<Answer> {
+    let mut sends = tokio::task::JoinSet::new();
+    for i in 0..n {
+        let c = c.clone();
+        let target = format!("{prefix}/{i}");
+        sends.spawn(async move { send(&c, addr, "GET", &target, Bytes::new()).await });
+    }
+    sends.join_all().await
+}
+
+/// Copies with no body are gathered per shadow endpoint and sent
+/// pipelined, fewer batches than copies, each reaching the shadow as the
+/// copy alone would; a copy with a body still goes alone.
+#[tokio::test]
+async fn gathered_copies_reach_the_shadow_in_batches() {
+    let live = listen(Arc::new(Fake::new("live"))).await;
+    let shadow = Arc::new(Shadow::default());
+    let addr = listen(Arc::clone(&shadow)).await;
+    let p = start(&config(
+        &live,
+        &[&addr],
+        r#","batch":{"max_batch":4,"window":"50ms"}"#,
+    ))
+    .await;
+    let c = client();
+    for got in send_many(&c, p.addr, "/g", 32).await {
+        assert_eq!(
+            (got.status, got.upstream.as_str()),
+            (StatusCode::OK, "live")
+        );
+    }
+    let got = send(&c, p.addr, "POST", "/with-body", Bytes::from_static(b"abc")).await;
+    assert_eq!(got.status, StatusCode::OK);
+    eventually("33 answered copies", || {
+        p.proxy.mirror_counts(0).unwrap().answered == 33
+    })
+    .await;
+    let counts = p.proxy.mirror_counts(0).unwrap();
+    assert_eq!(
+        (counts.started, counts.gathered, counts.failed, counts.lost),
+        (33, 32, 0, 0),
+        "{counts:?}"
+    );
+    let batches = p.proxy.shadow_counts(0).unwrap().batches;
+    assert!(
+        (8..32).contains(&batches),
+        "{batches} batches for 32 copies"
+    );
+    assert_eq!(p.proxy.mirrors_in_flight(0), Some(0));
+
+    let seen = shadow.seen();
+    assert_eq!(seen.len(), 33);
+    for s in &seen {
+        assert_eq!(s.host, "app.example.com-shadow", "{s:?}");
+        assert!(!s.request_id.is_empty(), "{s:?}");
+    }
+    let ids: std::collections::HashSet<&str> = seen.iter().map(|s| s.request_id.as_str()).collect();
+    assert_eq!(ids.len(), 33);
+    let mut gets: Vec<&str> = seen
+        .iter()
+        .filter(|s| s.method == "GET")
+        .map(|s| s.target.as_str())
+        .collect();
+    gets.sort_unstable();
+    let mut want: Vec<String> = (0..32).map(|i| format!("/g/{i}")).collect();
+    want.sort_unstable();
+    assert_eq!(gets, want);
+    assert!(
+        seen.iter()
+            .any(|s| s.method == "POST" && s.body == Bytes::from_static(b"abc"))
+    );
+}
+
+/// A shadow that answers the first request on a connection, asks to
+/// close and closes, as one that does not take pipelined requests does.
+async fn one_per_connection() -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        while let Ok((mut tcp, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while let Ok(n) = tcp.read(&mut chunk).await {
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        let _ = tcp
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 0\r\n\r\n",
+                            )
+                            .await;
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+/// With copies gathered, a shadow that stalls, refuses connections or
+/// takes one request a connection never delays a primary; each costs the
+/// counts it should.
+#[tokio::test]
+async fn a_slow_dead_or_non_pipelining_shadow_never_delays_a_gathered_primary() {
+    let live = listen(Arc::new(Fake::new("live"))).await;
+    let c = client();
+    let fast = |answers: &[Answer]| {
+        for (i, got) in answers.iter().enumerate() {
+            assert_eq!(
+                (got.status, got.upstream.as_str()),
+                (StatusCode::OK, "live")
+            );
+            assert!(
+                got.took < Duration::from_secs(2),
+                "request {i} took {:?}",
+                got.took
+            );
+        }
+    };
+
+    // Stalled, with one connection: the first batch holds it until the
+    // ten-second deadline, and every copy after it is refused at once.
+    let stalled = stalled().await;
+    let p = start(&config(
+        &live,
+        &[&stalled],
+        r#","timeout":"10s","max_connections":1,"batch":{"max_batch":4,"window":"50ms"}"#,
+    ))
+    .await;
+    fast(&send_many(&c, p.addr, "/stalled", 4).await);
+    eventually("the first batch sent", || {
+        p.proxy.shadow_counts(0).unwrap().batches == 1
+    })
+    .await;
+    for n in 0..36 {
+        fast(&[send(
+            &c,
+            p.addr,
+            "GET",
+            &format!("/stalled/more/{n}"),
+            Bytes::new(),
+        )
+        .await]);
+    }
+    let counts = p.proxy.mirror_counts(0).unwrap();
+    assert_eq!((counts.started, counts.refused), (4, 36), "{counts:?}");
+    assert_eq!((counts.answered, counts.timed_out), (0, 0));
+    assert_eq!(p.proxy.mirrors_in_flight(0), Some(4));
+
+    // Refusing connections: every batch fails, and its copies with it.
+    let dead = dead().await;
+    let p = start(&config(
+        &live,
+        &[&dead],
+        r#","batch":{"max_batch":4,"window":"5ms"}"#,
+    ))
+    .await;
+    fast(&send_many(&c, p.addr, "/dead", 20).await);
+    eventually("20 failed copies", || {
+        p.proxy.mirror_counts(0).unwrap().failed == 20
+    })
+    .await;
+    assert_eq!(p.proxy.mirror_counts(0).unwrap().answered, 0);
+
+    // One request a connection: each batch's first copy is answered and
+    // the rest are lost.
+    let single = one_per_connection().await;
+    let p = start(&config(
+        &live,
+        &[&single],
+        r#","batch":{"max_batch":4,"window":"50ms"}"#,
+    ))
+    .await;
+    fast(&send_many(&c, p.addr, "/single", 16).await);
+    eventually("16 copies told", || {
+        let m = p.proxy.mirror_counts(0).unwrap();
+        m.answered + m.lost == 16
+    })
+    .await;
+    let counts = p.proxy.mirror_counts(0).unwrap();
+    let batches = p.proxy.shadow_counts(0).unwrap().batches;
+    assert_eq!(counts.answered, batches, "{counts:?}");
+    assert!(counts.lost > 0, "{counts:?}");
+    assert_eq!(p.proxy.mirrors_in_flight(0), Some(0));
+}

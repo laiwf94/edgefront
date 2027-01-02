@@ -40,6 +40,12 @@
 //!   primaries' p99 about 11% more than the workers did, as a third busy
 //!   thread on the same cores ([docs/benchmarks/mirroring.md]), so it was
 //!   retired.
+//! - **Gathered, when the target gathers.** A copy with no body can join
+//!   a batch of copies to the same endpoint ([`MirrorTarget::gather`]),
+//!   encoded from the primary's head with nothing built or cloned, and
+//!   go with them in one write; it keeps its own place under
+//!   `max_in_flight` and its own counts, told by the batch
+//!   ([`Joined`]).
 //! - **No feedback.** Nothing the mirror does reaches the primary: its
 //!   errors, its status and its body end in [`MirrorStats`].
 //!
@@ -170,6 +176,103 @@ pub trait MirrorTarget: Send + Sync + 'static {
     fn linger(&self) -> Duration {
         Duration::ZERO
     }
+
+    /// Whether the target gathers copies with no body into batches
+    /// ([`MirrorTarget::gather`]). Asked before anything is built for
+    /// the gather, so a target that does not costs a call.
+    fn gathers(&self) -> bool {
+        false
+    }
+
+    /// Takes a copy with no body into the batch of the endpoint it goes
+    /// to, which sends it with the others and tells `joined` how it went,
+    /// or refuses it at once when there is no room for the batch it would
+    /// open. [`Gather::Alone`] hands `joined` back for a copy the target
+    /// cannot gather, which then goes on its own by
+    /// [`MirrorTarget::reserve`]. Called on the primary's path; it must
+    /// not wait.
+    fn gather(&self, copy: &CopyOf<'_>, joined: Joined) -> Result<(), Gather> {
+        let _ = copy;
+        Err(Gather::Alone(joined))
+    }
+}
+
+/// A copy to gather, read from the primary's request as it is: nothing
+/// of it is built or cloned before the target encodes it.
+#[derive(Debug, Clone, Copy)]
+pub struct CopyOf<'a> {
+    pub method: &'a http::Method,
+    /// In origin form, as the primary's.
+    pub uri: &'a Uri,
+    /// The primary's headers, `Host` without the shadow suffix.
+    pub headers: &'a HeaderMap,
+    /// Whether the copy's `Host` gets [`SHADOW_SUFFIX`].
+    pub shadow_host_suffix: bool,
+}
+
+/// Why [`MirrorTarget::gather`] did not take a copy.
+#[derive(Debug)]
+pub enum Gather {
+    /// No room for a batch now: the copy is not sent.
+    Refused,
+    /// The copy cannot be gathered; it goes on its own.
+    Alone(Joined),
+}
+
+/// A gathered copy's place under `max_in_flight`, its deadline and its
+/// counts, held by the batch it joined until the batch tells how the
+/// copy went. Dropped untold, it gives its place back and counts
+/// nothing.
+pub struct Joined {
+    slot: Option<Slot>,
+    stats: Arc<MirrorStats>,
+    deadline: tokio::time::Instant,
+    linger: Duration,
+}
+
+impl fmt::Debug for Joined {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Joined")
+            .field("deadline", &self.deadline)
+            .field("in_flight", &self.slot.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Joined {
+    /// When the copy runs out of time: the mirror's timeout after its tee.
+    pub fn deadline(&self) -> tokio::time::Instant {
+        self.deadline
+    }
+
+    /// How long a copy that ran out of time keeps waiting for its answer.
+    pub fn linger(&self) -> Duration {
+        self.linger
+    }
+
+    /// The shadow answered the copy and its body was read to the end.
+    pub fn answered(self) {
+        bump(&self.stats.answered);
+    }
+
+    /// The copy could not be sent, or its answer broke.
+    pub fn failed(self) {
+        bump(&self.stats.failed);
+    }
+
+    /// The copy went, but an answer before it in its batch closed or broke
+    /// the connection, so it was never answered.
+    pub fn lost(self) {
+        bump(&self.stats.lost);
+    }
+
+    /// The copy ran out of time: counted, and its place under
+    /// `max_in_flight` given back while its batch lingers.
+    pub fn timed_out(&mut self) {
+        if self.slot.take().is_some() {
+            bump(&self.stats.timed_out);
+        }
+    }
 }
 
 /// A [`MirrorTarget`] that sends every copy to one endpoint over a
@@ -225,6 +328,8 @@ pub struct MirrorStats {
     failed: AtomicU64,
     timed_out: AtomicU64,
     aborted: AtomicU64,
+    gathered: AtomicU64,
+    lost: AtomicU64,
 }
 
 /// A copy of [`MirrorStats`] at one moment.
@@ -253,6 +358,13 @@ pub struct MirrorCounts {
     /// Mirrors whose body broke on the primary side: the client went away
     /// or the primary stopped reading before the end.
     pub aborted: u64,
+    /// Mirrors started in a batch, gathered with others to the same
+    /// endpoint ([`MirrorTarget::gather`]); counted in `started` too.
+    pub gathered: u64,
+    /// Gathered mirrors sent but never answered, because an answer before
+    /// them in their batch closed or broke the connection, as a shadow
+    /// that does not take pipelined requests does.
+    pub lost: u64,
 }
 
 impl MirrorStats {
@@ -269,6 +381,8 @@ impl MirrorStats {
             failed: get(&self.failed),
             timed_out: get(&self.timed_out),
             aborted: get(&self.aborted),
+            gathered: get(&self.gathered),
+            lost: get(&self.lost),
         }
     }
 }
@@ -390,10 +504,47 @@ impl Mirror {
             bump(&self.stats.too_large);
             return req.map(Tee::passthrough);
         }
-        let Some(slot) = Slot::take(&self.in_flight, self.policy.max_in_flight) else {
+        let Some(mut slot) = Slot::take(&self.in_flight, self.policy.max_in_flight) else {
             bump(&self.stats.overflow);
             return req.map(Tee::passthrough);
         };
+        // A copy with no body can go with others to its endpoint, encoded
+        // straight from the primary's head.
+        if req.body().is_end_stream() && self.target.gathers() {
+            let joined = Joined {
+                slot: Some(slot),
+                stats: Arc::clone(&self.stats),
+                deadline: tokio::time::Instant::now() + self.policy.timeout,
+                linger: self.target.linger(),
+            };
+            let copy = CopyOf {
+                method: req.method(),
+                uri: req.uri(),
+                headers: req.headers(),
+                shadow_host_suffix: self.policy.shadow_host_suffix,
+            };
+            // Counted first: a batch may end before `gather` returns.
+            bump(&self.stats.started);
+            bump(&self.stats.gathered);
+            let unbump = || {
+                self.stats.started.fetch_sub(1, Ordering::Relaxed);
+                self.stats.gathered.fetch_sub(1, Ordering::Relaxed);
+            };
+            match self.target.gather(&copy, joined) {
+                Ok(()) => return req.map(Tee::passthrough),
+                Err(Gather::Refused) => {
+                    unbump();
+                    bump(&self.stats.refused);
+                    return req.map(Tee::passthrough);
+                }
+                Err(Gather::Alone(joined)) => {
+                    unbump();
+                    slot = joined
+                        .slot
+                        .expect("a copy handed back untold keeps its place");
+                }
+            }
+        }
         // Before anything is built: a target with no room costs no more.
         let Ok(reserved) = self.target.reserve(req.headers()) else {
             bump(&self.stats.refused);
@@ -523,7 +674,7 @@ fn shadowed_host_bytes(host: &str) -> Option<Bytes> {
 }
 
 /// `host` split before its `:port`, when it has one.
-fn split_port(host: &str) -> (&str, &str) {
+pub(crate) fn split_port(host: &str) -> (&str, &str) {
     let port_start = match host.rfind(':') {
         // A colon inside brackets belongs to an IPv6 address.
         Some(i) if host[i..].contains(']') => None,

@@ -24,7 +24,7 @@ use std::task::{Context, Poll, Waker, ready};
 use bytes::Bytes;
 use edgefront_core::body::{Body, BoxError};
 use edgefront_core::http1::ClientError;
-use http::header::{CONNECTION, CONTENT_LENGTH, HeaderValue, TRANSFER_ENCODING};
+use http::header::{CONNECTION, CONTENT_LENGTH, HOST, HeaderValue, TRANSFER_ENCODING};
 use http::request::Parts;
 use http::{HeaderMap, Method, StatusCode, Uri, Version};
 use hyper::body::Body as HttpBody;
@@ -722,6 +722,70 @@ impl Batch {
             Framing::Empty => {}
         }
         debug_assert!(self.out.len() > mark);
+        self.methods.push(method.clone());
+        Ok(())
+    }
+
+    /// Adds a copy with no body of a request with `method`, `uri` (in
+    /// origin form) and `headers`, framed as the copy sent alone is: its
+    /// `Content-Length` left out, `content-length: 0` for a POST, PUT or
+    /// PATCH, and a chunked one given its last chunk at once. With
+    /// `shadow`, the host name of its `Host` gets [`SHADOW_SUFFIX`] as it
+    /// is written, with no copy of the headers or the host made. A
+    /// CONNECT, or a transfer coding other than chunked last, is refused
+    /// and leaves the batch as it was.
+    ///
+    /// [`SHADOW_SUFFIX`]: crate::mirror::SHADOW_SUFFIX
+    pub(super) fn push_empty(
+        &mut self,
+        method: &Method,
+        uri: &Uri,
+        headers: &HeaderMap,
+        shadow: bool,
+    ) -> Result<(), ClientError> {
+        if *method == Method::CONNECT {
+            return Err(ClientError::Protocol);
+        }
+        let chunked = headers.contains_key(TRANSFER_ENCODING);
+        if chunked && !last_coding_is_chunked(headers) {
+            return Err(ClientError::Protocol);
+        }
+        let out = &mut self.out;
+        out.extend_from_slice(method.as_str().as_bytes());
+        out.push(b' ');
+        let target = uri.path_and_query().map_or("/", |p| p.as_str());
+        out.extend_from_slice(if target.is_empty() {
+            b"/"
+        } else {
+            target.as_bytes()
+        });
+        out.extend_from_slice(b" HTTP/1.1\r\n");
+        for (name, value) in headers {
+            if *name == CONTENT_LENGTH {
+                continue;
+            }
+            // As the copy sent alone: a host that is not visible ASCII
+            // keeps its name.
+            if let Some(host) = value.to_str().ok().filter(|h| shadow && !h.is_empty())
+                && *name == HOST
+            {
+                let (host, port) = crate::mirror::split_port(host);
+                out.extend_from_slice(b"host: ");
+                out.extend_from_slice(host.as_bytes());
+                out.extend_from_slice(crate::mirror::SHADOW_SUFFIX.as_bytes());
+                out.extend_from_slice(port.as_bytes());
+                out.extend_from_slice(b"\r\n");
+                continue;
+            }
+            encode_field(name.as_str().as_bytes(), value.as_bytes(), out);
+        }
+        if !chunked && matches!(*method, Method::POST | Method::PUT | Method::PATCH) {
+            out.extend_from_slice(b"content-length: 0\r\n");
+        }
+        out.extend_from_slice(b"\r\n");
+        if chunked {
+            out.extend_from_slice(b"0\r\n\r\n");
+        }
         self.methods.push(method.clone());
         Ok(())
     }
@@ -1541,6 +1605,90 @@ mod tests {
         assert_eq!(b.len(), 5);
         b.clear();
         assert!(b.is_empty() && b.wire().is_empty());
+    }
+
+    #[test]
+    fn a_copy_with_no_body_is_encoded_from_the_primary_head_as_the_lone_copy_is_framed() {
+        let h = |pairs: &[(&str, &str)]| {
+            let mut m = HeaderMap::new();
+            for (k, v) in pairs {
+                m.append(
+                    http::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                    HeaderValue::from_str(v).unwrap(),
+                );
+            }
+            m
+        };
+        let mut b = Batch::default();
+        // The host gets the suffix before its port, a GET's zero length
+        // is left out and every other field goes as it came.
+        b.push_empty(
+            &Method::GET,
+            &"/a?x=1".parse().unwrap(),
+            &h(&[
+                ("host", "app.example.com:8080"),
+                ("content-length", "0"),
+                ("x-request-id", "r1"),
+            ]),
+            true,
+        )
+        .unwrap();
+        // A POST, PUT or PATCH keeps a zero length; an IPv6 host takes
+        // the suffix after its bracket.
+        b.push_empty(
+            &Method::POST,
+            &"/b".parse().unwrap(),
+            &h(&[("host", "[::1]:80")]),
+            true,
+        )
+        .unwrap();
+        // Without the suffix the host goes as it is; a chunked request
+        // gets its last chunk at once, and no length.
+        b.push_empty(
+            &Method::PUT,
+            &"/c".parse().unwrap(),
+            &h(&[
+                ("host", "h"),
+                ("transfer-encoding", "chunked"),
+                ("content-length", "0"),
+            ]),
+            false,
+        )
+        .unwrap();
+        // An empty path is written `/`, and an empty host left alone.
+        b.push_empty(&Method::DELETE, &Uri::default(), &h(&[("host", "")]), true)
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(b.wire()),
+            "GET /a?x=1 HTTP/1.1\r\nhost: app.example.com-shadow:8080\r\nx-request-id: r1\r\n\r\n\
+             POST /b HTTP/1.1\r\nhost: [::1]-shadow:80\r\ncontent-length: 0\r\n\r\n\
+             PUT /c HTTP/1.1\r\nhost: h\r\ntransfer-encoding: chunked\r\n\r\n0\r\n\r\n\
+             DELETE / HTTP/1.1\r\nhost: \r\n\r\n"
+        );
+        assert_eq!(
+            b.methods,
+            [Method::GET, Method::POST, Method::PUT, Method::DELETE]
+        );
+
+        // What the copy sent alone cannot frame is refused, and leaves the
+        // batch as it was.
+        let before = b.wire().to_vec();
+        let uri: Uri = "/".parse().unwrap();
+        assert_eq!(
+            b.push_empty(&Method::CONNECT, &uri, &h(&[("host", "h:443")]), true),
+            Err(ClientError::Protocol)
+        );
+        assert_eq!(
+            b.push_empty(
+                &Method::POST,
+                &uri,
+                &h(&[("transfer-encoding", "gzip")]),
+                true
+            ),
+            Err(ClientError::Protocol)
+        );
+        assert_eq!(b.wire(), &before[..]);
+        assert_eq!(b.len(), 4);
     }
 
     #[test]

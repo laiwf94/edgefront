@@ -347,6 +347,12 @@ raw_struct!(RawMirror, "an object" {
     max_in_flight: Option<i64>,
     max_connections: Option<i64>,
     shadow_host_suffix: Option<bool>,
+    batch: Option<RawMirrorBatch>,
+});
+
+raw_struct!(RawMirrorBatch, "an object" {
+    max_batch: Option<i64>,
+    window: Option<Duration>,
 });
 
 raw_struct!(RawValueMatch, "an object" {

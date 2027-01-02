@@ -150,7 +150,8 @@ use crate::forwarded;
 use crate::grpc;
 use crate::health::{self, Checker};
 use crate::mirror::{
-    Mirror, MirrorCounts, MirrorFuture, MirrorPolicy, MirrorTarget, Refused, Reserved, Tee,
+    CopyOf, Gather, Joined, Mirror, MirrorCounts, MirrorFuture, MirrorPolicy, MirrorTarget,
+    Refused, Reserved, Tee,
 };
 use crate::outlier::Detector;
 use crate::path::RequestTarget;
@@ -482,18 +483,26 @@ impl RouteMirror {
             .flat_map(|o| o.mirrors.iter().map(move |prev| (o, prev)))
             .find_map(|(o, prev)| Some((o, prev.as_ref().filter(|p| p.route == *r)?)));
         let cluster = &clusters[shadow];
+        let batching = m.batch.as_ref().map(|b| shadow::Batching {
+            max_batch: b.max_batch as usize,
+            window: b.window,
+        });
         let conns = cluster
             .shadow_conns(m.max_connections as usize)
+            .map(|fresh| fresh.with_batching(batching))
             .map(|fresh| {
                 // The connections carry over while the shadow cluster's way to
-                // its endpoints does: the same connect timeout, in cleartext.
+                // its endpoints does, the same connect timeout in cleartext,
+                // and the copies are gathered as before.
                 carried
                     .and_then(|(o, prev)| {
                         let was = &o.clusters[prev.shadow].config;
                         let same = was.connect_timeout == cluster.config.connect_timeout
                             && was.tls.is_none()
                             && cluster.config.tls.is_none();
-                        prev.conns.clone().filter(|_| same)
+                        prev.conns
+                            .clone()
+                            .filter(|c| same && c.batching() == fresh.batching())
                     })
                     .unwrap_or_else(|| Arc::new(fresh))
             });
@@ -553,6 +562,19 @@ impl MirrorTarget for ShadowCluster {
             shadow::LINGER
         } else {
             Duration::ZERO
+        }
+    }
+
+    /// Copies with no body to an HTTP/1.1 shadow are gathered per
+    /// endpoint when the mirror's `batch` says so.
+    fn gathers(&self) -> bool {
+        self.conns.as_ref().is_some_and(|c| c.batching().is_some())
+    }
+
+    fn gather(&self, copy: &CopyOf<'_>, joined: Joined) -> Result<(), Gather> {
+        match &self.conns {
+            Some(conns) => self.cluster.shadow_gather(copy, conns, joined),
+            None => Err(Gather::Alone(joined)),
         }
     }
 }
@@ -2367,6 +2389,29 @@ impl Cluster {
                 Ok(resp.map(|b| counted(b, in_flight)))
             })
         }))
+    }
+}
+
+impl Cluster {
+    /// Gathers a mirror's copy with no body into the batch of the
+    /// endpoint the balancer picks for the primary's headers, as
+    /// [`Cluster::shadow`] picks it for a copy that goes alone; the
+    /// endpoint counts the copy in flight until its batch ends. A cluster
+    /// with no endpoint to pick hands the copy back to go alone, which
+    /// fails and is counted as the mirror counts any other.
+    fn shadow_gather(
+        &self,
+        copy: &CopyOf<'_>,
+        conns: &ShadowConns,
+        joined: Joined,
+    ) -> Result<(), Gather> {
+        let key = self.key(copy.headers);
+        let Some(i) = self.balancer.as_ref().and_then(|b| b.pick(key, &[])) else {
+            return Err(Gather::Alone(joined));
+        };
+        let endpoint = &self.endpoints()[i];
+        let held = endpoint.state.track();
+        conns.gather(&endpoint.address, copy, joined, Some(held))
     }
 }
 

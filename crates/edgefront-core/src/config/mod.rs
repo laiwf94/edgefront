@@ -72,6 +72,12 @@ pub mod limits {
     pub const MAX_MIRROR_CONNECTIONS: u32 = 4_096;
     /// The longest a mirror's copy may take.
     pub const MAX_MIRROR_TIMEOUT: Duration = Duration::from_secs(60);
+    /// The most copies a mirror's batch carries in one write.
+    pub const MAX_MIRROR_BATCH: u32 = 256;
+    /// The shortest and longest a mirror's batch waits for more copies:
+    /// the runtime's timers tick in milliseconds.
+    pub const MIN_MIRROR_BATCH_WINDOW: Duration = Duration::from_millis(1);
+    pub const MAX_MIRROR_BATCH_WINDOW: Duration = Duration::from_millis(100);
     /// The longest route `timeout`, as for a cluster's.
     pub const MAX_ROUTE_TIMEOUT: Duration = Duration::from_secs(3600);
     /// The longest per-try timeout, for a cluster or a route.
@@ -158,6 +164,10 @@ pub mod defaults {
     pub const MIRROR_TIMEOUT: Duration = Duration::from_secs(1);
     pub const MIRROR_MAX_IN_FLIGHT: u32 = 256;
     pub const MIRROR_MAX_CONNECTIONS: u32 = 128;
+    /// A mirror's `batch`, when given, gathers up to 8 copies to an
+    /// endpoint for at most a millisecond.
+    pub const MIRROR_MAX_BATCH: u32 = 8;
+    pub const MIRROR_BATCH_WINDOW: Duration = Duration::from_millis(1);
     pub const BUDGET_RATIO: f64 = 0.2;
     pub const BUDGET_MIN_PER_SECOND: u32 = 10;
     pub const BUDGET_WINDOW: Duration = Duration::from_secs(10);
@@ -642,6 +652,22 @@ pub struct Mirror {
     pub max_connections: u32,
     /// Append `-shadow` to the copy's host name, as Envoy does.
     pub shadow_host_suffix: bool,
+    /// Copies to an HTTP/1.1 shadow gathered per endpoint and sent
+    /// pipelined, several in one write; `None` sends each on its own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub batch: Option<MirrorBatch>,
+}
+
+/// How a mirror gathers the copies to each HTTP/1.1 shadow endpoint: a
+/// copy with no body joins the endpoint's open batch, which goes on one
+/// connection, its copies pipelined in one write, once it holds
+/// `max_batch` copies or `window` after its first. A `max_batch` of 1
+/// gathers nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MirrorBatch {
+    pub max_batch: u32,
+    #[serde(serialize_with = "go_duration")]
+    pub window: Duration,
 }
 
 /// The retry fields a route replaces, as Envoy's route-level

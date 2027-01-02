@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use edgefront_core::config::{
     Cohort, Config, ConfigError, Format, HeaderAction, HeaderAdd, HeaderEdits, HostRewrite, Mirror,
-    Policy, Retry, RetryOverride, TlsVersion, ValueMatch, ValueTest, WeightedCluster, defaults,
-    limits,
+    MirrorBatch, Policy, Retry, RetryOverride, TlsVersion, ValueMatch, ValueTest, WeightedCluster,
+    defaults, limits,
 };
 use proptest::prelude::*;
 
@@ -509,6 +509,7 @@ fn parses_route_mirror() {
             max_in_flight: defaults::MIRROR_MAX_IN_FLIGHT,
             max_connections: defaults::MIRROR_MAX_CONNECTIONS,
             shadow_host_suffix: true,
+            batch: None,
         })
     );
     assert_eq!(
@@ -521,6 +522,7 @@ fn parses_route_mirror() {
             max_in_flight: 8,
             max_connections: 2,
             shadow_host_suffix: false,
+            batch: None,
         })
     );
     // A route may mirror to its own cluster, and a zero sample is a
@@ -565,6 +567,70 @@ timeout = "2s"
             .to_string()
             .contains("duplicate route")
     );
+}
+
+/// A mirror's `batch`, with its defaults, printed back unchanged, and its
+/// limits refused with their field paths.
+#[test]
+fn parses_mirror_batch() {
+    let doc = r#"{"listen":":80","clusters":[
+        {"name":"live","endpoints":[{"address":"h:1"}]},
+        {"name":"shadow","endpoints":[{"address":"h:2"}]}],
+      "routes":[
+        {"path_prefix":"/a","cluster":"live","mirror":{"cluster":"shadow","batch":{}}},
+        {"path_prefix":"/b","cluster":"live",
+         "mirror":{"cluster":"shadow","batch":{"max_batch":32,"window":"5ms"}}},
+        {"path_prefix":"/c","cluster":"live",
+         "mirror":{"cluster":"shadow","timeout":"1ms","batch":{"max_batch":1}}}]}"#;
+    let c = parse(doc).unwrap();
+    let batch = |i: usize| c.routes[i].mirror.as_ref().unwrap().batch.clone();
+    assert_eq!(
+        batch(0),
+        Some(MirrorBatch {
+            max_batch: defaults::MIRROR_MAX_BATCH,
+            window: defaults::MIRROR_BATCH_WINDOW,
+        })
+    );
+    assert_eq!(
+        batch(1),
+        Some(MirrorBatch {
+            max_batch: 32,
+            window: ms(5),
+        })
+    );
+    // A batch of one gathers nothing, so its window is not held against
+    // the timeout.
+    assert_eq!(batch(2).map(|b| b.max_batch), Some(1));
+    let json = serde_json::to_value(&c).unwrap();
+    assert_eq!(
+        json["routes"][1]["mirror"]["batch"],
+        serde_json::json!({"max_batch":32,"window":"5ms"})
+    );
+    assert_eq!(parse(&json.to_string()).unwrap(), c);
+
+    let refused = |batch: &str, timeout: &str| {
+        let doc = format!(
+            r#"{{"listen":":80","clusters":[{{"name":"a","endpoints":[{{"address":"h:1"}}]}}],
+              "routes":[{{"cluster":"a","mirror":{{"cluster":"a","timeout":"{timeout}","batch":{batch}}}}}]}}"#
+        );
+        parse(&doc).unwrap_err().to_string()
+    };
+    let e = refused(r#"{"max_batch":0}"#, "1s");
+    assert!(e.contains("routes[0].mirror.batch.max_batch"), "{e}");
+    let e = refused(r#"{"max_batch":257}"#, "1s");
+    assert!(e.contains("routes[0].mirror.batch.max_batch"), "{e}");
+    let e = refused(r#"{"window":"500us"}"#, "1s");
+    assert!(e.contains("routes[0].mirror.batch.window"), "{e}");
+    let e = refused(r#"{"window":"101ms"}"#, "1s");
+    assert!(e.contains("routes[0].mirror.batch.window"), "{e}");
+    let e = refused(r#"{"window":"50ms"}"#, "50ms");
+    assert!(
+        e.contains("routes[0].mirror.batch.window")
+            && e.contains("shorter than the mirror's timeout"),
+        "{e}"
+    );
+    let e = refused(r#"{"size":4}"#, "1s");
+    assert!(e.contains("size"), "{e}");
 }
 
 /// A route's timeout, retry override, header edits and host rewrite, in

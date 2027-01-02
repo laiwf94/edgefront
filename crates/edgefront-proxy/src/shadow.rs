@@ -37,7 +37,10 @@
 //!   are all here can go together ([`Copies`], [`Lease::pipeline`]):
 //!   several requests in one write, their answers read back in order, so
 //!   they share the write, the read and the wake-ups on both sides that
-//!   a copy alone pays for.
+//!   a copy alone pays for. On the request path the mirror gathers
+//!   copies with no body into each endpoint's open batch
+//!   ([`ShadowConns::gather`]), which goes on one lease when it is full
+//!   or its window ends.
 //!
 //! The pool speaks cleartext or TLS as the shadow cluster does.
 //!
@@ -63,6 +66,9 @@ use tokio::net::TcpStream;
 mod wire;
 
 use wire::{Batch, Conn, Decoder, Failed, Framing, Io, Step};
+
+use crate::endpoint::InFlight;
+use crate::mirror::{CopyOf, Gather, Joined, MirrorFuture, MirrorTarget, Refused, Reserved};
 
 /// How long a copy that ran out of time keeps its HTTP/1.1 connection
 /// waiting for the late answer before the connection is closed.
@@ -124,11 +130,55 @@ struct Slots {
     /// a copy's task takes one, when it sends, and gives it back, when
     /// its answer ends; the lease itself never touches the list.
     idle: Mutex<Vec<(Conn, Instant)>>,
+    /// The copies being gathered to go to the endpoint together, when
+    /// the mirror gathers them ([`ShadowConns::gather`]).
+    gathering: Mutex<Gathering>,
+}
+
+/// An endpoint's open batch, and the room a sent one leaves for the next.
+#[derive(Default)]
+struct Gathering {
+    open: Option<Open>,
+    /// Tells batches apart, so a window that ends after its batch went
+    /// full does not take the next one.
+    next: u64,
+    /// A sent batch's buffers, cleared, for the next to fill.
+    spare: Option<(Batch, Vec<Member>)>,
+}
+
+/// A batch taking copies: its lease is held by the task that sends it.
+struct Open {
+    id: u64,
+    batch: Batch,
+    members: Vec<Member>,
+    /// Hands the batch to its task as soon as it is full.
+    full: tokio::sync::oneshot::Sender<(Batch, Vec<Member>)>,
+}
+
+/// A gathered copy's accounting, and what else it holds until its batch
+/// ends (its endpoint's in-flight count, on the request path).
+struct Member {
+    joined: Joined,
+    _held: Option<InFlight>,
+}
+
+/// How a mirror gathers its copies to each endpoint ([`ShadowConns::gather`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Batching {
+    /// The most copies in a batch: it goes as soon as it holds this many.
+    /// At least 2; 1 would gather nothing.
+    pub max_batch: usize,
+    /// How long a batch waits for more copies after its first.
+    pub window: Duration,
 }
 
 impl Slots {
     fn idle(&self) -> std::sync::MutexGuard<'_, Vec<(Conn, Instant)>> {
         self.idle.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn gathering(&self) -> std::sync::MutexGuard<'_, Gathering> {
+        self.gathering.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// The latest idle connection still open and not idle too long,
@@ -159,12 +209,15 @@ pub struct ShadowCounts {
     pub reused: u64,
     /// Copies refused because every connection to the endpoint was busy.
     pub refused: u64,
+    /// Batches of gathered copies sent, each on one lease.
+    pub batches: u64,
 }
 
 /// A mirror's HTTP/1.1 connections to the endpoints of its shadow
 /// cluster, at most `max_per_endpoint` to each.
 pub struct ShadowConns {
     max_per_endpoint: usize,
+    batching: Option<Batching>,
     dialer: Arc<Dialer>,
     endpoints: RwLock<HashMap<Arc<str>, Arc<Slots>, ByAddress>>,
 }
@@ -177,6 +230,7 @@ struct Dialer {
     opened: AtomicU64,
     reused: AtomicU64,
     refused: AtomicU64,
+    batches: AtomicU64,
 }
 
 impl fmt::Debug for ShadowConns {
@@ -184,6 +238,7 @@ impl fmt::Debug for ShadowConns {
         f.debug_struct("ShadowConns")
             .field("max_per_endpoint", &self.max_per_endpoint)
             .field("tls", &self.tls())
+            .field("batching", &self.batching)
             .field("counts", &self.counts())
             .finish_non_exhaustive()
     }
@@ -201,6 +256,7 @@ impl ShadowConns {
     ) -> ShadowConns {
         ShadowConns {
             max_per_endpoint: max_per_endpoint.max(1),
+            batching: None,
             dialer: Arc::new(Dialer {
                 connect_timeout,
                 max_buf: max_header_bytes.max(MIN_BUFFER),
@@ -208,9 +264,23 @@ impl ShadowConns {
                 opened: AtomicU64::new(0),
                 reused: AtomicU64::new(0),
                 refused: AtomicU64::new(0),
+                batches: AtomicU64::new(0),
             }),
             endpoints: RwLock::new(HashMap::default()),
         }
+    }
+
+    /// The same connections gathering copies as `batching` says
+    /// ([`ShadowConns::gather`]), or sending each alone when it holds
+    /// fewer than two copies a batch.
+    pub fn with_batching(mut self, batching: Option<Batching>) -> ShadowConns {
+        self.batching = batching.filter(|b| b.max_batch > 1);
+        self
+    }
+
+    /// How copies are gathered, when they are.
+    pub fn batching(&self) -> Option<Batching> {
+        self.batching
     }
 
     /// The most connections to one endpoint.
@@ -229,6 +299,7 @@ impl ShadowConns {
             opened: self.dialer.opened.load(Ordering::Relaxed),
             reused: self.dialer.reused.load(Ordering::Relaxed),
             refused: self.dialer.refused.load(Ordering::Relaxed),
+            batches: self.dialer.batches.load(Ordering::Relaxed),
         }
     }
 
@@ -260,6 +331,7 @@ impl ShadowConns {
                     dialer: Arc::clone(&self.dialer),
                     busy: AtomicUsize::new(0),
                     idle: Mutex::new(Vec::new()),
+                    gathering: Mutex::new(Gathering::default()),
                 })
             });
         Arc::clone(slots)
@@ -271,7 +343,10 @@ impl ShadowConns {
     /// takes no lock but the map's read lock: an atomic step counts the
     /// lease, and the idle list and its clock are left to the copy.
     pub fn lease(&self, endpoint: &Arc<str>) -> Option<Lease> {
-        let slots = self.slots(endpoint);
+        self.lease_on(self.slots(endpoint))
+    }
+
+    fn lease_on(&self, slots: Arc<Slots>) -> Option<Lease> {
         let max = self.max_per_endpoint;
         // A compare-and-swap loop, written out: `fetch_update` is
         // deprecated on newer toolchains and `try_update` is past the
@@ -297,6 +372,222 @@ impl ShadowConns {
             conn: None,
             kept: false,
         })
+    }
+}
+
+impl ShadowConns {
+    /// Gathers a copy with no body to `endpoint` into its open batch, or
+    /// opens one on a lease of its own, as [`ShadowConns::batching`] says.
+    /// The batch goes on that lease, its copies pipelined in one write
+    /// ([`Lease::pipeline`]), once it holds `max_batch` copies or
+    /// `window` after it opened, whichever comes first, from a task of
+    /// its own, held to its first copy's deadline and lingering as the
+    /// mirror does. Each copy's `joined` is told how it went, and `held`
+    /// is kept until the batch ends.
+    ///
+    /// [`Gather::Refused`] when a batch is to open and every connection
+    /// to the endpoint is busy; [`Gather::Alone`] when copies are not
+    /// gathered or this one cannot be encoded (a CONNECT, or a transfer
+    /// coding other than chunked). Never waits: a copy takes the
+    /// endpoint's lock long enough to encode its head. Must be called
+    /// inside a tokio runtime.
+    pub(crate) fn gather(
+        &self,
+        endpoint: &Arc<str>,
+        copy: &CopyOf<'_>,
+        joined: Joined,
+        held: Option<InFlight>,
+    ) -> Result<(), Gather> {
+        let Some(batching) = self.batching else {
+            return Err(Gather::Alone(joined));
+        };
+        let slots = self.slots(endpoint);
+        let mut g = slots.gathering();
+        let member = Member {
+            joined,
+            _held: held,
+        };
+        if let Some(open) = g.open.as_mut() {
+            if open
+                .batch
+                .push_empty(copy.method, copy.uri, copy.headers, copy.shadow_host_suffix)
+                .is_err()
+            {
+                return Err(Gather::Alone(member.joined));
+            }
+            open.members.push(member);
+            if open.members.len() >= batching.max_batch
+                && let Some(open) = g.open.take()
+            {
+                drop(g);
+                // The task may have ended at its window at this moment;
+                // then it took the batch from `open` first, and this is
+                // not reached.
+                let _ = open.full.send((open.batch, open.members));
+            }
+            return Ok(());
+        }
+        let (mut batch, mut members) = g.spare.take().unwrap_or_default();
+        if batch
+            .push_empty(copy.method, copy.uri, copy.headers, copy.shadow_host_suffix)
+            .is_err()
+        {
+            g.spare = Some((batch, members));
+            return Err(Gather::Alone(member.joined));
+        }
+        let Some(lease) = self.lease_on(Arc::clone(&slots)) else {
+            batch.clear();
+            g.spare = Some((batch, members));
+            return Err(Gather::Refused);
+        };
+        let deadline = member.joined.deadline();
+        let linger = member.joined.linger();
+        members.push(member);
+        let (full, filled) = tokio::sync::oneshot::channel();
+        let id = g.next;
+        g.next = g.next.wrapping_add(1);
+        g.open = Some(Open {
+            id,
+            batch,
+            members,
+            full,
+        });
+        drop(g);
+        let window = tokio::time::Instant::now() + batching.window;
+        drop(tokio::spawn(send_batch(
+            slots, lease, id, filled, window, deadline, linger,
+        )));
+        Ok(())
+    }
+}
+
+/// A mirror's target of one endpoint over [`ShadowConns`]: each copy
+/// goes alone on a lease, or gathered with others when the connections
+/// gather ([`ShadowConns::with_batching`]). The request path's shadow
+/// cluster picks the endpoint of each copy with its balancer instead;
+/// this is for a shadow of one endpoint, and for measuring the copies.
+pub struct ShadowTarget {
+    conns: Arc<ShadowConns>,
+    endpoint: Arc<str>,
+}
+
+impl ShadowTarget {
+    /// Copies to `endpoint` (`host:port`) over `conns`.
+    pub fn new(conns: Arc<ShadowConns>, endpoint: Arc<str>) -> ShadowTarget {
+        ShadowTarget { conns, endpoint }
+    }
+}
+
+impl fmt::Debug for ShadowTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ShadowTarget")
+            .field("endpoint", &self.endpoint)
+            .field("conns", &self.conns)
+            .finish()
+    }
+}
+
+impl MirrorTarget for ShadowTarget {
+    fn reserve(&self, _: &http::HeaderMap) -> Result<Reserved, Refused> {
+        let lease = self.conns.lease(&self.endpoint).ok_or(Refused)?;
+        Ok(Box::new(move |mut req: Request<Body>| {
+            *req.version_mut() = http::Version::HTTP_11;
+            Box::pin(async move {
+                let resp = lease.send(req).await?;
+                Ok(resp.map(http_body_util::BodyExt::boxed))
+            }) as MirrorFuture
+        }))
+    }
+
+    fn linger(&self) -> Duration {
+        LINGER
+    }
+
+    fn gathers(&self) -> bool {
+        self.conns.batching.is_some()
+    }
+
+    fn gather(&self, copy: &CopyOf<'_>, joined: Joined) -> Result<(), Gather> {
+        self.conns.gather(&self.endpoint, copy, joined, None)
+    }
+}
+
+/// Sends the batch `id` of `slots` on `lease` when it is full or its
+/// `window` ends, and tells each copy how it went.
+async fn send_batch(
+    slots: Arc<Slots>,
+    lease: Lease,
+    id: u64,
+    mut filled: tokio::sync::oneshot::Receiver<(Batch, Vec<Member>)>,
+    window: tokio::time::Instant,
+    deadline: tokio::time::Instant,
+    linger: Duration,
+) {
+    let taken = tokio::select! {
+        biased;
+        full = &mut filled => full.ok(),
+        () = tokio::time::sleep_until(window) => {
+            let ours = {
+                let mut g = slots.gathering();
+                match g.open.take() {
+                    Some(open) if open.id == id => Some((open.batch, open.members)),
+                    other => {
+                        g.open = other;
+                        None
+                    }
+                }
+            };
+            match ours {
+                Some(taken) => Some(taken),
+                // Filled at the window's end: it is on its way.
+                None => filled.await.ok(),
+            }
+        }
+    };
+    let Some((batch, mut members)) = taken else {
+        return;
+    };
+    slots.dialer.batches.fetch_add(1, Ordering::Relaxed);
+    {
+        let mut run = std::pin::pin!(lease.pipeline_batch(&batch));
+        match tokio::time::timeout_at(deadline, run.as_mut()).await {
+            Ok(Ok(piped)) => {
+                let answered = piped.answered.len();
+                let lost = answered > 0 || piped.failed.is_none();
+                for (i, m) in members.drain(..).enumerate() {
+                    if i < answered {
+                        m.joined.answered();
+                    } else if lost {
+                        m.joined.lost();
+                    } else {
+                        m.joined.failed();
+                    }
+                }
+            }
+            Ok(Err(e)) => {
+                tracing::debug!(error = %e, "mirror batch failed");
+                for m in members.drain(..) {
+                    m.joined.failed();
+                }
+            }
+            Err(_) => {
+                // The copies no longer count under max_in_flight; the lease
+                // bounds what the batch still holds.
+                for m in &mut members {
+                    m.joined.timed_out();
+                }
+                if !linger.is_zero() {
+                    let _ = tokio::time::timeout(linger, run).await;
+                }
+                members.clear();
+            }
+        }
+    }
+    let mut batch = batch;
+    batch.clear();
+    let mut g = slots.gathering();
+    if g.spare.is_none() {
+        g.spare = Some((batch, members));
     }
 }
 
@@ -484,8 +775,12 @@ impl Lease {
     /// after it unanswered, as [`Pipelined`] tells; a shadow that does not
     /// take pipelined requests answers the first and closes. Errors are
     /// the connect's, or the exchange's when no answer arrived at all.
-    pub async fn pipeline(mut self, copies: &Copies) -> Result<Pipelined, BoxError> {
-        if copies.is_empty() {
+    pub async fn pipeline(self, copies: &Copies) -> Result<Pipelined, BoxError> {
+        self.pipeline_batch(&copies.0).await
+    }
+
+    async fn pipeline_batch(mut self, batch: &Batch) -> Result<Pipelined, BoxError> {
+        if batch.is_empty() {
             // Nothing to send: no connection is taken or opened, and the
             // place goes back with the lease.
             return Ok(Pipelined {
@@ -494,7 +789,7 @@ impl Lease {
             });
         }
         let dialer = &self.slots.dialer;
-        let n = copies.len() as u64;
+        let n = batch.len() as u64;
         loop {
             let (mut conn, reused) = match self.slots.take_idle() {
                 Some(conn) => (conn, true),
@@ -504,7 +799,7 @@ impl Lease {
             // copy used; on a kept one, the first does too.
             let riding = if reused { n } else { n.saturating_sub(1) };
             dialer.reused.fetch_add(riding, Ordering::Relaxed);
-            let piped = match conn.pipeline(&copies.0).await {
+            let piped = match conn.pipeline(batch).await {
                 Ok(piped) => piped,
                 // The connection was gone before any answer: every body
                 // is here, so the batch goes again on a kept connection's
@@ -1383,5 +1678,334 @@ mod tests {
         assert_eq!(copies.len(), 1);
         copies.clear();
         assert!(copies.is_empty());
+    }
+
+    /// How a [`gathering_shadow`] answers.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Answers {
+        /// Every request, keeping the connection.
+        All,
+        /// The first request on a connection, with `connection: close`,
+        /// then it closes: a shadow that does not take pipelined requests.
+        FirstThenClose,
+        /// Nothing: it reads and never answers.
+        Never,
+    }
+
+    /// A shadow on the loopback answering as `answers` says, recording the
+    /// request heads it reads and how many connections it accepted.
+    async fn gathering_shadow(
+        answers: Answers,
+    ) -> (Arc<str>, Arc<Mutex<Vec<String>>>, Arc<AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a loopback port");
+        let addr: Arc<str> = Arc::from(listener.local_addr().expect("bound").to_string());
+        let heads = Arc::new(Mutex::new(Vec::new()));
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let (seen, a) = (Arc::clone(&heads), Arc::clone(&accepted));
+        tokio::spawn(async move {
+            while let Ok((mut tcp, _)) = listener.accept().await {
+                a.fetch_add(1, Ordering::SeqCst);
+                let seen = Arc::clone(&seen);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    'conn: while let Ok(n) = tcp.read(&mut chunk).await {
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        while let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head: Vec<u8> = buf.drain(..end + 4).collect();
+                            seen.lock()
+                                .unwrap()
+                                .push(String::from_utf8_lossy(&head).into_owned());
+                            let answer: &[u8] = match answers {
+                                Answers::All => b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok",
+                                Answers::FirstThenClose => {
+                                    b"HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 2\r\n\r\nok"
+                                }
+                                Answers::Never => continue,
+                            };
+                            if tcp.write_all(answer).await.is_err() {
+                                break 'conn;
+                            }
+                            if answers == Answers::FirstThenClose {
+                                break 'conn;
+                            }
+                        }
+                    }
+                    if answers == Answers::Never {
+                        // Held open, never answered, until the test ends.
+                        std::future::pending::<()>().await;
+                    }
+                });
+            }
+        });
+        (addr, heads, accepted)
+    }
+
+    /// A mirror of every request, with `timeout` and `max_in_flight`, to
+    /// `addr` over one connection or `max_conns`, gathering `batching`.
+    fn gathering_mirror(
+        addr: &Arc<str>,
+        max_conns: usize,
+        batching: Option<Batching>,
+        timeout: Duration,
+        max_in_flight: usize,
+    ) -> (crate::mirror::Mirror, Arc<ShadowConns>) {
+        let conns = Arc::new(
+            ShadowConns::new(max_conns, Duration::from_secs(1), 0, None).with_batching(batching),
+        );
+        let target = Arc::new(ShadowTarget::new(Arc::clone(&conns), Arc::clone(addr)));
+        let policy = crate::mirror::MirrorPolicy {
+            timeout,
+            max_in_flight,
+            ..crate::mirror::MirrorPolicy::default()
+        };
+        let rng = Arc::new(crate::balancer::rng::SplitMix64::new(7));
+        let mirror = crate::mirror::Mirror::new(policy, target, rng).expect("a valid policy");
+        (mirror, conns)
+    }
+
+    /// A GET for `path` to tee, with no body.
+    fn get(path: &str) -> Request<http_body_util::Empty<Bytes>> {
+        Request::builder()
+            .uri(path)
+            .header(http::header::HOST, "app.example.com")
+            .body(http_body_util::Empty::new())
+            .unwrap()
+    }
+
+    async fn until(what: &str, mut ok: impl FnMut() -> bool) {
+        for _ in 0..500 {
+            if ok() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("timed out waiting for {what}");
+    }
+
+    fn batching(max_batch: usize, window: Duration) -> Option<Batching> {
+        Some(Batching { max_batch, window })
+    }
+
+    #[tokio::test]
+    async fn gathered_copies_go_pipelined_on_one_lease_when_full_or_at_the_window() {
+        let (addr, heads, accepted) = gathering_shadow(Answers::All).await;
+        let window = Duration::from_millis(300);
+        let (mirror, conns) =
+            gathering_mirror(&addr, 4, batching(4, window), Duration::from_secs(5), 64);
+        assert!(conns.batching().is_some());
+
+        // Eight copies teed at once fill two batches, which go at once,
+        // each on its own lease and connection, one write apiece.
+        let began = Instant::now();
+        for n in 0..8 {
+            let req = mirror.tee(get(&format!("/full/{n}")));
+            assert!(
+                !req.body().mirroring(),
+                "a gathered copy takes nothing of the body"
+            );
+        }
+        until("8 answered", || mirror.stats().counts().answered == 8).await;
+        assert!(began.elapsed() < window, "full batches wait for no window");
+        let counts = mirror.stats().counts();
+        assert_eq!(
+            (counts.started, counts.gathered, counts.lost, counts.failed),
+            (8, 8, 0, 0)
+        );
+        assert_eq!(conns.counts().batches, 2);
+        assert_eq!(accepted.load(Ordering::SeqCst), 2);
+        assert_eq!(mirror.in_flight(), 0);
+        assert_eq!(conns.open(&addr), (2, 2), "both connections kept");
+
+        // Three more wait for the window, then go as one batch on a kept
+        // connection.
+        let began = Instant::now();
+        for n in 0..3 {
+            let _ = mirror.tee(get(&format!("/window/{n}")));
+        }
+        tokio::time::sleep(window / 3).await;
+        assert_eq!(
+            mirror.stats().counts().answered,
+            8,
+            "the window is still open"
+        );
+        until("11 answered", || mirror.stats().counts().answered == 11).await;
+        assert!(began.elapsed() >= window);
+        assert_eq!(conns.counts().batches, 3);
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            2,
+            "a kept connection carried it"
+        );
+        assert_eq!(conns.counts().reused, 3 + 3 + 3);
+
+        // Every copy reached the shadow as the copy alone would be written,
+        // in the order each batch gathered them.
+        let heads = heads.lock().unwrap().clone();
+        assert_eq!(heads.len(), 11);
+        for h in &heads {
+            assert!(h.contains("\r\nhost: app.example.com-shadow\r\n"), "{h}");
+            assert!(!h.to_ascii_lowercase().contains("content-length"), "{h}");
+        }
+        let window_paths: Vec<&str> = heads[8..]
+            .iter()
+            .map(|h| h.split(' ').nth(1).unwrap())
+            .collect();
+        assert_eq!(window_paths, ["/window/0", "/window/1", "/window/2"]);
+    }
+
+    #[tokio::test]
+    async fn a_shadow_that_does_not_pipeline_answers_the_first_and_the_rest_are_lost() {
+        let (addr, heads, _) = gathering_shadow(Answers::FirstThenClose).await;
+        let (mirror, conns) = gathering_mirror(
+            &addr,
+            2,
+            batching(4, Duration::from_millis(50)),
+            Duration::from_secs(5),
+            64,
+        );
+        for n in 0..4 {
+            let _ = mirror.tee(get(&format!("/p/{n}")));
+        }
+        until("the batch told", || {
+            let c = mirror.stats().counts();
+            c.answered + c.lost == 4
+        })
+        .await;
+        let counts = mirror.stats().counts();
+        assert_eq!((counts.answered, counts.lost, counts.failed), (1, 3, 0));
+        assert_eq!(mirror.in_flight(), 0);
+        // The connection closed with the batch, and its place is free.
+        until("the place given back", || conns.open(&addr) == (0, 0)).await;
+        assert!(!heads.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_dead_shadow_fails_every_copy_of_its_batch() {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr: Arc<str> = Arc::from(socket.local_addr().unwrap().to_string());
+        let (mirror, conns) = gathering_mirror(
+            &addr,
+            2,
+            batching(8, Duration::from_millis(5)),
+            Duration::from_secs(5),
+            64,
+        );
+        let began = Instant::now();
+        for n in 0..5 {
+            let _ = mirror.tee(get(&format!("/d/{n}")));
+        }
+        assert!(
+            began.elapsed() < Duration::from_millis(50),
+            "the tee never waits"
+        );
+        until("5 failed", || mirror.stats().counts().failed == 5).await;
+        let counts = mirror.stats().counts();
+        assert_eq!((counts.answered, counts.lost, counts.started), (0, 0, 5));
+        assert_eq!(conns.open(&addr), (0, 0));
+        assert_eq!(mirror.in_flight(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_stalled_batch_times_out_and_lingers_on_its_one_lease() {
+        let (addr, heads, accepted) = gathering_shadow(Answers::Never).await;
+        let (mirror, conns) = gathering_mirror(
+            &addr,
+            1,
+            batching(3, Duration::from_millis(5)),
+            Duration::from_millis(150),
+            64,
+        );
+        for n in 0..3 {
+            let _ = mirror.tee(get(&format!("/s/{n}")));
+        }
+        // The batch holds the only connection: the next copy cannot open a
+        // batch of its own and is refused at once.
+        let _ = mirror.tee(get("/s/refused"));
+        let counts = mirror.stats().counts();
+        assert_eq!((counts.started, counts.refused), (3, 1));
+        until("3 timed out", || mirror.stats().counts().timed_out == 3).await;
+        // Their places under max_in_flight came back at the deadline; the
+        // lease lingers for the late answers.
+        assert_eq!(mirror.in_flight(), 0);
+        assert_eq!(conns.open(&addr), (1, 0));
+        until("the shadow read the batch", || {
+            heads.lock().unwrap().len() == 3
+        })
+        .await;
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+        let counts = mirror.stats().counts();
+        assert_eq!((counts.answered, counts.failed, counts.lost), (0, 0, 0));
+    }
+
+    #[tokio::test]
+    async fn max_in_flight_counts_gathered_copies_and_a_body_goes_alone() {
+        let (addr, heads, _) = gathering_shadow(Answers::All).await;
+        let (mirror, conns) = gathering_mirror(
+            &addr,
+            4,
+            batching(8, Duration::from_millis(100)),
+            Duration::from_secs(5),
+            3,
+        );
+        for n in 0..5 {
+            let _ = mirror.tee(get(&format!("/m/{n}")));
+        }
+        let counts = mirror.stats().counts();
+        assert_eq!(
+            (counts.started, counts.overflow, counts.gathered),
+            (3, 2, 3)
+        );
+        assert_eq!(mirror.in_flight(), 3);
+        until("3 answered", || mirror.stats().counts().answered == 3).await;
+        assert_eq!(mirror.in_flight(), 0);
+
+        // A body still to come is not all here: its copy goes alone.
+        let req = Request::builder()
+            .method("POST")
+            .uri("/with-body")
+            .header(http::header::HOST, "app.example.com")
+            .body(http_body_util::Full::new(Bytes::from_static(b"abc")))
+            .unwrap();
+        let mut req = mirror.tee(req);
+        assert!(req.body().mirroring());
+        use http_body_util::BodyExt;
+        while req.body_mut().frame().await.is_some() {}
+        until("4 answered", || mirror.stats().counts().answered == 4).await;
+        let counts = mirror.stats().counts();
+        assert_eq!((counts.started, counts.gathered), (4, 3));
+        assert_eq!(conns.counts().batches, 1);
+        assert!(
+            heads
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|h| h.starts_with("POST /with-body "))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_batch_of_one_gathers_nothing() {
+        let (addr, _, _) = gathering_shadow(Answers::All).await;
+        let (mirror, conns) = gathering_mirror(
+            &addr,
+            2,
+            batching(1, Duration::from_millis(5)),
+            Duration::from_secs(5),
+            8,
+        );
+        assert_eq!(conns.batching(), None);
+        let _ = mirror.tee(get("/one"));
+        until("1 answered", || mirror.stats().counts().answered == 1).await;
+        let counts = mirror.stats().counts();
+        assert_eq!((counts.started, counts.gathered), (1, 0));
+        assert_eq!(conns.counts().batches, 0);
     }
 }

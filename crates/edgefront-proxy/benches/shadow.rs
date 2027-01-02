@@ -32,6 +32,17 @@
 //! copy, so it shows what gathering copies to one endpoint leaves of a
 //! copy's cost, when `k` copies share the write, the read and the
 //! wake-ups on both sides.
+//!
+//! `mirror_copy` tees GETs through a route's [`Mirror`] to the same
+//! shadow at 5,000 a second, every one mirrored, as the 100% fast-shadow
+//! scenario of docs/benchmarks/mirroring.md sends them, on one
+//! current-thread runtime: `alone` sends each copy on its own lease,
+//! `gathered_8_1ms` gathers them per endpoint (`mirror.batch`, at most 8
+//! copies, a 1 ms window) and sends each batch pipelined on one lease, and
+//! `none` tees the same requests with nothing mirrored. The time is the
+//! thread's CPU per request, so a copy's proxy CPU is `alone` or
+//! `gathered_8_1ms` less `none`. The runtime's timers tick in
+//! milliseconds, so the requests come five to a tick.
 
 use std::hint::black_box;
 use std::sync::{Arc, Barrier};
@@ -39,7 +50,9 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
-use edgefront_proxy::shadow::{Copies, ShadowConns};
+use edgefront_proxy::balancer::rng::SplitMix64;
+use edgefront_proxy::mirror::{Mirror, MirrorPolicy};
+use edgefront_proxy::shadow::{Batching, Copies, ShadowConns, ShadowTarget};
 use http::Request;
 use http_body_util::BodyExt;
 
@@ -347,5 +360,87 @@ fn pipelined_trip(tcp: &mut std::net::TcpStream, req: &[u8], buf: &mut [u8]) {
     black_box(&buf);
 }
 
-criterion_group!(benches, lease, copy);
+/// Requests a second in `mirror_copy`.
+const RATE: u64 = 5_000;
+
+fn mirror_copy(c: &mut Criterion) {
+    let mut g = c.benchmark_group("mirror_copy");
+    // Each request takes 200 µs of wall time whatever its CPU, so the
+    // samples are few and short.
+    g.sample_size(10)
+        .warm_up_time(Duration::from_millis(200))
+        .measurement_time(Duration::from_secs(5));
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime");
+    let addr = shadow();
+    let gathered = Batching {
+        max_batch: 8,
+        window: Duration::from_millis(1),
+    };
+    for (name, sample, batching) in [
+        ("none", 0, None),
+        ("alone", 1_000_000, None),
+        ("gathered_8_1ms", 1_000_000, Some(gathered)),
+    ] {
+        let conns = Arc::new(
+            ShadowConns::new(128, Duration::from_secs(1), 0, None).with_batching(batching),
+        );
+        let target = Arc::new(ShadowTarget::new(Arc::clone(&conns), Arc::clone(&addr)));
+        let policy = MirrorPolicy {
+            sample_per_million: sample,
+            ..MirrorPolicy::default()
+        };
+        let mirror = Mirror::new(policy, target, Arc::new(SplitMix64::new(1))).expect("a policy");
+        g.bench_function(name, |b| {
+            b.iter_custom(|iters| {
+                rt.block_on(async {
+                    let mut tick = tokio::time::interval(Duration::from_micros(1_000_000 / RATE));
+                    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Burst);
+                    let start = thread_cpu();
+                    for n in 0..iters {
+                        tick.tick().await;
+                        let req = Request::builder()
+                            .uri(if n % 2 == 0 { "/copy?n=1" } else { "/copy?n=2" })
+                            .header(http::header::HOST, "app.example.com")
+                            .header("x-request-id", "0123456789abcdef")
+                            .body(http_body_util::Empty::<Bytes>::new())
+                            .expect("a request");
+                        black_box(mirror.tee(req));
+                    }
+                    // Every copy answered before the time is taken.
+                    while mirror.in_flight() > 0 {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    thread_cpu() - start
+                })
+            })
+        });
+        let counts = mirror.stats().counts();
+        assert_eq!(
+            (
+                counts.refused,
+                counts.overflow,
+                counts.failed,
+                counts.lost,
+                counts.timed_out
+            ),
+            (0, 0, 0, 0, 0),
+            "{name}: {counts:?}"
+        );
+        assert_eq!(counts.answered, counts.started, "{name}: {counts:?}");
+        let batches = conns.counts().batches;
+        if batches > 0 {
+            println!(
+                "mirror_copy/{name}: {} copies in {batches} batches, {:.2} a batch",
+                counts.gathered,
+                counts.gathered as f64 / batches as f64
+            );
+        }
+    }
+    g.finish();
+}
+
+criterion_group!(benches, lease, copy, mirror_copy);
 criterion_main!(benches);
