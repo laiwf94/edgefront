@@ -300,6 +300,52 @@ impl Shard {
     }
 }
 
+impl Shard {
+    /// The shard whose array is `slots`, as [`Table::with_shard_slots`]
+    /// gave it, if it holds: a power of two long (or empty), within
+    /// [`MAX_LOAD`], with every entry reachable in Robin Hood order and in
+    /// the shard `in_shard` accepts. One pass, where [`Shard::check`]
+    /// walks back over each entry's probe run: an entry `d` past its home
+    /// needs only the slot before it full and at least `d - 1` past its
+    /// own, and by induction back along the run that is the whole rule.
+    fn from_slots(
+        slots: Vec<CompactEntry>,
+        in_shard: impl Fn(u64) -> bool,
+    ) -> Result<Shard, String> {
+        let n = slots.len();
+        if n != 0 && !n.is_power_of_two() {
+            return Err(format!("{n} slots, not a power of two"));
+        }
+        let shard = Shard { slots, len: 0 };
+        let mut len = 0;
+        for (pos, e) in shard.slots.iter().enumerate() {
+            if e.is_empty() {
+                continue;
+            }
+            len += 1;
+            if !in_shard(e.fingerprint()) {
+                return Err(format!("slot {pos} belongs to another shard"));
+            }
+            let d = shard.distance(pos, e);
+            if d == 0 {
+                continue;
+            }
+            let p = pos.wrapping_sub(1) & shard.mask();
+            let o = &shard.slots[p];
+            if o.is_empty() {
+                return Err(format!("slot {pos}: empty slot {p} in its probe run"));
+            }
+            if shard.distance(p, o) + 1 < d {
+                return Err(format!("slot {pos}: slot {p} out of Robin Hood order"));
+            }
+        }
+        if len * MAX_LOAD.1 > n * MAX_LOAD.0 {
+            return Err(format!("{len} entries in {n} slots"));
+        }
+        Ok(Shard { len, ..shard })
+    }
+}
+
 /// The entries that share a fingerprint, copied out of a shard: inline for
 /// the usual one or two, so a lookup does not allocate.
 #[derive(Clone, Debug, Default)]
@@ -630,6 +676,25 @@ impl Table {
             .collect();
         s.shrink();
         gone
+    }
+
+    /// Runs `f` on shard `shard`'s slot array, empty slots included, under
+    /// its read lock: what a snapshot writes, for
+    /// [`Table::install_shard`] to put back as it was.
+    pub fn with_shard_slots<R>(&self, shard: usize, f: impl FnOnce(&[CompactEntry]) -> R) -> R {
+        f(&self.read(shard).slots)
+    }
+
+    /// Makes `slots` shard `shard`'s array, in place of what it held, if
+    /// it is a valid one for the shard (see [`Table::with_shard_slots`]),
+    /// and returns the entries it holds. Nothing is rehashed: the array is
+    /// kept as it is, so a shard loads as fast as it can be read.
+    pub fn install_shard(&self, shard: usize, slots: Vec<CompactEntry>) -> Result<usize, String> {
+        let s = Shard::from_slots(slots, |fp| self.shard_of(fp) == shard)
+            .map_err(|e| format!("shard {shard}: {e}"))?;
+        let len = s.len;
+        *self.write(shard) = s;
+        Ok(len)
     }
 
     /// Calls `f` with every entry, one shard at a time under its read lock.
@@ -1167,5 +1232,89 @@ mod tests {
                 prop_assert!(s.find_exact(e).is_some());
             }
         }
+
+        /// The one-pass check a loaded shard gets agrees with the full
+        /// check on valid arrays and on arrays broken by swapping, clearing
+        /// or overwriting slots.
+        #[test]
+        fn from_slots_agrees_with_check(
+            homes in prop::collection::vec(0..32usize, 0..29),
+            breaks in prop::collection::vec((0..3u8, 0..32usize, 0..32usize), 0..3),
+        ) {
+            let mut s = Shard::default();
+            s.grow_to(32);
+            for (id, &h) in homes.iter().enumerate() {
+                s.insert(at_home(h, id as u32));
+            }
+            let mut slots = s.slots.clone();
+            for &(kind, a, b) in &breaks {
+                match kind {
+                    0 => slots.swap(a, b),
+                    1 => slots[a] = CompactEntry::EMPTY,
+                    _ => slots[a] = at_home(b, 1000 + a as u32),
+                }
+            }
+            let len = slots.iter().filter(|e| !e.is_empty()).count();
+            let full = Shard { slots: slots.clone(), len }.check();
+            let one = Shard::from_slots(slots.clone(), |_| true);
+            prop_assert_eq!(full.is_ok(), one.is_ok(), "{:?} against {:?}", full, one.as_ref().err());
+            if let Ok(one) = one {
+                prop_assert_eq!(one.len, len);
+                prop_assert_eq!(one.slots, slots);
+            }
+        }
+    }
+
+    #[test]
+    fn install_shard_puts_back_a_shard_and_refuses_a_broken_one() {
+        let t = Table::with_shards(4);
+        for id in 0..2_000 {
+            let e = entry_for(fingerprint(&key(id)), id, 0);
+            t.insert(&key(id), e, stored).unwrap();
+        }
+        let arrays: Vec<Vec<CompactEntry>> = (0..4)
+            .map(|i| t.with_shard_slots(i, <[CompactEntry]>::to_vec))
+            .collect();
+        let copy = Table::with_shards(4);
+        for (i, a) in arrays.iter().enumerate() {
+            assert_eq!(copy.install_shard(i, a.clone()).unwrap(), t.shard_len(i));
+        }
+        copy.check().unwrap();
+        assert_eq!(copy.len(), 2_000);
+        assert_eq!(copy.slots(), t.slots());
+        for id in 0..2_000 {
+            let e = entry_for(fingerprint(&key(id)), id, 0);
+            assert_eq!(copy.get(&key(id), stored).unwrap(), Some(e));
+        }
+        // Installing replaces what the shard held, and an empty array
+        // empties it.
+        assert_eq!(copy.install_shard(0, Vec::new()).unwrap(), 0);
+        assert_eq!(copy.shard_len(0), 0);
+        copy.check().unwrap();
+
+        // An array in another shard's place, one not a power of two long,
+        // one overfull and one out of order are all refused, and the shard
+        // keeps what it had.
+        let err = copy.install_shard(1, arrays[2].clone()).unwrap_err();
+        assert!(err.contains("another shard"), "{err}");
+        let mut short = arrays[1].clone();
+        short.pop();
+        assert!(
+            copy.install_shard(1, short)
+                .unwrap_err()
+                .contains("power of two")
+        );
+        let mut over = vec![CompactEntry::EMPTY; 16];
+        for (h, slot) in over.iter_mut().enumerate().take(15) {
+            *slot = at_home(h, h as u32);
+        }
+        let err = Table::with_shards(1).install_shard(0, over).unwrap_err();
+        assert!(err.contains("15 entries in 16 slots"), "{err}");
+        let mut gap = vec![CompactEntry::EMPTY; 16];
+        gap[5] = at_home(3, 1);
+        let err = Table::with_shards(1).install_shard(0, gap).unwrap_err();
+        assert!(err.contains("empty slot"), "{err}");
+        assert_eq!(copy.shard_len(1), t.shard_len(1));
+        copy.check().unwrap();
     }
 }

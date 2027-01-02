@@ -53,7 +53,7 @@ use std::io::{self, BufWriter, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use sha2::{Digest, Sha256};
 
@@ -79,6 +79,22 @@ const MAX_HASHES: u32 = 32;
 /// The file name prefix and extension of a run in the index's directory.
 const RUN_PREFIX: &str = "run-";
 const RUN_EXT: &str = ".efr";
+
+/// The file name of shard `shard`'s run number `seq`.
+pub(super) fn run_name(shard: usize, seq: u64) -> String {
+    format!("{RUN_PREFIX}{shard:05}-{seq:010}{RUN_EXT}")
+}
+
+/// The shard and number in a run's file name, if `name` is one.
+pub(super) fn parse_run_name(name: &str) -> Option<(usize, u64)> {
+    let rest = name.strip_prefix(RUN_PREFIX)?.strip_suffix(RUN_EXT)?;
+    let (shard, seq) = rest.split_once('-')?;
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if !digits(shard) || !digits(seq) {
+        return None;
+    }
+    Some((shard.parse().ok()?, seq.parse().ok()?))
+}
 
 fn invalid(path: &Path, what: impl std::fmt::Display) -> io::Error {
     io::Error::new(
@@ -126,17 +142,39 @@ pub struct Probe {
     pub live: Vec<(usize, CompactEntry)>,
 }
 
-/// One sorted run on disk, with what the index keeps of it in memory: the
-/// fence, the Bloom filter and a bit an entry marking it promoted.
+/// What is read from a run's file to look entries up in it: the open file,
+/// the fence and the Bloom filter.
 #[derive(Debug)]
-pub struct Run {
-    path: PathBuf,
+struct RunMeta {
     file: File,
-    count: usize,
     firsts: Box<[u64]>,
     digests: Box<[[u8; 8]]>,
     bloom: Box<[u64]>,
     hashes: u32,
+}
+
+impl RunMeta {
+    fn may_hold(&self, fp: u64) -> bool {
+        probes(fp, self.bloom.len(), self.hashes)
+            .all(|bit| self.bloom[bit / 64] >> (bit % 64) & 1 == 1)
+    }
+
+    fn memory(&self) -> usize {
+        self.firsts.len() * 8 + self.digests.len() * 8 + self.bloom.len() * 8
+    }
+}
+
+/// One sorted run on disk, with what the index keeps of it in memory: the
+/// fence, the Bloom filter and a bit an entry marking it promoted. A run
+/// named by an index snapshot ([`Run::lazy`]) holds only its promoted bits
+/// until it is first looked in, when its fence and filter are read.
+#[derive(Debug)]
+pub struct Run {
+    path: PathBuf,
+    count: usize,
+    len: u64,
+    sum: [u8; SUM],
+    meta: OnceLock<RunMeta>,
     dead: Box<[u64]>,
     live: usize,
 }
@@ -228,18 +266,26 @@ impl Run {
             sum.update(w.to_be_bytes());
             out.write_all(&w.to_be_bytes())?;
         }
-        out.write_all(&sum.finalize())?;
+        let sum: [u8; SUM] = sum.finalize().into();
+        out.write_all(&sum)?;
         out.flush()?;
         drop(out);
         file.sync_data()?;
-        Ok(Run {
-            path: path.to_owned(),
+        let blocks = firsts.len();
+        let len = (HEADER + count * ENTRY_BYTES + blocks * FENCE_BYTES + words * 8 + SUM) as u64;
+        let meta = RunMeta {
             file,
-            count,
             firsts: firsts.into_boxed_slice(),
             digests: digests.into_boxed_slice(),
             bloom,
             hashes: BLOOM_HASHES,
+        };
+        Ok(Run {
+            path: path.to_owned(),
+            count,
+            len,
+            sum,
+            meta: OnceLock::from(meta),
             dead: vec![0u64; count.div_ceil(64)].into_boxed_slice(),
             live: count,
         })
@@ -249,6 +295,68 @@ impl Run {
     /// and Bloom filter and checking their sum, but none of its entries:
     /// a block is checked against its digest when it is read.
     pub fn open(path: &Path) -> io::Result<Run> {
+        let (count, len, sum, meta) = Self::read_meta(path)?;
+        Ok(Run {
+            path: path.to_owned(),
+            count,
+            len,
+            sum,
+            meta: OnceLock::from(meta),
+            dead: vec![0u64; count.div_ceil(64)].into_boxed_slice(),
+            live: count,
+        })
+    }
+
+    /// The run at `path` as an index snapshot recorded it: `count` entries
+    /// in a file of `len` bytes whose sum is `sum`, with the promoted bits
+    /// `dead`. Nothing is read until the run is first looked in, when the
+    /// file must still be that run ([`Run::open`]'s checks, and the same
+    /// count, length and sum) or the lookup fails with `InvalidData`.
+    pub fn lazy(
+        path: &Path,
+        count: usize,
+        len: u64,
+        sum: [u8; SUM],
+        dead: Box<[u64]>,
+    ) -> io::Result<Run> {
+        if count == 0 || dead.len() != count.div_ceil(64) {
+            return Err(invalid(path, "promoted bits do not match the count"));
+        }
+        if !count.is_multiple_of(64) && dead[dead.len() - 1] >> (count % 64) != 0 {
+            return Err(invalid(path, "promoted bits past the last entry"));
+        }
+        let gone = dead.iter().map(|w| w.count_ones() as usize).sum::<usize>();
+        if gone >= count {
+            return Err(invalid(path, "no live entry"));
+        }
+        Ok(Run {
+            path: path.to_owned(),
+            count,
+            len,
+            sum,
+            meta: OnceLock::new(),
+            dead,
+            live: count - gone,
+        })
+    }
+
+    /// The fence and Bloom filter, read from the file the first time.
+    fn meta(&self) -> io::Result<&RunMeta> {
+        if let Some(m) = self.meta.get() {
+            return Ok(m);
+        }
+        let (count, len, sum, meta) = Self::read_meta(&self.path)?;
+        if count != self.count || len != self.len || sum != self.sum {
+            return Err(invalid(&self.path, "not the run the index named"));
+        }
+        // Two threads may both read it; either copy will do.
+        let _ = self.meta.set(meta);
+        Ok(self.meta.get().expect("just set"))
+    }
+
+    /// Reads and checks a run's header, fence and Bloom filter: its count,
+    /// file length, sum and what lookups need.
+    fn read_meta(path: &Path) -> io::Result<(usize, u64, [u8; SUM], RunMeta)> {
         let file = File::open(path)?;
         let len = file.metadata()?.len();
         let mut header = [0u8; HEADER];
@@ -300,6 +408,7 @@ impl Run {
         if h.finalize()[..] != *sum {
             return Err(invalid(path, "header, fence or Bloom filter damaged"));
         }
+        let sum: [u8; SUM] = sum.try_into().expect("SUM bytes");
         let (fence, bloom) = body.split_at((blocks as usize) * FENCE_BYTES);
         let mut firsts = Vec::with_capacity(blocks as usize);
         let mut digests = Vec::with_capacity(blocks as usize);
@@ -317,18 +426,14 @@ impl Run {
             .iter()
             .map(|&w| u64::from_be_bytes(w))
             .collect();
-        let count = count as usize;
-        Ok(Run {
-            path: path.to_owned(),
+        let meta = RunMeta {
             file,
-            count,
             firsts: firsts.into_boxed_slice(),
             digests: digests.into_boxed_slice(),
             bloom,
             hashes: hashes as u32,
-            dead: vec![0u64; count.div_ceil(64)].into_boxed_slice(),
-            live: count,
-        })
+        };
+        Ok((count as usize, len, sum, meta))
     }
 
     /// The run's file.
@@ -346,13 +451,32 @@ impl Run {
         self.live
     }
 
+    /// The length of the run's file.
+    pub fn file_len(&self) -> u64 {
+        self.len
+    }
+
+    /// The SHA-256 that ends the run's file, over its header, fence and
+    /// Bloom filter.
+    pub fn sum(&self) -> [u8; SUM] {
+        self.sum
+    }
+
+    /// The promoted bits, one an entry, 64 to a word.
+    pub fn dead_words(&self) -> &[u64] {
+        &self.dead
+    }
+
+    /// Whether the fence and Bloom filter have been read.
+    pub fn is_loaded(&self) -> bool {
+        self.meta.get().is_some()
+    }
+
     /// The bytes the index keeps in memory for the run.
     pub fn memory(&self) -> usize {
         std::mem::size_of::<Run>()
             + self.path.as_os_str().len()
-            + self.firsts.len() * 8
-            + self.digests.len() * 8
-            + self.bloom.len() * 8
+            + self.meta.get().map_or(0, RunMeta::memory)
             + self.dead.len() * 8
     }
 
@@ -369,26 +493,27 @@ impl Run {
         }
     }
 
-    /// Whether the Bloom filter lets `fp` through.
-    pub fn may_hold(&self, fp: u64) -> bool {
-        probes(fp, self.bloom.len(), self.hashes)
-            .all(|bit| self.bloom[bit / 64] >> (bit % 64) & 1 == 1)
+    /// Whether the Bloom filter lets `fp` through, reading it first if
+    /// need be.
+    pub fn may_hold(&self, fp: u64) -> io::Result<bool> {
+        Ok(self.meta()?.may_hold(fp))
     }
 
     /// Reads block `b` into `buf` and checks it against its digest and the
     /// fence.
     fn read_block<'b>(
         &self,
+        m: &RunMeta,
         b: usize,
         buf: &'b mut [u8; BLOCK * ENTRY_BYTES],
     ) -> io::Result<&'b [u8]> {
         let start = b * BLOCK;
         let n = BLOCK.min(self.count - start);
         let bytes = &mut buf[..n * ENTRY_BYTES];
-        self.file
+        m.file
             .read_exact_at(bytes, (HEADER + start * ENTRY_BYTES) as u64)
             .map_err(|e| invalid(&self.path, format_args!("block {b}: {e}")))?;
-        if block_digest(b, bytes) != self.digests[b] {
+        if block_digest(b, bytes) != m.digests[b] {
             return Err(invalid(&self.path, format_args!("block {b} damaged")));
         }
         Ok(bytes)
@@ -402,16 +527,17 @@ impl Run {
     /// names.
     pub fn find(&self, fp: u64) -> io::Result<Probe> {
         let mut probe = Probe::default();
-        if !self.may_hold(fp) {
+        let m = self.meta()?;
+        if !m.may_hold(fp) {
             return Ok(probe);
         }
         probe.read = true;
         // The fingerprint's entries start in the last block that begins
         // below it, or in the first that begins with it.
-        let mut b = self.firsts.partition_point(|&f| f < fp).saturating_sub(1);
+        let mut b = m.firsts.partition_point(|&f| f < fp).saturating_sub(1);
         let mut buf = [0u8; BLOCK * ENTRY_BYTES];
-        while b < self.firsts.len() && self.firsts[b] <= fp {
-            let bytes = self.read_block(b, &mut buf)?;
+        while b < m.firsts.len() && m.firsts[b] <= fp {
+            let bytes = self.read_block(m, b, &mut buf)?;
             for (j, raw) in bytes.as_chunks::<ENTRY_BYTES>().0.iter().enumerate() {
                 let e = self.decode(raw)?;
                 if e.fingerprint() > fp {
@@ -433,14 +559,15 @@ impl Run {
     /// Calls `f` with every live entry and its number, in order, reading
     /// the run a block at a time and checking each.
     pub fn for_each_live(&self, mut f: impl FnMut(usize, CompactEntry)) -> io::Result<()> {
+        let m = self.meta()?;
         let mut buf = [0u8; BLOCK * ENTRY_BYTES];
         let mut last = 0;
-        for b in 0..self.firsts.len() {
-            let bytes = self.read_block(b, &mut buf)?;
+        for b in 0..m.firsts.len() {
+            let bytes = self.read_block(m, b, &mut buf)?;
             for (j, raw) in bytes.as_chunks::<ENTRY_BYTES>().0.iter().enumerate() {
                 let e = self.decode(raw)?;
                 let fp = e.fingerprint();
-                if fp < last || (j == 0 && fp != self.firsts[b]) {
+                if fp < last || (j == 0 && fp != m.firsts[b]) {
                     return Err(invalid(&self.path, format_args!("block {b} out of order")));
                 }
                 last = fp;
@@ -455,8 +582,8 @@ impl Run {
 
     /// Closes the run and removes its file.
     fn delete(self) {
-        let Run { path, file, .. } = self;
-        drop(file);
+        let Run { path, meta, .. } = self;
+        drop(meta);
         if let Err(e) = fs::remove_file(&path) {
             tracing::warn!(path = %path.display(), error = %e, "cannot remove a spent index run");
         }
@@ -506,6 +633,9 @@ struct Counters {
 pub struct TierStats {
     /// Shards with a run on disk.
     pub runs: usize,
+    /// Of those, runs named by a snapshot and not looked in since, whose
+    /// fence and Bloom filter are not in memory yet.
+    pub unloaded: usize,
     /// Entries live in those runs.
     pub spilled: usize,
     /// Entries written to runs from the table, ever.
@@ -546,7 +676,9 @@ pub struct TieredIndex {
 impl TieredIndex {
     /// A tiered index over `table` that writes its runs to `dir`, which is
     /// created if need be. Runs left in `dir` by an earlier process are
-    /// removed: nothing names them.
+    /// removed, with any index snapshot that named them
+    /// ([`super::snapshot`]): to start from a snapshot, use
+    /// [`super::snapshot::load`] instead.
     pub fn create(table: Table, dir: impl Into<PathBuf>) -> io::Result<TieredIndex> {
         let dir = dir.into();
         fs::create_dir_all(&dir)?;
@@ -554,18 +686,57 @@ impl TieredIndex {
             let f = f?;
             let name = f.file_name();
             let name = name.to_string_lossy();
-            if name.starts_with(RUN_PREFIX) && name.ends_with(RUN_EXT) {
+            if name.starts_with(RUN_PREFIX) && name.ends_with(RUN_EXT)
+                || super::snapshot::is_snapshot_file(&name)
+            {
                 fs::remove_file(f.path())?;
             }
         }
-        let slots = (0..table.shards()).map(|_| Slot::default()).collect();
-        Ok(TieredIndex {
+        let runs = (0..table.shards()).map(|_| None).collect();
+        Ok(Self::from_parts(table, dir, runs, 0))
+    }
+
+    /// A tiered index over `table` with shard `i`'s run `runs[i]`, whose
+    /// next run will be numbered above `seq`: how a snapshot is loaded.
+    /// Nothing in `dir` is touched.
+    pub(super) fn from_parts(
+        table: Table,
+        dir: PathBuf,
+        runs: Vec<Option<Run>>,
+        seq: u64,
+    ) -> TieredIndex {
+        assert_eq!(runs.len(), table.shards(), "a run slot a shard");
+        let slots = runs
+            .into_iter()
+            .map(|run| Slot {
+                run: RwLock::new(run),
+                accessed: AtomicBool::new(false),
+            })
+            .collect();
+        TieredIndex {
             table,
             slots,
             dir,
-            spill: Mutex::new(SpillState::default()),
+            spill: Mutex::new(SpillState { hand: 0, seq }),
             counters: Counters::default(),
-        })
+        }
+    }
+
+    /// The file of shard `shard`'s run, if it has one.
+    pub(super) fn run_path(&self, shard: usize) -> Option<PathBuf> {
+        self.slots[shard].read().as_ref().map(|r| r.path.clone())
+    }
+
+    /// Runs `f` with the last run number used and every shard's run while
+    /// nothing in the index can change: no spill runs, and every shard's
+    /// run is write-locked, so no operation through the index reaches the
+    /// table meanwhile. How a snapshot is written at one point in time.
+    pub(super) fn frozen<R>(&self, f: impl FnOnce(u64, &[Option<&Run>]) -> R) -> R {
+        let st = self.spill.lock().unwrap_or_else(|p| p.into_inner());
+        // In shard order; every other path holds one run lock at a time.
+        let guards: Vec<_> = self.slots.iter().map(Slot::write).collect();
+        let runs: Vec<Option<&Run>> = guards.iter().map(|g| g.as_ref()).collect();
+        f(st.seq, &runs)
     }
 
     /// The table of resident entries.
@@ -761,15 +932,17 @@ impl TieredIndex {
 
     /// The index's counters.
     pub fn stats(&self) -> TierStats {
-        let (mut runs, mut spilled) = (0, 0);
+        let (mut runs, mut unloaded, mut spilled) = (0, 0, 0);
         for slot in self.slots.iter() {
             if let Some(r) = slot.read().as_ref() {
                 runs += 1;
+                unloaded += usize::from(!r.is_loaded());
                 spilled += r.live();
             }
         }
         TierStats {
             runs,
+            unloaded,
             spilled,
             spilled_total: self.counters.spilled.load(Ordering::Relaxed),
             promoted: self.counters.promoted.load(Ordering::Relaxed),
@@ -848,9 +1021,7 @@ impl TieredIndex {
         // sorts by fingerprint and makes the order of equal ones fixed.
         merged.sort_unstable_by_key(|(e, _)| e.to_bytes());
         st.seq += 1;
-        let path = self
-            .dir
-            .join(format!("{RUN_PREFIX}{shard:05}-{:010}{RUN_EXT}", st.seq));
+        let path = self.dir.join(run_name(shard, st.seq));
         let mut new = Run::write(&path, merged.len(), merged.iter().map(|&(e, _)| e))?;
 
         let mut run = slot.write();
@@ -968,7 +1139,7 @@ impl TieredIndex {
                         bad = Some(format!("shard {i}: run entry {n} belongs to another shard"));
                     } else if !self.table.candidates(fp).is_empty() {
                         bad = Some(format!("shard {i}: run entry {n} is also in the table"));
-                    } else if !r.may_hold(fp) {
+                    } else if !r.may_hold(fp).unwrap_or(false) {
                         bad = Some(format!(
                             "shard {i}: run entry {n} is not in the Bloom filter"
                         ));

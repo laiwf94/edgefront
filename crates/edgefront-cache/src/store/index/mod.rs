@@ -22,7 +22,9 @@
 //! keeps those entries in sharded open-addressing arrays that grow in place,
 //! and [`spill`] writes its cold shards to sorted runs on disk, each with a
 //! Bloom filter, promoting entries back to the table when they are asked
-//! for.
+//! for. [`snapshot`] writes that tiered index on a clean shutdown and reads
+//! it back on start with plain file reads, slot arrays as they were and
+//! runs left unread until a lookup reaches them.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -33,6 +35,7 @@ use super::segment::{Loc, Segment};
 use crate::object::Key;
 
 pub mod entry;
+pub mod snapshot;
 pub mod spill;
 pub mod table;
 
