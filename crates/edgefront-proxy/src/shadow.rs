@@ -33,6 +33,12 @@
 //!   ready in one write, the answer parsed from the connection's buffer,
 //!   with no connection task, channel or wake-up between them.
 //!
+//! - **Pipelined, when gathered.** Copies to one endpoint whose bodies
+//!   are all here can go together ([`Copies`], [`Lease::pipeline`]):
+//!   several requests in one write, their answers read back in order, so
+//!   they share the write, the read and the wake-ups on both sides that
+//!   a copy alone pays for.
+//!
 //! The pool speaks cleartext or TLS as the shadow cluster does.
 //!
 //! [docs/benchmarks/mirroring.md]: https://github.com/laiwf94/edgefront/blob/main/docs/benchmarks/mirroring.md
@@ -56,7 +62,7 @@ use tokio::net::TcpStream;
 
 mod wire;
 
-use wire::{Conn, Decoder, Failed, Framing, Io, Step};
+use wire::{Batch, Conn, Decoder, Failed, Framing, Io, Step};
 
 /// How long a copy that ran out of time keeps its HTTP/1.1 connection
 /// waiting for the late answer before the connection is closed.
@@ -411,6 +417,117 @@ impl Lease {
             *resp.status_mut() = head.status;
             *resp.version_mut() = head.version;
             return Ok(resp);
+        }
+    }
+}
+
+/// Copies whose bodies are all here, gathered to go to one endpoint
+/// pipelined in one write ([`Lease::pipeline`]). Kept and cleared between
+/// batches, so gathering allocates nothing once it has grown.
+#[derive(Debug, Default)]
+pub struct Copies(Batch);
+
+impl Copies {
+    /// No copies yet.
+    pub fn new() -> Copies {
+        Copies::default()
+    }
+
+    /// Adds a copy: `req` in origin form with its body, all of it, framed
+    /// by its `Content-Length` or `Transfer-Encoding`, or chunked when it
+    /// has a body and neither; the caller sets `Host`. A CONNECT, or a
+    /// request its headers cannot frame or whose body is not the length
+    /// they give, is refused and the copies stay as they were.
+    pub fn push(&mut self, req: &Request<Bytes>) -> Result<(), ClientError> {
+        self.0
+            .push(req.method(), req.uri(), req.headers(), req.body(), None)
+    }
+
+    /// How many copies are gathered.
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Whether none are.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Empties the batch, keeping its room.
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
+/// How a pipelined batch of copies went ([`Lease::pipeline`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pipelined {
+    /// The status of each copy answered, in the order they were gathered:
+    /// the first `answered.len()` copies were answered, the rest not.
+    pub answered: Vec<http::StatusCode>,
+    /// Why the rest were not, when some were not.
+    pub failed: Option<ClientError>,
+}
+
+impl Lease {
+    /// Sends every copy in `copies` pipelined in one write on an idle
+    /// connection to the endpoint, or on one it opens when none is idle,
+    /// and reads their answers in order to the end of each body, which
+    /// nobody reads. Pipelined copies share the write, the read and the
+    /// wake-ups on both sides that one copy at a time pays for each
+    /// (#98). The connection goes back to the idle list when every
+    /// answer was read and the last lets it be kept; otherwise it closes.
+    ///
+    /// A batch that finds its idle connection closed by the shadow goes
+    /// again on the next one, or a new one, as every body is here. An
+    /// answer that is broken, or closes the connection, leaves the copies
+    /// after it unanswered, as [`Pipelined`] tells; a shadow that does not
+    /// take pipelined requests answers the first and closes. Errors are
+    /// the connect's, or the exchange's when no answer arrived at all.
+    pub async fn pipeline(mut self, copies: &Copies) -> Result<Pipelined, BoxError> {
+        if copies.is_empty() {
+            // Nothing to send: no connection is taken or opened, and the
+            // place goes back with the lease.
+            return Ok(Pipelined {
+                answered: Vec::new(),
+                failed: None,
+            });
+        }
+        let dialer = &self.slots.dialer;
+        let n = copies.len() as u64;
+        loop {
+            let (mut conn, reused) = match self.slots.take_idle() {
+                Some(conn) => (conn, true),
+                None => (dialer.connect(&self.slots.address).await?, false),
+            };
+            // Every copy after the first rides a connection an earlier
+            // copy used; on a kept one, the first does too.
+            let riding = if reused { n } else { n.saturating_sub(1) };
+            dialer.reused.fetch_add(riding, Ordering::Relaxed);
+            let piped = match conn.pipeline(&copies.0).await {
+                Ok(piped) => piped,
+                // The connection was gone before any answer: every body
+                // is here, so the batch goes again on a kept connection's
+                // successor.
+                Err(_) => {
+                    dialer.reused.fetch_sub(riding, Ordering::Relaxed);
+                    if reused {
+                        continue;
+                    }
+                    return Err(ClientError::Protocol.into());
+                }
+            };
+            if piped.keep_alive {
+                self.kept = true;
+                self.slots
+                    .idle()
+                    .push((conn, Instant::now() + IDLE_TIMEOUT));
+                self.slots.end();
+            }
+            return Ok(Pipelined {
+                answered: piped.answered,
+                failed: piped.failed,
+            });
         }
     }
 }
@@ -1062,5 +1179,209 @@ mod tests {
         assert_eq!(seen.lock().unwrap().len(), 20);
         assert_eq!(conns.counts().reused, 0);
         assert_eq!(conns.counts().opened, 20);
+    }
+
+    /// Gathers `reqs` and sends them pipelined on a lease of `conns` to
+    /// `addr`.
+    async fn pipeline(
+        conns: &ShadowConns,
+        addr: &Arc<str>,
+        reqs: &[Request<Bytes>],
+    ) -> Result<Pipelined, BoxError> {
+        let mut copies = Copies::new();
+        for r in reqs {
+            copies.push(r).expect("a copy that can be framed");
+        }
+        assert_eq!(copies.len(), reqs.len());
+        conns.lease(addr).expect("room").pipeline(&copies).await
+    }
+
+    fn ready(method: &str, uri: &str, body: &'static [u8]) -> Request<Bytes> {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(http::header::HOST, "shadow");
+        if !body.is_empty() {
+            req = req.header(http::header::CONTENT_LENGTH, body.len());
+        }
+        req.body(Bytes::from_static(body)).expect("a request")
+    }
+
+    #[tokio::test]
+    async fn pipelined_copies_are_answered_in_order_on_one_kept_connection() {
+        // Chunked a byte at a time, an interim answer, HEAD, 204 and 304
+        // with no body whatever they declare, and a POST's answer: one
+        // batch on one connection, then a second batch on the same one.
+        let ok = answer(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok");
+        let (addr, seen) = scripted(vec![
+            Answer {
+                split: true,
+                ..answer(b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n5;x=y\r\nhello\r\n0\r\nx-sum: 1\r\n\r\n")
+            },
+            answer(b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 201 Created\r\ncontent-length: 3\r\n\r\nabc"),
+            answer(b"HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\n"),
+            answer(b"HTTP/1.1 204 No Content\r\n\r\n"),
+            answer(b"HTTP/1.1 304 Not Modified\r\ncontent-length: 5\r\n\r\n"),
+            answer(b"HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\n\r\n"),
+            ok,
+            ok,
+            ok,
+        ]);
+        let conns = ShadowConns::new(1, Duration::from_secs(1), 0, None);
+        let first = [
+            ready("GET", "http://ignored/a?q=1", b""),
+            ready("GET", "/b", b""),
+            ready("HEAD", "/c", b""),
+            ready("GET", "/d", b""),
+            ready("GET", "/e", b""),
+            ready("POST", "/f", b"body"),
+        ];
+        let got = pipeline(&conns, &addr, &first).await.expect("answers");
+        let codes: Vec<u16> = got.answered.iter().map(|s| s.as_u16()).collect();
+        assert_eq!(codes, [200, 201, 200, 204, 304, 202]);
+        assert_eq!(got.failed, None);
+        assert_eq!(conns.open(&addr), (1, 1), "kept");
+        let again = [
+            ready("GET", "/g", b""),
+            ready("GET", "/h", b""),
+            ready("GET", "/i", b""),
+        ];
+        let got = pipeline(&conns, &addr, &again).await.expect("answers");
+        assert_eq!(got.answered.len(), 3);
+        assert_eq!(got.failed, None);
+        assert_eq!(conns.open(&addr), (1, 1), "kept again");
+        // Nine copies on one connection: eight rode it after the first.
+        let c = conns.counts();
+        assert_eq!((c.opened, c.reused), (1, 8));
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 9);
+        assert_eq!(&seen[0][..], b"GET /a?q=1 HTTP/1.1\r\nhost: shadow\r\n\r\n");
+        assert!(seen[2].starts_with(b"HEAD /c HTTP/1.1\r\n"));
+        assert!(seen[5].ends_with(b"content-length: 4\r\n\r\nbody"));
+        assert!(seen[8].starts_with(b"GET /i HTTP/1.1\r\n"));
+    }
+
+    #[tokio::test]
+    async fn a_pipelined_batch_stops_at_an_answer_that_cannot_be_followed() {
+        // The shadow answers the first copy and closes, as a shadow that
+        // takes no pipelined requests does: the rest are not answered,
+        // and the connection is not kept.
+        let (addr, _) = scripted(vec![Answer {
+            close: true,
+            ..answer(b"HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 2\r\n\r\nok")
+        }]);
+        let conns = ShadowConns::new(1, Duration::from_secs(1), 0, None);
+        let reqs = [
+            ready("GET", "/1", b""),
+            ready("GET", "/2", b""),
+            ready("GET", "/3", b""),
+        ];
+        let got = pipeline(&conns, &addr, &reqs)
+            .await
+            .expect("the first answer");
+        assert_eq!(got.answered, [http::StatusCode::OK]);
+        assert_eq!(got.failed, Some(ClientError::Protocol));
+        assert_eq!(conns.open(&addr), (0, 0), "closed, its place free");
+
+        // The same, closed without a word: the second answer never comes.
+        let (addr, _) = scripted(vec![Answer {
+            close: true,
+            ..answer(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
+        }]);
+        let got = pipeline(&conns, &addr, &reqs)
+            .await
+            .expect("the first answer");
+        assert_eq!(got.answered, [http::StatusCode::OK]);
+        assert_eq!(got.failed, Some(ClientError::Protocol));
+        assert_eq!(conns.open(&addr), (0, 0));
+
+        // No copies: nothing is sent and no connection is opened.
+        let before = conns.counts();
+        let got = conns
+            .lease(&addr)
+            .expect("room")
+            .pipeline(&Copies::new())
+            .await
+            .expect("nothing to send");
+        assert!(got.answered.is_empty() && got.failed.is_none());
+        assert_eq!(conns.counts(), before);
+        assert_eq!(conns.open(&addr), (0, 0));
+
+        // A broken answer after a good one; a body read to the close,
+        // last, is answered but leaves nothing to keep; a shadow that
+        // closes without a word fails the batch.
+        let (addr, _) = scripted(vec![
+            answer(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok"),
+            Answer {
+                close: true,
+                ..answer(b"HTTP/1.1 2x0 Nope\r\n\r\n")
+            },
+            answer(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok"),
+            Answer {
+                close: true,
+                ..answer(b"HTTP/1.1 200 OK\r\n\r\nto the close")
+            },
+            Answer {
+                close: true,
+                ..answer(b"")
+            },
+        ]);
+        let got = pipeline(&conns, &addr, &reqs)
+            .await
+            .expect("the first answer");
+        assert_eq!(got.answered, [http::StatusCode::OK]);
+        assert_eq!(got.failed, Some(ClientError::Protocol));
+        assert_eq!(conns.open(&addr), (0, 0));
+        let got = pipeline(&conns, &addr, &reqs[..2]).await.expect("answers");
+        assert_eq!(got.answered, [http::StatusCode::OK; 2]);
+        assert_eq!(got.failed, None);
+        assert_eq!(conns.open(&addr), (0, 0), "read to the close");
+        assert!(pipeline(&conns, &addr, &reqs[..1]).await.is_err());
+        assert_eq!(conns.open(&addr), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn a_pipelined_batch_goes_again_when_its_kept_connection_closed() {
+        // The shadow closes each connection right after its answer
+        // without saying so; the next batch finds its kept connection
+        // closed and goes on a new one, as every body is here.
+        let close = Answer {
+            close: true,
+            ..answer(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
+        };
+        let (addr, seen) = scripted(vec![close; 10]);
+        let conns = ShadowConns::new(1, Duration::from_secs(1), 0, None);
+        for i in 0..10 {
+            let got = pipeline(&conns, &addr, &[ready("POST", "/", b"x")])
+                .await
+                .unwrap_or_else(|e| panic!("batch {i}: {e}"));
+            assert_eq!(got.answered, [http::StatusCode::OK], "batch {i}");
+        }
+        assert_eq!(seen.lock().unwrap().len(), 10);
+        assert_eq!(conns.counts().reused, 0);
+        assert_eq!(conns.counts().opened, 10);
+    }
+
+    #[test]
+    fn copies_refuse_what_cannot_be_framed() {
+        let mut copies = Copies::new();
+        let connect = Request::builder()
+            .method("CONNECT")
+            .uri("shadow:443")
+            .body(Bytes::new())
+            .unwrap();
+        let short = Request::builder()
+            .method("POST")
+            .uri("/")
+            .header(http::header::CONTENT_LENGTH, "9")
+            .body(Bytes::from_static(b"abc"))
+            .unwrap();
+        assert_eq!(copies.push(&connect), Err(ClientError::Protocol));
+        assert_eq!(copies.push(&short), Err(ClientError::Protocol));
+        assert!(copies.is_empty());
+        copies.push(&ready("GET", "/", b"")).unwrap();
+        assert_eq!(copies.len(), 1);
+        copies.clear();
+        assert!(copies.is_empty());
     }
 }

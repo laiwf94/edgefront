@@ -26,7 +26,7 @@ use edgefront_core::body::{Body, BoxError};
 use edgefront_core::http1::ClientError;
 use http::header::{CONNECTION, CONTENT_LENGTH, HeaderValue, TRANSFER_ENCODING};
 use http::request::Parts;
-use http::{HeaderMap, Method, StatusCode, Version};
+use http::{HeaderMap, Method, StatusCode, Uri, Version};
 use hyper::body::Body as HttpBody;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
@@ -548,7 +548,7 @@ impl Conn {
     ) -> Result<(), Failed> {
         let mut out = std::mem::take(&mut self.out);
         out.clear();
-        encode_head(parts, framing, &mut out);
+        encode_head(&parts.method, &parts.uri, &parts.headers, framing, &mut out);
         let written = self.write_body(framing, body, &mut out).await;
         self.out = out;
         written
@@ -670,6 +670,178 @@ impl Conn {
     }
 }
 
+/// Requests whose bodies are all here, encoded one after another to go
+/// out pipelined in one write ([`Conn::pipeline`]), with the method of
+/// each kept to read its answer. Kept and cleared between batches, so a
+/// batch on a kept connection allocates nothing once it has grown.
+#[derive(Debug, Default)]
+pub(super) struct Batch {
+    out: Vec<u8>,
+    methods: Vec<Method>,
+}
+
+impl Batch {
+    /// Adds a request with `method`, `uri` (in origin form), `headers` and `body`, all of it, framed as
+    /// its headers say (chunked, with its `trailers`, when they say
+    /// chunked or give no length and there is a body). A CONNECT, or a
+    /// request its headers cannot frame or whose body is not the length
+    /// they give, is refused and leaves the batch as it was.
+    pub(super) fn push(
+        &mut self,
+        method: &Method,
+        uri: &Uri,
+        headers: &HeaderMap,
+        body: &[u8],
+        trailers: Option<&HeaderMap>,
+    ) -> Result<(), ClientError> {
+        if *method == Method::CONNECT {
+            return Err(ClientError::Protocol);
+        }
+        let framing = Framing::of(headers, body.is_empty() && trailers.is_none())?;
+        match framing {
+            Framing::Empty if trailers.is_some() => return Err(ClientError::Protocol),
+            Framing::Length(n) if n != body.len() as u64 || trailers.is_some() => {
+                return Err(ClientError::Protocol);
+            }
+            _ => {}
+        }
+        let mark = self.out.len();
+        encode_head(method, uri, headers, framing, &mut self.out);
+        match framing {
+            Framing::Chunked { .. } => {
+                if !body.is_empty() {
+                    encode_chunk(body, &mut self.out);
+                }
+                self.out.extend_from_slice(b"0\r\n");
+                for (name, value) in trailers.into_iter().flatten() {
+                    encode_field(name.as_str().as_bytes(), value.as_bytes(), &mut self.out);
+                }
+                self.out.extend_from_slice(b"\r\n");
+            }
+            Framing::Length(_) => self.out.extend_from_slice(body),
+            Framing::Empty => {}
+        }
+        debug_assert!(self.out.len() > mark);
+        self.methods.push(method.clone());
+        Ok(())
+    }
+
+    /// The requests in the batch.
+    pub(super) fn len(&self) -> usize {
+        self.methods.len()
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.methods.is_empty()
+    }
+
+    /// Empties the batch, keeping its room.
+    pub(super) fn clear(&mut self) {
+        self.out.clear();
+        self.methods.clear();
+    }
+
+    /// The bytes of the batch, as they go on the wire.
+    #[cfg(test)]
+    pub(super) fn wire(&self) -> &[u8] {
+        &self.out
+    }
+}
+
+/// How a pipelined batch went, past its write ([`Conn::pipeline`]).
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Piped {
+    /// The answers read to their end, in the order of the requests: the
+    /// first `answered.len()` requests were answered, the rest not.
+    pub(super) answered: Vec<StatusCode>,
+    /// Why the rest were not, when some were not.
+    pub(super) failed: Option<ClientError>,
+    /// Whether the connection can carry the next copy: every answer was
+    /// read to its end, the last let the connection be kept and nothing
+    /// followed it.
+    pub(super) keep_alive: bool,
+}
+
+impl Conn {
+    /// Writes `batch`, every request in it, in one write, and reads their
+    /// answers in order, each to the end of its body, which nobody reads.
+    /// `batch` is not empty. `Err(Failed::Stale)`, its only error, when
+    /// the connection was gone before any of the first answer arrived, so the batch can go again on another;
+    /// past that, an answer that is broken or cannot be followed (it
+    /// closes the connection, or its body runs to the close) leaves the
+    /// requests after it unanswered, as [`Piped`] tells.
+    pub(super) async fn pipeline(&mut self, batch: &Batch) -> Result<Piped, Failed> {
+        debug_assert!(!batch.is_empty(), "a batch carries a copy");
+        let mut answered = Vec::with_capacity(batch.len());
+        self.io
+            .write_all(&batch.out)
+            .await
+            .map_err(|_| Failed::Stale)?;
+        self.io.flush().await.map_err(|_| Failed::Stale)?;
+        let last = batch.len() - 1;
+        for (i, method) in batch.methods.iter().enumerate() {
+            let head = match self.read_head(method).await {
+                Ok(head) => head,
+                Err(Failed::Stale) if i == 0 => return Err(Failed::Stale),
+                Err(Failed::Wire(e)) => return Ok(Piped::cut(answered, e)),
+                Err(_) => return Ok(Piped::cut(answered, ClientError::Protocol)),
+            };
+            let mut decoder = head.decoder;
+            if let Err(e) = self.drain(&mut decoder).await {
+                return Ok(Piped::cut(answered, e));
+            }
+            answered.push(head.status);
+            if !head.keep_alive && i < last {
+                // The shadow closes after this answer: the requests
+                // after it were not answered.
+                return Ok(Piped::cut(answered, ClientError::Protocol));
+            }
+            if i == last {
+                return Ok(Piped {
+                    answered,
+                    failed: None,
+                    keep_alive: head.keep_alive && self.data().is_empty(),
+                });
+            }
+        }
+        unreachable!("the last answer returns")
+    }
+
+    /// Reads a body framed by `decoder` to its end, discarding it. A body
+    /// read to the close ends there.
+    async fn drain(&mut self, decoder: &mut Decoder) -> Result<(), ClientError> {
+        loop {
+            let (used, step) = decoder
+                .decode(self.data(), self.max_head)
+                .map_err(|()| ClientError::Protocol)?;
+            self.consume(used);
+            match step {
+                Step::Data(_) => {}
+                Step::Done => return Ok(()),
+                Step::More => match poll_fn(|cx| self.poll_fill(cx)).await {
+                    Ok(n) if n > 0 => {}
+                    Ok(_) if *decoder == Decoder::Close => {
+                        *decoder = Decoder::Done;
+                        return Ok(());
+                    }
+                    _ => return Err(ClientError::Protocol),
+                },
+            }
+        }
+    }
+}
+
+impl Piped {
+    /// The requests after `answered` were not answered, for `why`.
+    fn cut(answered: Vec<StatusCode>, why: ClientError) -> Piped {
+        Piped {
+            answered,
+            failed: Some(why),
+            keep_alive: false,
+        }
+    }
+}
+
 /// The head of a parsed answer to a request with `method`, or `None` for
 /// an interim one.
 fn head_of(method: &Method, resp: Status, fields: &Fields<'_>) -> Result<Option<Head>, Failed> {
@@ -732,17 +904,23 @@ fn head_of(method: &Method, resp: Status, fields: &Fields<'_>) -> Result<Option<
 
 /// `method target HTTP/1.1`, the header fields, and the framing's when
 /// the writer adds it.
-fn encode_head(parts: &Parts, framing: Framing, out: &mut Vec<u8>) {
-    out.extend_from_slice(parts.method.as_str().as_bytes());
+fn encode_head(
+    method: &Method,
+    uri: &Uri,
+    headers: &HeaderMap,
+    framing: Framing,
+    out: &mut Vec<u8>,
+) {
+    out.extend_from_slice(method.as_str().as_bytes());
     out.push(b' ');
-    let target = parts.uri.path_and_query().map_or("/", |p| p.as_str());
+    let target = uri.path_and_query().map_or("/", |p| p.as_str());
     out.extend_from_slice(if target.is_empty() {
         b"/"
     } else {
         target.as_bytes()
     });
     out.extend_from_slice(b" HTTP/1.1\r\n");
-    for (name, value) in &parts.headers {
+    for (name, value) in headers {
         encode_field(name.as_str().as_bytes(), value.as_bytes(), out);
     }
     if framing == (Framing::Chunked { added: true }) {
@@ -1259,6 +1437,110 @@ mod tests {
             assert_eq!(line, want.as_bytes(), "{n}");
             assert_eq!(out.len(), want.len() + 2 + n + 2);
         }
+    }
+
+    #[test]
+    fn a_batch_encodes_its_requests_back_to_back_and_refuses_what_it_cannot_frame() {
+        let h = |pairs: &[(&str, &str)]| {
+            let mut m = HeaderMap::new();
+            for (k, v) in pairs {
+                m.append(
+                    http::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                    HeaderValue::from_str(v).unwrap(),
+                );
+            }
+            m
+        };
+        let uri: Uri = "http://ignored/p?q=1".parse().unwrap();
+        let mut trailers = HeaderMap::new();
+        trailers.insert("x-sum", HeaderValue::from_static("7"));
+        let mut b = Batch::default();
+        assert!(b.is_empty());
+        b.push(&Method::GET, &uri, &h(&[("host", "s")]), b"", None)
+            .unwrap();
+        b.push(
+            &Method::POST,
+            &"/up".parse().unwrap(),
+            &h(&[("host", "s"), ("content-length", "3")]),
+            b"abc",
+            None,
+        )
+        .unwrap();
+        b.push(
+            &Method::PUT,
+            &"/c".parse().unwrap(),
+            &h(&[]),
+            b"hello",
+            None,
+        )
+        .unwrap();
+        b.push(
+            &Method::POST,
+            &"/t".parse().unwrap(),
+            &h(&[("transfer-encoding", "chunked")]),
+            b"",
+            Some(&trailers),
+        )
+        .unwrap();
+        // No path: the target is `/`.
+        b.push(
+            &Method::HEAD,
+            &Uri::from_static("http://ignored"),
+            &h(&[]),
+            b"",
+            None,
+        )
+        .unwrap();
+        let want: &[u8] = b"GET /p?q=1 HTTP/1.1\r\nhost: s\r\n\r\n\
+            POST /up HTTP/1.1\r\nhost: s\r\ncontent-length: 3\r\n\r\nabc\
+            PUT /c HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n\
+            POST /t HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\n0\r\nx-sum: 7\r\n\r\n\
+            HEAD / HTTP/1.1\r\n\r\n";
+        assert_eq!(
+            String::from_utf8_lossy(b.wire()),
+            String::from_utf8_lossy(want)
+        );
+        assert_eq!(b.len(), 5);
+        // Refused, and the batch is as it was.
+        let before = b.wire().to_vec();
+        let refused = [
+            b.push(&Method::CONNECT, &uri, &h(&[]), b"", None),
+            b.push(
+                &Method::POST,
+                &uri,
+                &h(&[("content-length", "4")]),
+                b"abc",
+                None,
+            ),
+            b.push(
+                &Method::POST,
+                &uri,
+                &h(&[("content-length", "3")]),
+                b"abc",
+                Some(&trailers),
+            ),
+            b.push(
+                &Method::POST,
+                &uri,
+                &h(&[("transfer-encoding", "gzip")]),
+                b"abc",
+                None,
+            ),
+            b.push(
+                &Method::POST,
+                &uri,
+                &h(&[("content-length", "3"), ("content-length", "4")]),
+                b"abc",
+                None,
+            ),
+        ];
+        for r in refused {
+            assert_eq!(r, Err(ClientError::Protocol));
+        }
+        assert_eq!(b.wire(), &before[..]);
+        assert_eq!(b.len(), 5);
+        b.clear();
+        assert!(b.is_empty() && b.wire().is_empty());
     }
 
     #[test]

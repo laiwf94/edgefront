@@ -25,6 +25,13 @@
 //! of a copy with no shadow's wake-up on either side: the copy's code,
 //! the runtime's and its `epoll_wait`, which a blocking socket does not
 //! need.
+//!
+//! `get_pipelined/k` gathers `k` GETs and sends them pipelined in one
+//! write on one lease (`Lease::pipeline`), and `floor_get_pipelined/k`
+//! writes the same `k` requests on a blocking socket: the time is per
+//! copy, so it shows what gathering copies to one endpoint leaves of a
+//! copy's cost, when `k` copies share the write, the read and the
+//! wake-ups on both sides.
 
 use std::hint::black_box;
 use std::sync::{Arc, Barrier};
@@ -32,7 +39,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
-use edgefront_proxy::shadow::ShadowConns;
+use edgefront_proxy::shadow::{Copies, ShadowConns};
 use http::Request;
 use http_body_util::BodyExt;
 
@@ -240,6 +247,36 @@ fn copy(c: &mut Criterion) {
             })
         });
     }
+    // Whole copies gathered `k` at a time and sent pipelined on one
+    // lease (`Lease::pipeline`), per copy: what gathering leaves of
+    // `get`, against `floor_get_pipelined` below.
+    for k in [1usize, 2, 4, 8, 16] {
+        g.bench_with_input(BenchmarkId::new("get_pipelined", k), &k, |b, &k| {
+            let mut copies = Copies::new();
+            b.iter_custom(|iters| {
+                let batches = iters.div_ceil(k as u64);
+                rt.block_on(async {
+                    let start = thread_cpu();
+                    for _ in 0..batches {
+                        copies.clear();
+                        for _ in 0..k {
+                            let req = Request::builder()
+                                .header(http::header::HOST, "shadow")
+                                .uri("/copy?n=1")
+                                .body(Bytes::new())
+                                .expect("a request");
+                            copies.push(&req).expect("a copy");
+                        }
+                        let lease = conns.lease(&addr).expect("room");
+                        let got = lease.pipeline(&copies).await.expect("the shadow answers");
+                        assert_eq!(got.answered.len(), k);
+                        black_box(got);
+                    }
+                    (thread_cpu() - start).mul_f64(iters as f64 / (batches * k as u64) as f64)
+                })
+            })
+        });
+    }
     // The floor under a copy: the same request bytes written and the same
     // answer read on a blocking socket, with no runtime and no parsing, so
     // what is left is the kernel's: the loopback write and read, the
@@ -269,7 +306,45 @@ fn copy(c: &mut Criterion) {
             })
         });
     }
+    // The same floor with `k` GETs pipelined in one write and their `k`
+    // answers read back, per copy: what gathering copies to one endpoint
+    // would leave of the kernel's part, the write, read and both
+    // wake-ups shared by `k` copies.
+    let one = b"GET /copy?n=1 HTTP/1.1\r\nhost: shadow\r\n\r\n";
+    for k in [1usize, 2, 4, 8, 16] {
+        let req = one.repeat(k);
+        let mut tcp = std::net::TcpStream::connect(&*addr).expect("the shadow");
+        tcp.set_nodelay(true).expect("nodelay");
+        g.bench_with_input(BenchmarkId::new("floor_get_pipelined", k), &k, |b, &k| {
+            b.iter_custom(|iters| {
+                let mut buf = vec![0u8; ANSWER.len() * k];
+                let batches = iters.div_ceil(k as u64);
+                let start = thread_cpu();
+                for _ in 0..batches {
+                    pipelined_trip(&mut tcp, &req, &mut buf);
+                }
+                // Scaled to `iters` copies, so the time reads per copy as
+                // the other cases' does.
+                (thread_cpu() - start).mul_f64(iters as f64 / (batches * k as u64) as f64)
+            })
+        });
+    }
     g.finish();
+}
+
+/// Writes `req`, several requests, in one write and reads as many
+/// answers as `buf` holds, blocking.
+fn pipelined_trip(tcp: &mut std::net::TcpStream, req: &[u8], buf: &mut [u8]) {
+    use std::io::{Read, Write};
+    tcp.write_all(req).expect("written");
+    let mut got = 0;
+    while got < buf.len() {
+        match tcp.read(&mut buf[got..]) {
+            Ok(0) | Err(_) => panic!("the shadow closed"),
+            Ok(n) => got += n,
+        }
+    }
+    black_box(&buf);
 }
 
 criterion_group!(benches, lease, copy);

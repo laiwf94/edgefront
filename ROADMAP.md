@@ -35,6 +35,8 @@ Every week has three tracks that run in parallel, each with one cloud run per da
 - **cache**: caching, purge, storage and media, plus the shared benchmark harness and its quarterly reports.
 - **limiter**: all limiting, quotas and abuse controls: the decision service, cluster limits, WAF, bots, DDoS, waiting room and XDP early drop.
 
+Plans change when a week's measurements say so, in the week's issue and here in the same commit. Week 8 (proxy, #98): mirroring every request to a fast shadow still cost the primary's p99 about +3% after a month of pooled runs, because one copy at a time costs the proxy 12 to 14 µs of CPU. On 2 January copies sent pipelined, four to a write, cost a third of that, so the week now gathers copies per endpoint and sends them pipelined before the 2% target is measured again.
+
 A capability the three old plans shared appears once, in the track that owns it; the other tracks build on it by naming that week. The ownership table is at the end.
 
 ## Weeks 1 to 4: porting the legacy code
